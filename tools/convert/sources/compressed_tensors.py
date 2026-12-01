@@ -1,6 +1,6 @@
 """Interpret the current compressed-tensors FP8/NVFP4 fields and scale semantics.
 
-The matrix resolver also accepts direct tensors. Resolution remains lazy so a
+The matrix resolver also accepts direct tensors and ModelOpt's NVFP4 and per-tensor FP8 fields. Resolution remains lazy so a
 recipe can replace an unused checkpoint source before its weights are inspected.
 """
 
@@ -14,6 +14,8 @@ import torch
 from tools.artifact.codecs.fp8_row import validate_fp8_row_words
 from tools.artifact.formats import valid_positive_fp32_word
 from .logical import EncodedRows, LogicalSource
+from .modelopt_fp8_tensor import has_tensor_multiplier, modelopt_fp8_tensor_source
+from .modelopt_nvfp4 import ModelOptNvfp4
 from .safetensors import SafetensorsSource, tensor_source
 
 
@@ -134,6 +136,25 @@ def compressed_matrix_source(
     )
 
 
+def _modelopt_matrix_source(
+    store: SafetensorsSource, prefix: str, shape: tuple[int, int], format: str | None
+) -> LogicalSource | None:
+    """ModelOpt keeps its codes in ``weight``: NVFP4 beside ``weight_scale_2``, FP8 beside one
+    FP32 multiplier. Compressed-tensors names NVFP4 codes ``weight_packed`` and scales FP8 per
+    row, so the two conventions never describe the same tensors."""
+    if store.has(prefix + ".weight_scale_2") and store.has(prefix + ".weight"):
+        expected = "nvfp4"
+        build = lambda: ModelOptNvfp4(store).matrix(prefix, shape)
+    elif has_tensor_multiplier(store, prefix):
+        expected = "fp8_e4m3fn_row_bf16"
+        build = lambda: modelopt_fp8_tensor_source(store, prefix, shape)
+    else:
+        return None
+    if format not in (None, expected):
+        raise ValueError(f"{prefix}: ModelOpt source is {expected}, not {format}")
+    return build()
+
+
 def matrix_source(
     store: SafetensorsSource,
     name: str,
@@ -146,6 +167,8 @@ def matrix_source(
 
     def resolve() -> LogicalSource:
         nonlocal resolved
+        if resolved is None:
+            resolved = _modelopt_matrix_source(store, prefix, shape, format)
         if resolved is None:
             actual = format
             if actual is None and store.has(prefix + ".weight_packed"):

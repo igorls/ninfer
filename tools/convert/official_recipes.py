@@ -437,6 +437,77 @@ def qwen3_8_27b_orcarouter_nvfp4(model, recipe, sources):
         )
 
 
+def _fp8_vocabulary(recipe):
+    """FP8 row-scaled token embedding and output head encoded from the base BF16 weights."""
+    recipe.assign("text/token_embedding", format=FP8, method=fp8_row_maxabs)
+    recipe.assign(
+        "text/output_head", format=FP8, method=fp8_row_maxabs, activation_policy="AllowA8"
+    )
+
+
+def qwen3_8_27b_nvidia_nvfp4(model, recipe, sources):
+    """NVIDIA's ModelOpt NVFP4 checkpoint (source ``quantized``) on the official BF16 base.
+
+    NVFP4 MLP words of all 64 layers and the E4M3FN codes of the GDN and attention projections
+    are imported as published. ModelOpt scales each FP8 matrix with one FP32 multiplier; the
+    row-scaled FP8 format stores it rounded to BF16 on every row. NVIDIA's NVFP4 output head has
+    no native Linear or LinearTopK problem, so both vocabulary weights are FP8 from the BF16 base.
+    """
+    if "num_experts" in model.config or model.config.get("num_hidden_layers") != 64:
+        raise ValueError("this recipe requires the 64-layer Qwen3.8-27B Dense model")
+    recipe.provenance.update(
+        nvidia_nvfp4="preserve_codes_scales; RN_FP32(1/multiplier) divisors",
+        nvidia_fp8="preserve_e4m3fn_codes; RNE_BF16(tensor multiplier) on every row",
+    )
+    _optional(model, recipe)
+    quantized = sources["quantized"]
+    _fp8_vocabulary(recipe)
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/") or name in ("text/token_embedding", "text/output_head"):
+            continue
+        if not parameter.projection or name.endswith(
+            ("/gdn/a_projection", "/gdn/b_projection")
+        ):
+            recipe.assign(name, source=model.source(name, quantized))
+            continue
+        format = "nvfp4" if "/mlp/" in name else FP8
+        recipe.assign(
+            name,
+            format=format,
+            method=import_encoded,
+            source=model.source(name, quantized, format),
+            activation_policy="AllowA4" if format == "nvfp4" else "AllowA8",
+        )
+
+
+def qwen3_8_27b_quasar_nvfp4(model, recipe, sources):
+    """A quantization-aware-trained compressed-tensors checkpoint with every Text projection NVFP4.
+
+    The checkpoint is its own base. MLP, GDN and attention NVFP4 words, weight divisors and
+    activation divisors are imported as published; the matrices that one native parent packs
+    must share their divisors in the source. The GDN a/b controls execute as BF16 and are decoded
+    from their NVFP4 words. The BF16 vocabulary weights are encoded to row-scaled FP8.
+    """
+    if "num_experts" in model.config or model.config.get("num_hidden_layers") != 64:
+        raise ValueError("this recipe requires the 64-layer Qwen3.8-27B Dense model")
+    recipe.provenance.update(gdn_control="bf16 decoded from published nvfp4 words")
+    _optional(model, recipe)
+    base = sources["base"]
+    _fp8_vocabulary(recipe)
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/layers/") or not parameter.projection:
+            continue
+        if name.endswith(("/gdn/a_projection", "/gdn/b_projection")):
+            continue
+        recipe.assign(
+            name,
+            format="nvfp4",
+            method=import_encoded,
+            source=model.source(name, base, "nvfp4"),
+            activation_policy="AllowA4",
+        )
+
+
 def _nvfp4full_allocation(layer: int, family: str, role: str) -> str | None:
     """"bf16", "imported" or "local" for one Text projection of the nvfp4full profile."""
     if family == "gdn" and role in ("a_projection", "b_projection"):
@@ -1001,6 +1072,8 @@ RECIPES = {
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
     "qwen3_8_27b_orcarouter_nvfp4": qwen3_8_27b_orcarouter_nvfp4,
     "qwen3_8_27b_nvfp4full": qwen3_8_27b_nvfp4full,
+    "qwen3_8_27b_nvidia_nvfp4": qwen3_8_27b_nvidia_nvfp4,
+    "qwen3_8_27b_quasar_nvfp4": qwen3_8_27b_quasar_nvfp4,
     "qwen3_8_flash_next_mixed": qwen3_8_flash_next_mixed,
     "qwen3_8_27b": qwen3_8_27b,
     "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,
