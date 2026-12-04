@@ -28,7 +28,8 @@ int main(int argc, char** argv) {
             }
         };
         if (options.op == "lookup") {
-            ple::lookup::Table table(options.lookup_shards);
+            ple::lookup::Table table(options.lookup_shards, options.lookup_format, options.width,
+                                     options.shard_rows);
             measurement::Csv csv(
                 options.timing.csv_out,
                 "placement,table_bytes,selected_rows,unique_rows,encoded_row_bytes,"
@@ -38,7 +39,7 @@ int main(int argc, char** argv) {
                 ple::LookupFixture fixture(options, t, table, seq);
                 measurement::Row row;
                 row.op     = "ngram_embedding_lookup";
-                row.format = "nf4";
+                row.format = options.lookup_format;
                 row.tokens = t;
                 row.batch  = seq ? seq->num_seqs() : options.batch;
                 row.valid  = seq ? tag : ple::csv_list(fixture.counts);
@@ -53,7 +54,7 @@ int main(int argc, char** argv) {
                         csv.write(
                             row, result, execution, cache,
                             options.lookup_shards + ',' +
-                                std::to_string(table.pages.size() * ple::lookup::kPageBytes) + ',' +
+                                std::to_string(table.table_bytes()) + ',' +
                                 std::to_string(fixture.selected_rows) + ',' +
                                 std::to_string(fixture.unique_rows) + ',' +
                                 std::to_string(fixture.lookup_bytes) + ',' + std::to_string(bytes) +

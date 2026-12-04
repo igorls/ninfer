@@ -1,3 +1,4 @@
+#include "core/pdl.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/plan.h"
 #include "ops/common/host/launch.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/prefill.cuh"
@@ -39,7 +40,7 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
     const auto submit = [&]<int N, int Warps, bool Prefix, bool Delay = false>() {
         if constexpr (SinglePacket && Storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 &&
                       VectorCache && N == 16 && Warps == 1 && !Prefix) {
-            if (queries >= 16 && queries <= 128 && launch_plan.load == SparseGqaLoad::Aliased) {
+            if (queries >= 1 && queries <= 128 && launch_plan.load == SparseGqaLoad::Aliased) {
                 compact.template operator()<N, Warps, SparseGqaLoad::Aliased, false, Delay, true>();
                 return;
             }
@@ -113,18 +114,25 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
                 a);
     }
     if (plan.merge_node) {
+        const auto stream = execution.stream();
         if (!plan.partial) {
             // No partials were allocated. The merge tests the null pointer before any access.
-            sparse_gqa_merge_kernel<Storage><<<1, 1, 0, execution.stream()>>>(a);
-        } else if (queries >= 256)
-            sparse_gqa_merge_warp_kernel<Storage, 8>
-                <<<queries*((a.query_heads + 7) / 8), 256, 0, execution.stream()>>>(a);
-        else if (queries >= 8)
-            sparse_gqa_merge_warp_kernel<Storage, 4>
-                <<<queries*((a.query_heads + 3) / 4), 128, 0, execution.stream()>>>(a);
-        else
-            sparse_gqa_merge_kernel<Storage>
-                <<<queries * a.query_heads, 128, 0, execution.stream()>>>(a);
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(1), dim3(1), 0, stream},
+                sparse_gqa_merge_kernel<Storage, QueryHeads, KvHeads, Ragged>, a));
+        } else if (queries >= 256) {
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(queries * ((a.query_heads + 7) / 8)), dim3(256), 0, stream},
+                sparse_gqa_merge_warp_kernel<Storage, 8, QueryHeads, KvHeads, Ragged>, a));
+        } else if (queries >= 8) {
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(queries * ((a.query_heads + 3) / 4)), dim3(128), 0, stream},
+                sparse_gqa_merge_warp_kernel<Storage, 4, QueryHeads, KvHeads, Ragged>, a));
+        } else {
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(queries * a.query_heads), dim3(128), 0, stream},
+                sparse_gqa_merge_kernel<Storage, QueryHeads, KvHeads, Ragged>, a));
+        }
     }
 }
 

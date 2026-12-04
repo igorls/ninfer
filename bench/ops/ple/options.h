@@ -11,7 +11,8 @@ namespace ninfer::bench::ple {
 struct Options {
     measurement::Options timing;
     std::string op = "conv-add-norm", valid = "dense", accepted = "dense";
-    std::string lookup_shards = "lower";
+    std::string lookup_shards = "lower", lookup_format = "nf4";
+    int width = 2560, shard_rows = 2500000;
     std::vector<int> tokens{1};
     std::vector<ragged::SegmentSpec> ragged_specs;
     ragged::StateOffsetForm state_form = ragged::StateOffsetForm::Distinct;
@@ -67,6 +68,14 @@ inline Options parse_options(int argc, char** argv) {
         else if (flag == "--lookup-shards") {
             o.lookup_shards = value;
             lookup_option   = true;
+        } else if (flag == "--format") {
+            o.lookup_format = value;
+            lookup_option   = true;
+        } else if (flag == "--width") {
+            o.width = measurement::integer(value);
+        } else if (flag == "--shard-rows") {
+            o.shard_rows  = measurement::integer(value);
+            lookup_option = true;
         } else if (!measurement::parse(o.timing, flag, value))
             throw std::invalid_argument("unknown option: " + std::string(flag));
     }
@@ -97,6 +106,10 @@ inline Options parse_options(int argc, char** argv) {
     if ((lookup_option && o.op != "lookup") ||
         (o.op == "lookup" && (o.inplace || o.offset || o.accepted != "dense")))
         throw std::invalid_argument("options do not belong to lookup");
+    if (o.lookup_format != "nf4" && o.lookup_format != "u4z8")
+        throw std::invalid_argument("invalid lookup format (nf4|u4z8)");
+    if (o.width != 2048 && o.width != 2560)
+        throw std::invalid_argument("width must be 2048 or 2560");
     if (o.lookup_shards != "lower" && o.lookup_shards != "upper" &&
         o.lookup_shards != "alternating" && o.lookup_shards != "all" && o.lookup_shards != "none")
         throw std::invalid_argument("invalid lookup shard placement");

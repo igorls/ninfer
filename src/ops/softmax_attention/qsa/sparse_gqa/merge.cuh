@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/cache.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/epilogue.cuh"
 #include "ops/softmax_attention/kernels/softmax.cuh"
@@ -61,6 +62,8 @@ sparse_gqa_merge_kernel(SparseGqaKernelArguments<QueryHeads, KvHeads, Ragged> a)
         *reinterpret_cast<unsigned*>(a.out + (q * a.query_heads + h) * 256 + d) = 0;
         return;
     }
+    pdl::wait_for_dependencies();
+    if (threadIdx.x == 0) pdl::trigger_dependents();
     __shared__ float weights[64], denominator;
     // A small partial set needs one warp, including the FP32 inverse value basis.
     // Preserve the four-warp load parallelism for large one-query reductions.
@@ -126,6 +129,8 @@ sparse_gqa_merge_warp_kernel(SparseGqaKernelArguments<QueryHeads, KvHeads, Ragge
             make_uint4(0, 0, 0, 0);
         return;
     }
+    pdl::wait_for_dependencies();
+    if (threadIdx.x == 0) pdl::trigger_dependents();
     __shared__ float weights[Heads][64];
     sparse_gqa_merge_row<Storage>(a, q, h, work, weights[warp]);
 }

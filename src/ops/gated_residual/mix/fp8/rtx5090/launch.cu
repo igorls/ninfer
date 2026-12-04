@@ -131,12 +131,12 @@ void launch_geometry(Weights w, const Tensor& z, Tensor& out, Tensor* j, Scratch
     if (p.down == DownSchedule::SplitVector) {
         const auto submit = [&]<int Columns>() {
             constexpr int Rows = VectorDownSchedule<Columns>::kRows;
-            down_vector<Width, Rank, Columns>
-                <<<dim3(Rank / (4 * Rows) + (j ? 1 : 0), 1, kDownPartitions), 128, 0, stream>>>(
-                    static_cast<const __nv_bfloat16*>(z.data),
-                    static_cast<const std::uint8_t*>(w.down.weight.qdata),
-                    j ? static_cast<const __nv_bfloat16*>(w.injection->qdata) : nullptr,
-                    s.encoded.partials, m);
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(Rank / (4 * Rows) + (j ? 1 : 0), 1, kDownPartitions), dim3(128), 0, stream},
+                down_vector<Width, Rank, Columns>, static_cast<const __nv_bfloat16*>(z.data),
+                static_cast<const std::uint8_t*>(w.down.weight.qdata),
+                j ? static_cast<const __nv_bfloat16*>(w.injection->qdata) : nullptr,
+                s.encoded.partials, m));
         };
         if (m == 1)
             submit.template operator()<1>();
@@ -167,17 +167,16 @@ void launch_geometry(Weights w, const Tensor& z, Tensor& out, Tensor* j, Scratch
         CUDA_CHECK(cudaGetLastError());
     } else if (p.down == DownSchedule::A8Segmented) {
         const auto encode = [&]<bool Injection>() {
-            encode_segments<Total, Injection>
-                <<<dim3(m, kDownPartitions), kSegmentThreads, 0, stream>>>(
-                    static_cast<const __nv_bfloat16*>(z.data),
-                    j ? static_cast<const __nv_bfloat16*>(w.injection->qdata) : nullptr,
-                    s.encoded.codes, s.encoded.scales, m);
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(m, kDownPartitions), dim3(kSegmentThreads), 0, stream},
+                encode_segments<Total, Injection>, static_cast<const __nv_bfloat16*>(z.data),
+                j ? static_cast<const __nv_bfloat16*>(w.injection->qdata) : nullptr,
+                s.encoded.codes, s.encoded.scales, m));
         };
         if (j)
             encode.template operator()<true>();
         else
             encode.template operator()<false>();
-        CUDA_CHECK(cudaGetLastError());
         const auto submit = [&]<int Columns>() {
             using D = SmallDownSchedule<Rank, Columns>;
             const Fp8TmaDescriptors maps{
@@ -186,10 +185,10 @@ void launch_geometry(Weights w, const Tensor& z, Tensor& out, Tensor* j, Scratch
                             D::kBlockRows, D::kBlockK)};
             constexpr auto kernel = down_small<Width, Rank, Columns>;
             const int bytes       = common::prepare_shared<D::kSharedBytes, kernel, true>();
-            down_small<Width, Rank, Columns>
-                <<<Rank / D::kBlockRows * kDownPartitions, D::kThreads, bytes, stream>>>(
-                    maps, s.encoded.partials);
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(Rank / D::kBlockRows * kDownPartitions), dim3(D::kThreads),
+                 std::size_t(bytes), stream},
+                kernel, maps, s.encoded.partials));
             const auto finish = [&]<bool Encoded, bool Injection>() {
                 CUDA_CHECK(pdl::launch_dependent(
                     {dim3(Rank / kUpGroup, m), dim3(kUpGroup), 0, stream},
@@ -228,16 +227,8 @@ void launch_geometry(Weights w, const Tensor& z, Tensor& out, Tensor* j, Scratch
             else
                 encode.template operator()<256>();
             CUDA_CHECK(cudaGetLastError());
-        } else if constexpr (Total == 20480) {
-            launch_fp8_a8_quantize(input, w.down.weight, s.encoded, stream);
         } else {
-            if (s.encoded.codes == nullptr || s.encoded.scales == nullptr)
-                throw std::invalid_argument("fp8 A8 requires caller workspace");
-            if (m > 0) {
-                encode_down<Total, 256><<<m, 256, 0, stream>>>(
-                    static_cast<const __nv_bfloat16*>(z.data), s.encoded.codes, s.encoded.scales);
-                CUDA_CHECK(cudaGetLastError());
-            }
+            launch_fp8_a8_quantize(input, w.down.weight, s.encoded, stream);
         }
         const auto a       = fp8_a8_operands(w.down.weight, s.encoded, m);
         const bool pro6000 = e.multiprocessor_count() >= kRtxPro6000SmCount;

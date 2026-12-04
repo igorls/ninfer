@@ -3,6 +3,7 @@
 #include "ops/common/cuda/pipeline.cuh"
 #include "ops/linear_attention/gated_delta_net/replay/record_io.cuh"
 #include "core/device.h"
+#include "core/pdl.cuh"
 #include "ops/common/host/operands.h"
 #include <cuda_bf16.h>
 #include <algorithm>
@@ -46,10 +47,13 @@ template <bool Masked, int Capacity, class StateT>
 __global__ __launch_bounds__(128, 2) void record_window_kernel(RecordAccess<Masked, StateT> access) {
     __shared__ __align__(16) RecordWindow<Capacity> window;
     const auto coord = access.coordinates();
-    const int valid = access.active_columns(coord), tid = coord.warp * 32 + coord.lane;
+    const int tid    = coord.warp * 32 + coord.lane;
+    pdl::wait_for_dependencies();
+    const int valid = access.active_columns(coord);
     if constexpr (Masked) {
         if (!valid) {
             zero_output_suffix(access, coord, 0, access.width);
+            if (tid == 0) pdl::trigger_dependents();
             return;
         }
     }
@@ -77,6 +81,7 @@ __global__ __launch_bounds__(128, 2) void record_window_kernel(RecordAccess<Mask
     const WindowedRecordAccess<Masked, Capacity, StateT> staged{access, &window};
     run_recurrent_sequence<true, RecordEffects, false>(state, staged, coord, valid);
     zero_output_suffix(access, coord, valid, access.width);
+    if (tid == 0) pdl::trigger_dependents();
 }
 
 template <bool Masked, class StateT>
@@ -112,7 +117,17 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
         grid.y = static_cast<unsigned>(std::min<std::int64_t>(65535, q.ne[3] - begin));
         if (alignment % 16 != 0)
             recurrent_record_kernel<Masked, StateT, false><<<grid, block, 0, stream>>>(access);
-        else if (q.ne[2] <= 4)
+        else if (begin == 0) {
+            if (q.ne[2] <= 4)
+                CUDA_CHECK(pdl::launch_dependent({grid, block, 0, stream},
+                                                 record_window_kernel<Masked, 4, StateT>, access));
+            else if (q.ne[2] <= 8)
+                CUDA_CHECK(pdl::launch_dependent({grid, block, 0, stream},
+                                                 record_window_kernel<Masked, 8, StateT>, access));
+            else
+                CUDA_CHECK(pdl::launch_dependent({grid, block, 0, stream},
+                                                 record_window_kernel<Masked, 16, StateT>, access));
+        } else if (q.ne[2] <= 4)
             record_window_kernel<Masked, 4, StateT><<<grid, block, 0, stream>>>(access);
         else if (q.ne[2] <= 8)
             record_window_kernel<Masked, 8, StateT><<<grid, block, 0, stream>>>(access);

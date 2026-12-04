@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/softmax_attention/qsa/indexer/work_map.cuh"
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/pipeline.cuh"
@@ -121,5 +122,6 @@ __global__ __launch_bounds__((QueryTile > 16 ? QueryTile * 8 : 128)) void indexe
         a, [&](const auto& group, int worker, int stride) {
             indexer_score_mma<QueryTile, VectorCache>(group, worker, stride, jobs, shared);
         });
+    if (threadIdx.x == 0) pdl::trigger_dependents();
 }
 } // namespace ninfer::ops::detail::qsa

@@ -30,6 +30,7 @@ __global__ __launch_bounds__(128, 2) void down_vector(const __nv_bfloat16* input
                                                       const __nv_bfloat16* injection,
                                                       float* partials, int columns) {
     if (threadIdx.x == 0) pdl::trigger_dependents();
+    pdl::wait_for_dependencies();
     using S             = VectorDownSchedule<Columns>;
     constexpr int Total = Width * kStreams;
     constexpr int Rows = S::kRows, Values = S::kValues, Accumulators = S::kAccumulators;
@@ -163,6 +164,7 @@ __global__ __launch_bounds__(128, 2) void up_vector(Fp8A16Operands weights, UpOu
     uint2 current = load(0), next{};
     if constexpr (Columns == 2) next = load(1);
     pdl::wait_for_dependencies();
+    if (tid == 0) pdl::trigger_dependents();
     for (int index = tid * 8; index < Columns * Rank; index += 128 * 8) {
         const bool valid = index / Rank < output.columns;
         common::cp_async_zfill<16, Cache::ca>(input + index, weights.x + (valid ? index : 0),

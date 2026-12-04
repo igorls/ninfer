@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/kernel.cuh"
 
 namespace ninfer::ops::detail::qsa {
@@ -374,5 +375,6 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_compact_kern
     } else
         sparse_gqa_compact<Storage, N, Warps, Vector, Load, false, DelaySoftmax, WarpAddresses>(
             a, s, first, head, sparse_gqa_split(a, blockIdx.x, blockIdx.y));
+    if (threadIdx.x == 0) pdl::trigger_dependents();
 }
 } // namespace ninfer::ops::detail::qsa

@@ -44,8 +44,11 @@ void launch_window(Arguments a, IndexerWindowPlan plan, bool vector_cache,
         if (a.partitions == 1)
             launch_indexer_single_select<8, 8>(a, plan.select_workers, stream);
         else {
-            indexer_partition_kernel<kIndexerPartition, 8, 8, 1, MaxQueries, false, BatchedLoop>
-                <<<plan.select_workers, 256, 0, stream>>>(a);
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(plan.select_workers), dim3(256), 0, stream},
+                indexer_partition_kernel<kIndexerPartition, 8, 8, 1, MaxQueries, false, BatchedLoop,
+                                         Arguments>,
+                a));
             launch_indexer_finish<8, 8>(a, stream);
         }
     };

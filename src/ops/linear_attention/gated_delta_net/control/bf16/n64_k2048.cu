@@ -1,8 +1,28 @@
 #include "ops/linear_attention/gated_delta_net/control/kernels/mma_launch.cuh"
+#include "ops/linear_attention/gated_delta_net/control/kernels/gemv.cuh"
 
 namespace ninfer::ops::detail::gdn_control {
 void launch_n64_k2048(const Inputs& in, GdnControlOutputs out, Plan plan, Scratch scratch,
                       CudaExecutionView e) {
+    if (plan.kernel == Kernel::Gemv) {
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(64, 1), dim3(256), 0, e.stream()}, gemv_n64_k2048_kernel<1, float>,
+            static_cast<const __nv_bfloat16*>(in.x.data), static_cast<const __nv_bfloat16*>(in.a),
+            static_cast<const __nv_bfloat16*>(in.b), static_cast<const float*>(in.a_log.data),
+            static_cast<const float*>(in.dt_bias.data), static_cast<float*>(out.g.data),
+            static_cast<float*>(out.beta.data), in.x.ne[1]));
+        return;
+    }
+    if (plan.kernel == Kernel::TiledGemv) {
+        const unsigned token_tiles = static_cast<unsigned>((in.x.ne[1] + 3) / 4);
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(64, token_tiles), dim3(256), 0, e.stream()}, gemv_n64_k2048_kernel<4, float>,
+            static_cast<const __nv_bfloat16*>(in.x.data), static_cast<const __nv_bfloat16*>(in.a),
+            static_cast<const __nv_bfloat16*>(in.b), static_cast<const float*>(in.a_log.data),
+            static_cast<const float*>(in.dt_bias.data), static_cast<float*>(out.g.data),
+            static_cast<float*>(out.beta.data), in.x.ne[1]));
+        return;
+    }
     using Geometry = MmaGeometry<32, 2048, 64>;
     bool launched  = false;
     switch (plan.split_k) {

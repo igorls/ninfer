@@ -1,4 +1,5 @@
 #pragma once
+#include "core/pdl.cuh"
 #include "ops/common/numeric/convert.cuh"
 #include "ops/linear_attention/gated_delta_net/control/kernels/epilogue.cuh"
 #include "ops/common/cuda/pipeline.cuh"
@@ -6,6 +7,78 @@
 #include <cuda_bf16.h>
 
 namespace ninfer::ops::detail::gdn_control {
+// Vectorized 1-uint4/thread non-cooperative GEMV for N=64, K=2048 (32 heads):
+// 64 CTAs x 256 threads = 1 uint4 (8 BF16s) per thread, zero K-loop, bit-identical
+// reduction order across all decode/verify widths M=1..16.
+template <int Cols, class ControlWord = float>
+__global__ __launch_bounds__(256) void
+gemv_n64_k2048_kernel(const __nv_bfloat16* __restrict__ x,
+                      const __nv_bfloat16* __restrict__ a_weight,
+                      const __nv_bfloat16* __restrict__ b_weight,
+                      const ControlWord* __restrict__ A_log,
+                      const ControlWord* __restrict__ dt_bias, float* __restrict__ g,
+                      float* __restrict__ beta, int t) {
+    constexpr int kHeads  = 32;
+    constexpr int kHidden = 2048;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int logical_row = blockIdx.x;
+    const bool is_b       = logical_row >= kHeads;
+    const int row         = is_b ? logical_row - kHeads : logical_row;
+    const int token0      = blockIdx.y * Cols;
+    const int ncols       = min(Cols, t - token0);
+    const auto* w         = (is_b ? b_weight : a_weight) + std::int64_t(row) * kHidden;
+
+    // Preload constant weight row before waiting on any preceding producer (e.g. hc_mix).
+    const uint4 wv = common::load_vec<uint4>(w + tid * 8);
+    pdl::wait_for_dependencies();
+    if (tid == 0) pdl::trigger_dependents();
+
+    const float2 wf[4] = {common::bf16x2_bits_to_float2(wv.x),
+                          common::bf16x2_bits_to_float2(wv.y),
+                          common::bf16x2_bits_to_float2(wv.z),
+                          common::bf16x2_bits_to_float2(wv.w)};
+    float acc[Cols]{};
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) {
+        if (c < ncols) {
+            const uint4 xv     = common::load_vec<uint4>(
+                x + std::int64_t(token0 + c) * kHidden + tid * 8);
+            const float2 xf[4] = {common::bf16x2_bits_to_float2(xv.x),
+                                  common::bf16x2_bits_to_float2(xv.y),
+                                  common::bf16x2_bits_to_float2(xv.z),
+                                  common::bf16x2_bits_to_float2(xv.w)};
+#pragma unroll
+            for (int pair = 0; pair < 4; ++pair) {
+                acc[c] = fmaf(wf[pair].x, xf[pair].x, acc[c]);
+                acc[c] = fmaf(wf[pair].y, xf[pair].y, acc[c]);
+            }
+        }
+    }
+    __shared__ float warp_sums[Cols][8];
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) {
+        const float sum = common::warp_reduce_sum(acc[c]);
+        if (lane == 0) warp_sums[c][warp] = sum;
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int c = 0; c < Cols; ++c) {
+            if (c < ncols) {
+                const float sum = common::warp_reduce_sum(lane < 8 ? warp_sums[c][lane] : 0.0F);
+                if (lane == 0) {
+                    const std::int64_t out = std::int64_t(token0 + c) * kHeads + row;
+                    if (is_b)
+                        beta[out] = common::sigmoid(sum);
+                    else
+                        g[out] = -expf(control_value(A_log[row])) *
+                                 common::softplus(sum + control_value(dt_bias[row]));
+                }
+            }
+        }
+    }
+}
+
 template <int Heads, int Hidden, class ControlWord = float>
 __global__ void gemv_kernel(const __nv_bfloat16* x, const __nv_bfloat16* a_weight,
                             const __nv_bfloat16* b_weight, const ControlWord* A_log, const ControlWord* dt_bias,

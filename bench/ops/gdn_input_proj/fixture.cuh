@@ -6,6 +6,50 @@
 #include <memory>
 
 namespace ninfer::bench::gdn_input {
+namespace detail {
+static __global__ void fill_fp8_fp32_scales(float* scales, int rows, std::uint64_t seed,
+                                            float extent) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < rows; i += gridDim.x * blockDim.x)
+        scales[i] = extent / 224.F * fixture::uniform(i, seed ^ 0x51ca1eU, .5F, 1.5F);
+}
+
+inline PackedQuantizedWeight make_fp8_fp32_weight(int n, int k, std::uint64_t seed = 501U,
+                                                  float extent = 0.05F) {
+    const std::uint64_t code_bytes   = std::uint64_t(n) * k;
+    const std::uint64_t scale_offset = (code_bytes + 255ULL) & ~255ULL;
+    const std::uint64_t scale_bytes  = std::uint64_t(n) * sizeof(float);
+    PackedQuantizedWeight result{
+        DeviceBuffer(ninfer::bench::device_context().device(), scale_offset + scale_bytes),
+        {}, code_bytes, 0, 0, scale_offset, scale_bytes};
+    auto* base = static_cast<std::uint8_t*>(result.storage.data());
+    CUDA_CHECK(cudaMemset(base, 0x38, code_bytes));
+    fill_fp8_fp32_scales<<<(n + 255) / 256, 256>>>(
+        reinterpret_cast<float*>(base + scale_offset), n, seed, extent);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    Weight& w         = result.weight;
+    w.device          = result.storage.device();
+    w.payload         = base;
+    w.payload_bytes   = scale_offset + scale_bytes;
+    w.qtype           = QType::FP8_E4M3FN_ROW_FP32;
+    w.layout          = QuantLayout::RowScaleFp32;
+    w.scale_dtype     = DType::FP32;
+    w.group_size      = static_cast<std::uint32_t>(k);
+    w.group           = k;
+    w.ndim            = 2;
+    w.n = w.shape[0] = w.padded_shape[0] = n;
+    w.k = w.shape[1] = w.padded_shape[1] = k;
+    w.qdata          = base;
+    w.scales         = base + scale_offset;
+    w.scale_ne[0]    = n;
+    w.scale_nb[0]    = 4;
+    w.scale_nb[1]    = static_cast<std::int64_t>(n) * 4;
+    w.scale_nb[2]    = w.scale_nb[1];
+    w.scale_nb[3]    = w.scale_nb[1];
+    return result;
+}
+} // namespace detail
+
 struct Weights {
     explicit Weights(const Options& o) {
         if (o.format == "q4q5") {
@@ -16,7 +60,8 @@ struct Weights {
             if (o.format == "q8")
                 first = make_row_split_weight(QType::Q8_G32_FP16, o.n, o.k, o.k, 501U);
             else if (o.format == "fp8")
-                first = make_fp8_weight(o.n, o.k, 501U);
+                first = (o.k == 2048 || o.k == 2560) ? detail::make_fp8_fp32_weight(o.n, o.k, 501U)
+                                                     : make_fp8_weight(o.n, o.k, 501U);
             else
                 first = make_nvfp4_weight(o.n, o.k, 501U);
             native = ops::SingleProjectionWeight{first.weight, policy(o)};

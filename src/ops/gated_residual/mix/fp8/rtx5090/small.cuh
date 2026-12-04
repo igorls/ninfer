@@ -21,7 +21,6 @@ template <int Width, int Rank, int Columns>
 __global__ __launch_bounds__(SmallDownSchedule<Rank, Columns>::kThreads,
                              1) void down_small(const __grid_constant__ Fp8TmaDescriptors maps,
                                                 float* partials) {
-    if (threadIdx.x == 0) pdl::trigger_dependents();
     using S                 = SmallDownSchedule<Rank, Columns>;
     constexpr int Total     = Width * kStreams;
     constexpr int SegmentK  = Total / kDownPartitions;
@@ -46,6 +45,8 @@ __global__ __launch_bounds__(SmallDownSchedule<Rank, Columns>::kThreads,
     __syncthreads();
     if (threadIdx.x < S::kProducerThreads) {
         if (threadIdx.x == 0) {
+            pdl::wait_for_dependencies();
+            pdl::trigger_dependents();
 #pragma unroll
             for (int kt = 0; kt < Steps; ++kt) {
                 const int stage = kt % Stages;
@@ -100,6 +101,8 @@ __global__ __launch_bounds__(kSegmentThreads) void encode_segments(const __nv_bf
     static_assert(Total % kDownPartitions == 0 && SegmentK % (2 * kSegmentThreads) == 0);
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const int token = blockIdx.x, part = blockIdx.y;
+    pdl::wait_for_dependencies();
+    if (tid == 0) pdl::trigger_dependents();
     __nv_bfloat162 values[Slots];
     float dots[4]{}, maximum = 0;
 #pragma unroll

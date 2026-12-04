@@ -52,38 +52,6 @@ __global__ __launch_bounds__(Threads) void encode_injection(const __nv_bfloat16*
     if (tid == 0) scales[m] = scale;
 }
 
-// Per-token FP8 E4M3 quantization for HC down widths not yet listed in linear's
-// shared fp8_a8.cu dispatch table (e.g. H=2048 -> Total=8192).
-template <int Total, int Threads = 256>
-__global__ __launch_bounds__(Threads, 2) void encode_down(const __nv_bfloat16* __restrict__ input,
-                                                          std::uint8_t* __restrict__ codes,
-                                                          float* __restrict__ scales) {
-    constexpr int Pairs = Total / 2, Slots = Pairs / Threads;
-    static_assert(Total % 2 == 0 && Pairs % Threads == 0);
-    const auto m  = std::int64_t(blockIdx.x);
-    const int tid = threadIdx.x;
-    float2 values[Slots];
-    float maximum = 0.F;
-#pragma unroll
-    for (int v = 0; v < Slots; ++v) {
-        const int p = tid + Threads * v;
-        values[v]   = __bfloat1622float2(
-            reinterpret_cast<const __nv_bfloat162*>(input)[m * Pairs + p]);
-        maximum = fmaxf(maximum, fmaxf(fabsf(values[v].x), fabsf(values[v].y)));
-    }
-    const float bound = common::block_max_broadcast<Threads>(maximum);
-    const float scale = bound > 0.F ? bound / 448.F : 0.F;
-    const float inv   = scale > 0.F ? 1.F / scale : 0.F;
-#pragma unroll
-    for (int v = 0; v < Slots; ++v) {
-        const int p = tid + Threads * v;
-        reinterpret_cast<std::uint16_t*>(codes)[m * Pairs + p] =
-            __nv_cvt_float2_to_fp8x2(make_float2(values[v].x * inv, values[v].y * inv),
-                                     __NV_SATFINITE, __NV_E4M3);
-    }
-    if (tid == 0) scales[m] = scale;
-}
-
 // Materialize complete MMA token tiles in private codes/scales. Padding does
 // not read BF16 u and is never published as an output column.
 template <int Rank>

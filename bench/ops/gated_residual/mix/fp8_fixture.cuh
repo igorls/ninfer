@@ -6,14 +6,17 @@
 
 namespace ninfer::bench::hc {
 struct Fp8MixWeights {
-    Fp8MixWeights(Op op, ops::LinearPolicy p)
-        : policy(p), down(make_fp8_weight(640, 20480, 6203, 2.F / std::sqrt(20480.F))),
-          up(make_fp8_weight(20480, 640, 6207, 8.F / std::sqrt(640.F))),
-          inject(op == Op::BlockMix ? make_bf16(std::size_t(4) * 20480, 6211,
-                                                -1.F / std::sqrt(20480.F), 1.F / std::sqrt(20480.F))
+    Fp8MixWeights(Op op, ops::LinearPolicy p, int width = 5120)
+        : width(width), rank(width / 8), total(width * kStreams), policy(p),
+          down(make_fp8_weight(rank, total, 6203, 2.F / std::sqrt(float(total)))),
+          up(make_fp8_weight(total, rank, 6207, 8.F / std::sqrt(float(rank)))),
+          inject(op == Op::BlockMix ? make_bf16(std::size_t(4) * total, 6211,
+                                                -1.F / std::sqrt(float(total)),
+                                                1.F / std::sqrt(float(total)))
                                     : DeviceBuffer{}),
-          injection(inject.size() ? bf16_weight(inject, 4, 20480) : Weight{}) {}
+          injection(inject.size() ? bf16_weight(inject, 4, total) : Weight{}) {}
 
+    int width, rank, total;
     ops::LinearPolicy policy;
     PackedQuantizedWeight down, up;
     DeviceBuffer inject;
@@ -27,14 +30,16 @@ struct Fp8MixWeights {
 };
 
 struct Fp8MixFixture {
-    static constexpr int width = 5120;
+    int width, rank;
 
     Fp8MixFixture(const Options& options, int tokens, const Fp8MixWeights& w)
-        : weights(w), op(options.op), m(columns(tokens, options.batch)),
-          input(make_bf16(std::size_t(20480) * m, 6201, -1.F, 1.F)),
-          output(make_zeros(std::size_t(5120) * m * 2)),
+        : width(w.width), rank(w.rank), weights(w), op(options.op),
+          m(columns(tokens, options.batch)),
+          input(make_bf16(std::size_t(w.total) * m, 6201, -1.F, 1.F)),
+          output(make_zeros(std::size_t(w.width) * m * 2)),
           injection(op == Op::BlockMix ? make_zeros(std::size_t(4) * m * 4) : DeviceBuffer{}),
-          z(input.span(), DType::BF16, {5120, 4, m}), x(output.span(), DType::BF16, {5120, m}),
+          z(input.span(), DType::BF16, {w.width, 4, m}),
+          x(output.span(), DType::BF16, {w.width, m}),
           j(injection.size() ? Tensor(injection.span(), DType::FP32, {4, m}) : Tensor{}),
           capacity(op == Op::BlockMix ? ops::hc_mix_workspace_capacity_bytes(w.block(), m, m)
                                       : ops::hc_mix_workspace_capacity_bytes(w.final(), m, m)),

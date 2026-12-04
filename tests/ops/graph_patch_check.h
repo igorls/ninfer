@@ -72,8 +72,10 @@ private:
                 nodes.push_back(node);
                 CUDA_CHECK(cudaGraphKernelNodeGetParams(node, &params.emplace_back()));
 
+                std::array<cudaGraphEdgeData, 2> edges{};
                 count = next.size();
-                CUDA_CHECK(cudaGraphNodeGetDependentNodes(node, next.data(), nullptr, &count));
+                CUDA_CHECK(
+                    cudaGraphNodeGetDependentNodes(node, next.data(), edges.data(), &count));
             }
             if (count != 0 || nodes.size() != node_count) {
                 throw std::invalid_argument("kernel sequence must be a single dependency chain");

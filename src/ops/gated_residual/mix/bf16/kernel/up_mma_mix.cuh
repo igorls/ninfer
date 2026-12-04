@@ -58,12 +58,14 @@ __launch_bounds__(FoldedUpSchedule<Features, Tokens>::kThreads) __global__
 #pragma unroll
         for (int slot = 0; slot < Stages; ++slot) stage_weights(slot, slot);
         pdl::wait_for_dependencies();
+        if (tid == 0) pdl::trigger_dependents();
 #pragma unroll
         for (int slot = 0; slot < Stages; ++slot) {
             stage_activation(slot, slot);
             common::cp_commit();
         }
     } else {
+        if (tid == 0) pdl::trigger_dependents();
 #pragma unroll
         for (int slot = 0; slot < Stages; ++slot) {
             stage_weights(slot, slot);

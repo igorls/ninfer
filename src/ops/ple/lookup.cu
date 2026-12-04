@@ -236,24 +236,77 @@ __global__ __launch_bounds__(Warps * 32) void lookup_kernel(const __grid_constan
                 second  = shard.secondary + std::uint64_t(local) * kScaleCount;
             }
         }
-        for (int pair = lane; pair < kCodeBytes; pair += 32) {
-            std::uint32_t value = 0;
-            if (owner >= 0) {
-                const auto codes = primary[pair];
+        if constexpr (Width == 128) {
+            auto* out2 = reinterpret_cast<uint2*>(a.out) + task * 32;
+            if (owner < 0) {
+                out2[lane] = make_uint2(0U, 0U);
+            } else if ((reinterpret_cast<std::uintptr_t>(primary) & 1U) == 0U) {
+                const std::uint16_t packed =
+                    __ldg(reinterpret_cast<const std::uint16_t*>(primary) + lane);
+                const unsigned c0 = packed & 15U;
+                const unsigned c1 = (packed >> 4) & 15U;
+                const unsigned c2 = (packed >> 8) & 15U;
+                const unsigned c3 = (packed >> 12) & 15U;
+                uint2 vec;
                 if constexpr (!U4z8) {
-                    const auto scale = primary[kCodeBytes + pair / 8];
-                    value            = second[scale * 16 + (codes & 15)] |
-                            (std::uint32_t(second[scale * 16 + (codes >> 4)]) << 16);
+                    const unsigned s_lane = lane < 8 ? unsigned(__ldg(primary + 64 + lane)) : 0U;
+                    const unsigned s      = __shfl_sync(0xffffffffU, s_lane, lane >> 2) * 16U;
+                    vec.x = std::uint32_t(__ldg(second + s + c0)) |
+                            (std::uint32_t(__ldg(second + s + c1)) << 16);
+                    vec.y = std::uint32_t(__ldg(second + s + c2)) |
+                            (std::uint32_t(__ldg(second + s + c3)) << 16);
                 } else {
-                    const float scale = __half2float(__ushort_as_half(second[pair / 8]));
-                    const auto lo     = __bfloat16_as_ushort(
-                        __float2bfloat16_rn(float(int(codes & 15) - 8) * scale));
-                    const auto hi = __bfloat16_as_ushort(
-                        __float2bfloat16_rn(float(int(codes >> 4) - 8) * scale));
-                    value = std::uint32_t(lo) | (std::uint32_t(hi) << 16);
+                    const unsigned s_lane = lane < 8 ? unsigned(__ldg(second + lane)) : 0U;
+                    const float scale     = __half2float(
+                        __ushort_as_half(static_cast<std::uint16_t>(
+                            __shfl_sync(0xffffffffU, s_lane, lane >> 2))));
+                    const auto w0 = __bfloat16_as_ushort(__float2bfloat16_rn(float(int(c0) - 8) * scale));
+                    const auto w1 = __bfloat16_as_ushort(__float2bfloat16_rn(float(int(c1) - 8) * scale));
+                    const auto w2 = __bfloat16_as_ushort(__float2bfloat16_rn(float(int(c2) - 8) * scale));
+                    const auto w3 = __bfloat16_as_ushort(__float2bfloat16_rn(float(int(c3) - 8) * scale));
+                    vec.x = std::uint32_t(w0) | (std::uint32_t(w1) << 16);
+                    vec.y = std::uint32_t(w2) | (std::uint32_t(w3) << 16);
+                }
+                out2[lane] = vec;
+            } else {
+                for (int pair = lane; pair < kCodeBytes; pair += 32) {
+                    const auto codes = primary[pair];
+                    std::uint32_t value;
+                    if constexpr (!U4z8) {
+                        const auto scale = primary[kCodeBytes + pair / 8];
+                        value            = second[scale * 16 + (codes & 15)] |
+                                (std::uint32_t(second[scale * 16 + (codes >> 4)]) << 16);
+                    } else {
+                        const float scale = __half2float(__ushort_as_half(second[pair / 8]));
+                        const auto lo     = __bfloat16_as_ushort(
+                            __float2bfloat16_rn(float(int(codes & 15) - 8) * scale));
+                        const auto hi = __bfloat16_as_ushort(
+                            __float2bfloat16_rn(float(int(codes >> 4) - 8) * scale));
+                        value = std::uint32_t(lo) | (std::uint32_t(hi) << 16);
+                    }
+                    a.out[task * kCodeBytes + pair] = value;
                 }
             }
-            a.out[task * kCodeBytes + pair] = value;
+        } else {
+            for (int pair = lane; pair < kCodeBytes; pair += 32) {
+                std::uint32_t value = 0;
+                if (owner >= 0) {
+                    const auto codes = primary[pair];
+                    if constexpr (!U4z8) {
+                        const auto scale = primary[kCodeBytes + pair / 8];
+                        value            = second[scale * 16 + (codes & 15)] |
+                                (std::uint32_t(second[scale * 16 + (codes >> 4)]) << 16);
+                    } else {
+                        const float scale = __half2float(__ushort_as_half(second[pair / 8]));
+                        const auto lo     = __bfloat16_as_ushort(
+                            __float2bfloat16_rn(float(int(codes & 15) - 8) * scale));
+                        const auto hi = __bfloat16_as_ushort(
+                            __float2bfloat16_rn(float(int(codes >> 4) - 8) * scale));
+                        value = std::uint32_t(lo) | (std::uint32_t(hi) << 16);
+                    }
+                }
+                a.out[task * kCodeBytes + pair] = value;
+            }
         }
     }
 }
@@ -262,7 +315,7 @@ template <int Width, bool U4z8, bool Ragged>
 void launch_lookup_width(const Arguments& a, CudaExecutionView execution) {
     const auto columns = std::int64_t(a.tokens) * a.batch;
     const auto tasks   = columns * kHeads;
-    if (columns <= 8) {
+    if (columns <= 24) {
         lookup_kernel<Width, U4z8, 1, Ragged><<<int(tasks), 32, 0, execution.stream()>>>(a);
     } else {
         const int blocks =

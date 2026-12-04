@@ -1,3 +1,4 @@
+#include "core/pdl.cuh"
 #include "ops/common/host/launch.h"
 #include "ops/ple/operands.h"
 #include "ops/common/cuda/reduce.cuh"
@@ -24,6 +25,7 @@ __global__ void gate_kernel(const __grid_constant__ GateArguments a) {
     __shared__ float sums[3][warps];
     __shared__ float scalar;
     const int lane = threadIdx.x % common::kWarpSize, warp = threadIdx.x / common::kWarpSize;
+    if (threadIdx.x == 0) pdl::trigger_dependents();
     const std::int64_t work = std::int64_t(a.tokens) * kStreams;
     for (std::int64_t job = blockIdx.x; job < work; job += gridDim.x) {
         const int s = job % kStreams, t = job / kStreams, b = blockIdx.y;

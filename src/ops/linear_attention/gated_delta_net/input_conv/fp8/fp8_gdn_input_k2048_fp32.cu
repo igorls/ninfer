@@ -1,9 +1,6 @@
 // FP8_E4M3FN_ROW_FP32 [12288,2048] q/k/value/z parent (Qwen4-35B-A3B GDN input: 16QK/32V d=128).
 // Every kernel instance of this geometry and row-scale word lives in this one translation unit.
 
-#include "core/device.h"
-#include "ops/common/cuda/reduce.cuh"
-#include "ops/common/numeric/convert.cuh"
 #include "ops/linear_attention/gated_delta_net/input_conv/fp8/fp8_gdn_conv_fused.cuh"
 #include "ops/linear_attention/gated_delta_net/input_conv/fp8/fp8_gdn_input_output.cuh"
 #include "ops/linear_attention/gated_delta_net/input_conv/fp8/fp8_gdn_input_plan.h"
@@ -11,10 +8,6 @@
 #include "ops/linear/kernels/fp8/fp8_template_launch.cuh"
 
 #include <cuda_bf16.h>
-#include <cuda_fp8.h>
-
-#include <cstdint>
-#include <stdexcept>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -72,72 +65,9 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
     a16_mma<Fp8A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>>(x, weight, qkv, z, stream);
 }
 
-// Local bit-identical K=2048 mirror of ops/linear/kernels/fp8/fp8_a8.cu so Batch A
-// stays within input_conv ownership; Wave-2B can consolidate K=2048 into fp8_a8.cu.
-template <int InputRows, int Threads = 256>
-__global__ __launch_bounds__(Threads, 2) void fp8_a8_quantize_k2048_kernel(
-    const __nv_bfloat16* __restrict__ input, std::uint8_t* __restrict__ codes,
-    float* __restrict__ scales) {
-    static_assert((InputRows % (Threads * 2)) == 0);
-    constexpr int pairs_per_token  = InputRows / 2;
-    constexpr int pairs_per_thread = pairs_per_token / Threads;
-    constexpr int warps            = Threads / 32;
-    __shared__ float warp_maxima[warps];
-    __shared__ float token_scale;
-
-    const int token         = static_cast<int>(blockIdx.x);
-    const int tid           = static_cast<int>(threadIdx.x);
-    const int lane          = tid & 31;
-    const int warp          = tid >> 5;
-    const auto* input_pairs = reinterpret_cast<const std::uint32_t*>(
-        input + static_cast<std::int64_t>(token) * InputRows);
-    auto* output_pairs = reinterpret_cast<std::uint16_t*>(
-        codes + static_cast<std::int64_t>(token) * InputRows);
-
-    float2 values[pairs_per_thread];
-    float maximum = 0.0F;
-#pragma unroll
-    for (int item = 0; item < pairs_per_thread; ++item) {
-        const int pair = tid + item * Threads;
-        values[item]   = common::bf16x2_bits_to_float2(input_pairs[pair]);
-        maximum        = fmaxf(maximum, fabsf(values[item].x));
-        maximum        = fmaxf(maximum, fabsf(values[item].y));
-    }
-    maximum = common::warp_max(maximum);
-    if (lane == 0) { warp_maxima[warp] = maximum; }
-    __syncthreads();
-    if (warp == 0) {
-        maximum = lane < warps ? warp_maxima[lane] : 0.0F;
-        maximum = common::warp_max(maximum);
-        if (lane == 0) { token_scale = maximum > 0.0F ? maximum / 448.0F : 0.0F; }
-    }
-    __syncthreads();
-
-    const float scale   = token_scale;
-    const float inverse = scale > 0.0F ? 1.0F / scale : 0.0F;
-#pragma unroll
-    for (int item = 0; item < pairs_per_thread; ++item) {
-        const int pair      = tid + item * Threads;
-        const float2 scaled = make_float2(values[item].x * inverse, values[item].y * inverse);
-        output_pairs[pair]  = __nv_cvt_float2_to_fp8x2(scaled, __NV_SATFINITE, __NV_E4M3);
-    }
-    if (tid == 0) { scales[token] = scale; }
-}
-
-void launch_quantize_k2048(const Tensor& x, Fp8A8Workspace workspace, cudaStream_t stream) {
-    if (workspace.codes == nullptr || workspace.scales == nullptr) {
-        throw std::invalid_argument("fp8 A8 requires caller workspace");
-    }
-    if (x.ne[1] <= 0) { return; }
-    constexpr int kThreads = 256;
-    fp8_a8_quantize_k2048_kernel<kInputRows, kThreads><<<x.ne[1], kThreads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data), workspace.codes, workspace.scales);
-    CUDA_CHECK(cudaGetLastError());
-}
-
 void launch_a8(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                Fp8A8Workspace workspace, cudaStream_t stream) {
-    launch_quantize_k2048(x, workspace, stream);
+    launch_fp8_a8_quantize(x, weight, workspace, stream);
     const Output output = gdn_output(qkv, z);
     const auto operands = fp8_a8_operands<Scale>(weight, workspace, x.ne[1]);
     const auto launch   = [&]<class Schedule>() {

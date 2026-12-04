@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/linear_attention/gated_delta_net/recurrence/launch.h"
 #include "ops/linear_attention/gated_delta_net/kernels/transition.cuh"
@@ -183,14 +184,17 @@ template <bool NormalizeInputs, class StateT>
 __global__ void __launch_bounds__(common::kWarpSize* kNumWarps, 2)
     recurrent_batch_update_kernel(BatchUpdateAccess<StateT> access) {
     const RecurrentCoordinates coord = access.coordinates();
+    pdl::wait_for_dependencies();
     if (access.valid_columns && !access.valid_columns[coord.batch]) {
         zero_output_suffix(access, coord, 0, 1);
+        if (threadIdx.x == 0 && threadIdx.y == 0) pdl::trigger_dependents();
         return;
     }
     __align__(16) float state[kDvPerWarp][kQkPerLane];
     load_state_tile(state, access.state_read_base(coord), coord);
     run_recurrent_sequence<NormalizeInputs, OutputEffects>(state, access, coord, 1);
     store_state_tile(state, access.state_write_base(coord), coord);
+    if (threadIdx.x == 0 && threadIdx.y == 0) pdl::trigger_dependents();
 }
 
 } // namespace ninfer::ops::detail::gated_delta_net

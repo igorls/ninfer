@@ -55,21 +55,30 @@ template <int Features, int Block, int Width, bool WithConv, bool Ragged>
 void launch_conv_norm(const ConvArguments& a, cudaStream_t stream) {
     if constexpr (!WithConv) launch_tiled_conv<Features, Ragged>(a, stream);
     const auto groups = std::int64_t(a.tokens) * a.batch * kStreams;
-    conv_norm_kernel<Features, Block, Width, WithConv, Ragged>
-        <<<conv_grid(groups), Block, 0, stream>>>(a);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_dependent(
+        {dim3(conv_grid(groups)), dim3(Block), 0, stream},
+        conv_norm_kernel<Features, Block, Width, WithConv, Ragged>, a));
 }
 
 using ConvLaunch = void (*)(const ConvArguments&, cudaStream_t);
 
 template <int Features, bool Ragged>
 ConvLaunch select_conv(const ConvArguments& a, bool paired, bool wide_history,
-                       int multiprocessors) {
+                       bool wide16_history, int multiprocessors) {
     const auto columns = std::int64_t(a.tokens) * a.batch;
     if (a.normalized) {
         if (!paired) return launch_conv_norm<Features, 256, 1, true, Ragged>;
-        if (columns * kStreams <= 2LL * multiprocessors)
+        if (columns * kStreams <= 2LL * multiprocessors) {
+            if constexpr (Features == 2048) {
+                bool aligned16 = wide16_history;
+                for (const auto* p : {a.kernel, a.history, a.records, a.norm})
+                    aligned16 &= reinterpret_cast<std::uintptr_t>(p) % 16 == 0;
+                aligned16 &= a.history_column % 8 == 0 && a.record_column % 8 == 0;
+                if constexpr (!Ragged) aligned16 &= a.record_batch % 8 == 0;
+                if (aligned16) return launch_conv_norm<Features, 256, 8, true, Ragged>;
+            }
             return launch_conv_norm<Features, 512, 2, true, Ragged>;
+        }
 #if NINFER_TARGET_SPARK
         if (columns >= 1024) {
             bool aligned = wide_history;
@@ -107,14 +116,15 @@ void execute_conv(const Tensor& residual, const Tensor& gated, const Tensor& ker
         args.cu_seqlens   = static_cast<const std::int32_t*>(ragged->cu_seqlens.data);
         args.token_to_seq = static_cast<const std::int32_t*>(ragged->token_to_seq.data);
     }
-    const bool wide = field_aligned(before.history, 8);
-    const int sms   = execution.multiprocessor_count();
+    const bool wide   = field_aligned(before.history, 8);
+    const bool wide16 = field_aligned(before.history, 16);
+    const int sms     = execution.multiprocessor_count();
     const auto launch =
         features == 2048
-            ? (args.token_to_seq ? select_conv<2048, true>(args, paired, wide, sms)
-                                 : select_conv<2048, false>(args, paired, wide, sms))
-            : (args.token_to_seq ? select_conv<2560, true>(args, paired, wide, sms)
-                                 : select_conv<2560, false>(args, paired, wide, sms));
+            ? (args.token_to_seq ? select_conv<2048, true>(args, paired, wide, wide16, sms)
+                                 : select_conv<2048, false>(args, paired, wide, wide16, sms))
+            : (args.token_to_seq ? select_conv<2560, true>(args, paired, wide, wide16, sms)
+                                 : select_conv<2560, false>(args, paired, wide, wide16, sms));
     launch(args, execution.stream());
 }
 } // namespace

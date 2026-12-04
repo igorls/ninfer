@@ -1,5 +1,6 @@
 #include "ops/linear_attention/gated_delta_net/input_conv/projected_conv.h"
 #include "core/device.h"
+#include "core/pdl.cuh"
 #include "core/platform.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/kernels/conv.cuh"
 #include <cuda_bf16.h>
@@ -25,6 +26,11 @@ __global__ void gdn_projected_conv_kernel(
     const auto destination =
         CausalConvSplitOutput3<__nv_bfloat16, QueryRows, KeyRows, ValueRows>{query, key, value}
             .column(row);
+    const float w0 = __bfloat162float(conv_weight[row]);
+    const float w1 = __bfloat162float(conv_weight[Channels + row]);
+    const float w2 = __bfloat162float(conv_weight[2LL * Channels + row]);
+    const float w3 = __bfloat162float(conv_weight[3LL * Channels + row]);
+    pdl::wait_for_dependencies();
     for (std::int64_t batch = blockIdx.y; batch < batch_count; batch += gridDim.y) {
         std::int32_t valid = valid_columns == nullptr ? width : valid_columns[batch];
         valid              = valid < 0 ? 0 : (valid > width ? width : valid);
@@ -37,10 +43,6 @@ __global__ void gdn_projected_conv_kernel(
         float s0                        = __bfloat162float(state_read[initial_base + row]);
         float s1       = __bfloat162float(state_read[initial_base + Channels + row]);
         float s2       = __bfloat162float(state_read[initial_base + 2LL * Channels + row]);
-        const float w0 = __bfloat162float(conv_weight[row]);
-        const float w1 = __bfloat162float(conv_weight[Channels + row]);
-        const float w2 = __bfloat162float(conv_weight[2LL * Channels + row]);
-        const float w3 = __bfloat162float(conv_weight[3LL * Channels + row]);
 
         for (std::int32_t token = 0; token < width; ++token) {
             const std::int64_t column = static_cast<std::int64_t>(batch) * width + token;
@@ -58,6 +60,7 @@ __global__ void gdn_projected_conv_kernel(
             s2 = p;
         }
     }
+    if (threadIdx.x == 0) pdl::trigger_dependents();
 }
 
 template <int Channels, int QueryRows, int KeyRows, int ValueRows, class Publish>
@@ -67,11 +70,14 @@ void launch(const Tensor& projected, const Tensor& conv_weight,
     constexpr int kDefaultThreads = 256;
     const std::int32_t width      = projected.ne[1];
     const std::int32_t batch      = projected.ne[2];
-    if constexpr (Channels == 10240) {
-        if (width == 4 && batch == 1) {
-            constexpr int kT4Threads = 64;
-            gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 4>
-                <<<(Channels + kT4Threads - 1) / kT4Threads, kT4Threads, 0, stream>>>(
+    if constexpr (Channels == 10240 || Channels == 8192) {
+        if (batch == 1 && (Channels == 8192 || width == 4)) {
+            constexpr int kNarrowThreads = 64;
+            if (width == 4) {
+                CUDA_CHECK(pdl::launch_dependent(
+                    {dim3((Channels + kNarrowThreads - 1) / kNarrowThreads), dim3(kNarrowThreads),
+                     0, stream},
+                    gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 4, Publish>,
                     static_cast<const __nv_bfloat16*>(projected.data),
                     static_cast<const __nv_bfloat16*>(conv_weight.data),
                     reinterpret_cast<const __nv_bfloat16*>(
@@ -82,26 +88,42 @@ void launch(const Tensor& projected, const Tensor& conv_weight,
                         : static_cast<const std::int32_t*>(valid_columns.data),
                     static_cast<const std::int64_t*>(state_read.records.byte_offsets.data),
                     static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-                    static_cast<__nv_bfloat16*>(value.data), width, batch, publish);
-            CUDA_CHECK(cudaGetLastError());
+                    static_cast<__nv_bfloat16*>(value.data), width, batch, publish));
+                return;
+            }
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3((Channels + kNarrowThreads - 1) / kNarrowThreads), dim3(kNarrowThreads), 0,
+                 stream},
+                gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 0, Publish>,
+                static_cast<const __nv_bfloat16*>(projected.data),
+                static_cast<const __nv_bfloat16*>(conv_weight.data),
+                reinterpret_cast<const __nv_bfloat16*>(
+                    (static_cast<const std::byte*>(state_read.records.storage.data) +
+                     state_read.field.tensor.region.offset)),
+                valid_columns.data == nullptr
+                    ? nullptr
+                    : static_cast<const std::int32_t*>(valid_columns.data),
+                static_cast<const std::int64_t*>(state_read.records.byte_offsets.data),
+                static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
+                static_cast<__nv_bfloat16*>(value.data), width, batch, publish));
             return;
         }
     }
     const dim3 grid((Channels + kDefaultThreads - 1) / kDefaultThreads,
                     static_cast<unsigned>(std::min(batch, 65535)));
-    gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 0>
-        <<<grid, kDefaultThreads, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(projected.data),
-            static_cast<const __nv_bfloat16*>(conv_weight.data),
-            reinterpret_cast<const __nv_bfloat16*>(
-                (static_cast<const std::byte*>(state_read.records.storage.data) +
-                 state_read.field.tensor.region.offset)),
-            valid_columns.data == nullptr ? nullptr
-                                          : static_cast<const std::int32_t*>(valid_columns.data),
-            static_cast<const std::int64_t*>(state_read.records.byte_offsets.data),
-            static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-            static_cast<__nv_bfloat16*>(value.data), width, batch, publish);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_dependent(
+        {grid, dim3(kDefaultThreads), 0, stream},
+        gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 0, Publish>,
+        static_cast<const __nv_bfloat16*>(projected.data),
+        static_cast<const __nv_bfloat16*>(conv_weight.data),
+        reinterpret_cast<const __nv_bfloat16*>(
+            (static_cast<const std::byte*>(state_read.records.storage.data) +
+             state_read.field.tensor.region.offset)),
+        valid_columns.data == nullptr ? nullptr
+                                      : static_cast<const std::int32_t*>(valid_columns.data),
+        static_cast<const std::int64_t*>(state_read.records.byte_offsets.data),
+        static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
+        static_cast<__nv_bfloat16*>(value.data), width, batch, publish));
 }
 
 template <class Publish>

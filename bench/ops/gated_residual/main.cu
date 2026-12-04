@@ -8,12 +8,14 @@ using namespace ninfer;
 using namespace ninfer::bench;
 
 namespace {
-std::size_t mix_weight_bytes(hc::Op op, bool fp8 = false) {
+std::size_t mix_weight_bytes(hc::Op op, int width, bool fp8 = false) {
+    const int rank  = width / 8;
+    const int total = width * hc::kStreams;
     if (fp8)
-        return std::size_t(2) * 640 * 20480 + 2 * (640 + 20480) +
-               (op == hc::Op::BlockMix ? std::size_t(4) * 20480 * 2 : 0);
-    const int down_rows = hc::kRank + (op == hc::Op::BlockMix ? hc::kStreams : 0);
-    return std::size_t(hc::kWidth) * hc::kStreams * (down_rows + hc::kRank) * 2;
+        return std::size_t(2) * rank * total + 2 * (rank + total) +
+               (op == hc::Op::BlockMix ? std::size_t(4) * total * 2 : 0);
+    const int down_rows = rank + (op == hc::Op::BlockMix ? hc::kStreams : 0);
+    return std::size_t(total) * (down_rows + rank) * 2;
 }
 
 std::size_t logical_bytes(hc::Op op, int columns, int width, bool fp8_mix) {
@@ -40,7 +42,7 @@ std::size_t logical_bytes(hc::Op op, int columns, int width, bool fp8_mix) {
     case hc::Op::FinalMix:
         // Public operand traffic is a lower bound: private staging, repeated reads and
         // cache/writeback traffic depend on the selected implementation.
-        return mix_weight_bytes(op, fp8_mix) + residual + block +
+        return mix_weight_bytes(op, width, fp8_mix) + residual + block +
                (op == hc::Op::BlockMix ? injection : 0);
     }
     throw std::logic_error("unknown HC Op");
@@ -76,7 +78,7 @@ int main(int argc, char** argv) {
                             ? (options.policy == ops::LinearPolicy::AllowA8 ? "allow_a8" : "a16")
                             : "none";
                     row.n = f.width;
-                    row.k = hc::mixes(options.op) ? (options.fp8_mix ? 640 : hc::kRank) : 0;
+                    row.k = hc::mixes(options.op) ? f.width / 8 : 0;
                     row.value_heads     = hc::kStreams;
                     row.tokens          = tokens;
                     row.batch           = options.batch;
@@ -90,12 +92,14 @@ int main(int argc, char** argv) {
                              format_metric(bytes / (result.gpu.median_us * 1000.0), 3, "") + ',' +
                              format_metric(bytes / (kRoofline.memory_gbs * 1000.0), 3, "");
                     if (hc::mixes(options.op)) {
-                        const auto weights = mix_weight_bytes(options.op, options.fp8_mix);
+                        const auto weights = mix_weight_bytes(options.op, f.width, options.fp8_mix);
+                        const int rank     = f.width / 8;
+                        const int total    = f.width * hc::kStreams;
                         // Two FLOPs per represented matrix element and column, including injection.
                         const double flops =
                             (options.fp8_mix
-                                 ? double(std::size_t(4) * 640 * 20480 +
-                                          (options.op == hc::Op::BlockMix ? std::size_t(8) * 20480
+                                 ? double(std::size_t(4) * rank * total +
+                                          (options.op == hc::Op::BlockMix ? std::size_t(8) * total
                                                                           : 0))
                                  : double(weights)) *
                             m;
@@ -109,13 +113,13 @@ int main(int argc, char** argv) {
                 }
         };
         if (hc::mixes(options.op) && options.fp8_mix) {
-            const hc::Fp8MixWeights weights(options.op, options.policy);
+            const hc::Fp8MixWeights weights(options.op, options.policy, options.width);
             for (int tokens : options.tokens) {
                 hc::Fp8MixFixture f(options, tokens, weights);
                 measure(tokens, f);
             }
         } else if (hc::mixes(options.op)) {
-            const hc::Bf16MixWeights weights(options.op);
+            const hc::Bf16MixWeights weights(options.op, options.width);
             for (int tokens : options.tokens) {
                 hc::Bf16MixFixture f(options, tokens, weights);
                 measure(tokens, f);

@@ -134,8 +134,7 @@ inline Options parse(int argc, char** argv) {
     }
     if (have_tokens && have_sweep)
         throw std::invalid_argument("tokens and sweep are mutually exclusive");
-    if (have_width && mixes(o.op))
-        throw std::invalid_argument("--width applies to the norm/combine benchmark fixture");
+    if (!have_width && mixes(o.op) && o.fp8_mix) o.width = 5120;
     if (have_mix_format && !mixes(o.op))
         throw std::invalid_argument("mix-format applies to mixer fixtures");
     if (have_policy && (!mixes(o.op) || !o.fp8_mix))

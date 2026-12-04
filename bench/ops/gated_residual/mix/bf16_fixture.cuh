@@ -20,16 +20,17 @@ inline Weight bf16_weight(const DeviceBuffer& buffer, int n, int k) {
 
 // The represented weights remain resident while M varies, as they do in a Program.
 struct Bf16MixWeights {
-    explicit Bf16MixWeights(Op form)
-        : op(form),
+    explicit Bf16MixWeights(Op form, int width = kWidth)
+        : width(width), rank(width / 8), op(form),
           down(make_bf16(
-              std::size_t(kRank + (op == Op::BlockMix ? kStreams : 0)) * kWidth * kStreams, 6203,
-              -std::sqrt(3.F / (kWidth * kStreams)), std::sqrt(3.F / (kWidth * kStreams)))),
-          up(make_bf16(std::size_t(kWidth) * kStreams * kRank, 6207, -4.F * std::sqrt(3.F / kRank),
-                       4.F * std::sqrt(3.F / kRank))),
-          wd(bf16_weight(down, kRank + (op == Op::BlockMix ? kStreams : 0), kWidth * kStreams)),
-          wu(bf16_weight(up, kWidth * kStreams, kRank)) {}
+              std::size_t(rank + (op == Op::BlockMix ? kStreams : 0)) * width * kStreams, 6203,
+              -std::sqrt(3.F / (width * kStreams)), std::sqrt(3.F / (width * kStreams)))),
+          up(make_bf16(std::size_t(width) * kStreams * rank, 6207, -4.F * std::sqrt(3.F / rank),
+                       4.F * std::sqrt(3.F / rank))),
+          wd(bf16_weight(down, rank + (op == Op::BlockMix ? kStreams : 0), width * kStreams)),
+          wu(bf16_weight(up, width * kStreams, rank)) {}
 
+    int width, rank;
     Op op;
     DeviceBuffer down, up;
     Weight wd, wu;
@@ -37,18 +38,19 @@ struct Bf16MixWeights {
 
 struct Bf16MixFixture {
     Bf16MixFixture(const Options& options, int tokens, const Bf16MixWeights& resident)
-        : weights(resident), op(options.op), m(columns(tokens, options.batch)),
-          input(make_bf16(std::size_t(kWidth) * kStreams * m, 6201, -1.F, 1.F)),
-          output(make_zeros(std::size_t(kWidth) * m * sizeof(__nv_bfloat16))),
+        : width(resident.width), rank(resident.rank), weights(resident), op(options.op),
+          m(columns(tokens, options.batch)),
+          input(make_bf16(std::size_t(width) * kStreams * m, 6201, -1.F, 1.F)),
+          output(make_zeros(std::size_t(width) * m * sizeof(__nv_bfloat16))),
           injection(op == Op::BlockMix ? make_zeros(std::size_t(kStreams) * m * sizeof(float))
                                        : DeviceBuffer{}),
-          wd(bf16_weight(weights.down, kRank, kWidth * kStreams)),
-          wi([&] { auto w = bf16_weight(weights.down, kStreams, kWidth * kStreams);
-                    w.qdata = static_cast<const std::byte*>(w.qdata) + std::size_t(kRank) * kWidth * kStreams * 2;
+          wd(bf16_weight(weights.down, rank, width * kStreams)),
+          wi([&] { auto w = bf16_weight(weights.down, kStreams, width * kStreams);
+                    w.qdata = static_cast<const std::byte*>(w.qdata) + std::size_t(rank) * width * kStreams * 2;
                     return w; }()),
-          wu(bf16_weight(weights.up, kWidth * kStreams, kRank)),
-          z(input.span(), DType::BF16, {kWidth, kStreams, m}),
-          x(output.span(), DType::BF16, {kWidth, m}),
+          wu(bf16_weight(weights.up, width * kStreams, rank)),
+          z(input.span(), DType::BF16, {width, kStreams, m}),
+          x(output.span(), DType::BF16, {width, m}),
           j(injection.size() ? Tensor(injection.span(), DType::FP32, {kStreams, m}) : Tensor{}),
           capacity(
               op == Op::BlockMix
@@ -69,7 +71,7 @@ struct Bf16MixFixture {
 
     std::size_t workspace_peak() const { return arena.peak_used(); }
 
-    static constexpr int width = kWidth;
+    int width, rank;
     const Bf16MixWeights& weights;
     Op op;
     int m;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/device.h"
+#include "core/pdl.cuh"
 #include "ops/softmax_attention/qsa/indexer/work_map.cuh"
 #include "ops/softmax_attention/kernels/topk_512.cuh"
 
@@ -26,6 +28,7 @@ __launch_bounds__(256) void indexer_select_all_kernel(const __grid_constant__ In
     const int slots = a.width * a.batch;
     for (std::int64_t slot = blockIdx.x; slot < slots; slot += gridDim.x)
         indexer_store_all(a, slot, a.visible(slot));
+    if (threadIdx.x == 0) pdl::trigger_dependents();
 }
 
 __global__ __launch_bounds__(256) void indexer_select_all_ragged_kernel(
@@ -39,12 +42,12 @@ inline void launch_indexer_select_all(RaggedIndexerArguments a, int workers, cud
     indexer_select_all_ragged_kernel<<<workers, 256, 0, stream>>>(a);
 }
 
-__global__ void indexer_idle_kernel() {}
+__global__ void indexer_idle_kernel(int) { pdl::trigger_dependents(); }
 
 inline void launch_indexer_select_all(IndexerArguments a, int workers, cudaStream_t stream) {
     indexer_select_all_kernel<<<workers, 256, 0, stream>>>(a);
-    indexer_idle_kernel<<<1, 1, 0, stream>>>();
-    indexer_idle_kernel<<<1, 1, 0, stream>>>();
+    CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(1), 0, stream}, indexer_idle_kernel, 0));
+    CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(1), 0, stream}, indexer_idle_kernel, 0));
 }
 
 template <int Partition>
@@ -61,12 +64,18 @@ template <int Partition, int Bits, int Copies, class Arguments = IndexerArgument
 __global__
 __launch_bounds__(256) void indexer_single_select_kernel(const __grid_constant__ Arguments a) {
     __shared__ Top512Storage<Bits, Copies> radix;
+    if (threadIdx.x == 0) pdl::trigger_dependents();
+    bool waited     = false;
     const int slots = a.width * a.batch;
     for (std::int64_t slot = blockIdx.x; slot < slots; slot += gridDim.x) {
         const int visible = a.visible(slot);
         if (visible <= kIndexerSelected) {
             indexer_store_all(a, slot, visible);
             continue;
+        }
+        if (!waited) {
+            pdl::wait_for_dependencies();
+            waited = true;
         }
         std::uint64_t keys[Partition / 256];
         indexer_load_score_keys<Partition>(keys, a.scores + slot * a.columns, 0, visible);
@@ -86,9 +95,15 @@ __launch_bounds__(256,
                                   IndexerJobs<MaxQueries>>
         jobs;
     __shared__ Top512Storage<Bits, Copies> radix;
+    if (threadIdx.x == 0) pdl::trigger_dependents();
+    bool waited = false;
     for_each_indexer_job_group<MaxQueries, BatchedLoop>(
         a, [&](const auto& group, int worker, int stride) {
         if (!jobs.template build<1, Partition>(group)) return;
+        if (!waited) {
+            pdl::wait_for_dependencies();
+            waited = true;
+        }
         const int total = jobs.prefix[jobs.groups];
         for (int step = worker; step < total; step += stride) {
             const int job  = Reverse ? total - 1 - step : step;
@@ -120,6 +135,7 @@ template <int Partition, int Bits, int Copies, int MaxPartitions,
           class Arguments = IndexerArguments>
 __global__ __launch_bounds__(256) void indexer_finish_kernel(const __grid_constant__ Arguments a) {
     __shared__ Top512Storage<Bits, Copies> radix;
+    if (threadIdx.x == 0) pdl::trigger_dependents();
     const int slot = blockIdx.x, tid = threadIdx.x, visible = a.visible(slot);
     if (visible <= kIndexerSelected) {
         indexer_store_all(a, slot, visible);
@@ -135,6 +151,7 @@ __global__ __launch_bounds__(256) void indexer_finish_kernel(const __grid_consta
     const auto* input = a.candidates + std::int64_t(slot) * a.partitions * kIndexerSelected;
     const auto column = a.column(slot);
     if (tid == 0) a.counts[column] = kIndexerSelected;
+    pdl::wait_for_dependencies();
 
     if constexpr (MaxPartitions <= 16) {
         constexpr int Items = MaxPartitions * kIndexerSelected / 256;
@@ -198,20 +215,32 @@ __global__ __launch_bounds__(256) void indexer_finish_kernel(const __grid_consta
 
 template <int Bits, int Copies, class Arguments>
 void launch_indexer_single_select(Arguments a, int workers, cudaStream_t stream) {
-    indexer_single_select_kernel<kIndexerPartition, Bits, Copies><<<workers, 256, 0, stream>>>(a);
-    if constexpr (!Arguments::ragged) indexer_idle_kernel<<<1, 1, 0, stream>>>();
+    CUDA_CHECK(pdl::launch_dependent(
+        {dim3(workers), dim3(256), 0, stream},
+        indexer_single_select_kernel<kIndexerPartition, Bits, Copies, Arguments>, a));
+    if constexpr (!Arguments::ragged) {
+        CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(1), 0, stream}, indexer_idle_kernel, 0));
+    }
 }
 
 template <int Bits, int Copies, class Arguments>
 void launch_indexer_finish(Arguments a, cudaStream_t stream) {
     const int slots = a.width * a.batch;
     if (a.partitions <= 4)
-        indexer_finish_kernel<kIndexerPartition, Bits, Copies, 4><<<slots, 256, 0, stream>>>(a);
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(slots), dim3(256), 0, stream},
+            indexer_finish_kernel<kIndexerPartition, Bits, Copies, 4, Arguments>, a));
     else if (a.partitions <= 16)
-        indexer_finish_kernel<kIndexerPartition, Bits, Copies, 16><<<slots, 256, 0, stream>>>(a);
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(slots), dim3(256), 0, stream},
+            indexer_finish_kernel<kIndexerPartition, Bits, Copies, 16, Arguments>, a));
     else if (a.partitions <= 32)
-        indexer_finish_kernel<kIndexerPartition, Bits, Copies, 32><<<slots, 256, 0, stream>>>(a);
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(slots), dim3(256), 0, stream},
+            indexer_finish_kernel<kIndexerPartition, Bits, Copies, 32, Arguments>, a));
     else
-        indexer_finish_kernel<kIndexerPartition, Bits, Copies, 64><<<slots, 256, 0, stream>>>(a);
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(slots), dim3(256), 0, stream},
+            indexer_finish_kernel<kIndexerPartition, Bits, Copies, 64, Arguments>, a));
 }
 } // namespace ninfer::ops::detail::qsa

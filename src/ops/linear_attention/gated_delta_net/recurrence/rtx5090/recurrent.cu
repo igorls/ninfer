@@ -57,9 +57,15 @@ void launch_recurrent_batch_update_fixed(const Tensor& q, const Tensor& k, const
     for (std::int64_t begin = 0; begin < q.ne[3]; begin += 65535) {
         access.batch_begin = static_cast<int>(begin);
         grid.y             = static_cast<unsigned>(std::min<std::int64_t>(65535, q.ne[3] - begin));
-        recurrent_batch_update_kernel<NormalizeInputs, StateT><<<grid, block, 0, stream>>>(access);
+        if (begin == 0) {
+            CUDA_CHECK(pdl::launch_dependent(
+                {grid, block, 0, stream},
+                recurrent_batch_update_kernel<NormalizeInputs, StateT>, access));
+        } else {
+            recurrent_batch_update_kernel<NormalizeInputs, StateT><<<grid, block, 0, stream>>>(access);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 template <bool Normalize, class StateT>

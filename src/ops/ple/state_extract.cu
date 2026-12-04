@@ -1,3 +1,4 @@
+#include "core/pdl.cuh"
 #include "ops/common/host/launch.h"
 #include "ops/ple/operands.h"
 
@@ -20,6 +21,7 @@ __global__ void extract_kernel(const __grid_constant__ ExtractArguments a) {
     constexpr int width = sizeof(Word) / 2;
     const int c         = (blockIdx.x * blockDim.x + threadIdx.x) * width;
     if (c >= Channels) return;
+    pdl::wait_for_dependencies();
     const int b = blockIdx.y;
     if (a.live && !a.live[b]) return;
     const int accepted = a.accepted[b];
@@ -29,14 +31,12 @@ __global__ void extract_kernel(const __grid_constant__ ExtractArguments a) {
     const auto record_start = Ragged ? std::int64_t(a.record_starts[b]) * a.record_column
                                      : std::int64_t(b) * a.record_batch;
     const auto* records     = a.records + record_start + c;
-    // Load the complete result before writing: this row may update its source in place.
     Word values[kHistory];
 #pragma unroll
     for (int j = 0; j < kHistory; ++j) {
         const int k = accepted - kHistory + j;
-        const auto* p =
-            k < 0 ? before + (k + kHistory) * a.before_column : records + k * a.record_column;
-        values[j] = *reinterpret_cast<const Word*>(p);
+        values[j]   = k < 0 ? *reinterpret_cast<const Word*>(before + (k + kHistory) * a.before_column)
+                            : *reinterpret_cast<const Word*>(records + k * a.record_column);
     }
 #pragma unroll
     for (int j = 0; j < kHistory; ++j)
@@ -45,7 +45,9 @@ __global__ void extract_kernel(const __grid_constant__ ExtractArguments a) {
 
 template <int Channels, class Word, bool Ragged>
 void launch_extract(const ExtractArguments& args, int batch, cudaStream_t stream) {
-    constexpr int threads = sizeof(Word) == 4 ? 128 : 256;
+    constexpr int threads = sizeof(Word) == 16 ? 64 : sizeof(Word) == 4 ? 128 : 256;
+    constexpr int per_cta = threads * (sizeof(Word) / 2);
+    static_assert(Channels % per_cta == 0);
     common::for_each_token_slice(batch, 1, [&](int offset, int count) {
         auto slice = args;
         slice.source += offset;
@@ -56,17 +58,32 @@ void launch_extract(const ExtractArguments& args, int batch, cudaStream_t stream
             slice.record_starts += offset;
         else
             slice.records += std::int64_t(offset) * args.record_batch;
-        extract_kernel<Channels, Word, Ragged>
-            <<<dim3(Channels / 256, count), threads, 0, stream>>>(slice);
+        if (offset == 0) {
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(Channels / per_cta, count), dim3(threads), 0, stream},
+                extract_kernel<Channels, Word, Ragged>, slice));
+        } else {
+            extract_kernel<Channels, Word, Ragged>
+                <<<dim3(Channels / per_cta, count), threads, 0, stream>>>(slice);
+            CUDA_CHECK(cudaGetLastError());
+        }
     });
-    CUDA_CHECK(cudaGetLastError());
 }
 
 using ExtractLaunch = void (*)(const ExtractArguments&, int, cudaStream_t);
 
+inline bool vec16_aligned(const Tensor& t) {
+    if (reinterpret_cast<std::uintptr_t>(t.data) % 16 != 0) return false;
+    for (int d = 1; d <= 3; ++d)
+        if (t.ne[d] > 1 && t.nb[d] % 16 != 0) return false;
+    return true;
+}
+
 template <int Channels, bool Ragged>
 ExtractLaunch select_extract(const ConstStateFieldView& before, const Tensor& records,
                              const StateFieldView& after) {
+    if (field_aligned(before, 16) && field_aligned(after, 16) && vec16_aligned(records))
+        return launch_extract<Channels, uint4, Ragged>;
     return field_aligned(before, 4) && field_aligned(after, 4) && pair_aligned(records)
                ? launch_extract<Channels, std::uint32_t, Ragged>
                : launch_extract<Channels, std::uint16_t, Ragged>;

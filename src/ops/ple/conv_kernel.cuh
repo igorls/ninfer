@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/ple/operands.h"
 #include "ops/common/numeric/math.cuh"
 #include "ops/common/numeric/convert.cuh"
@@ -166,6 +167,7 @@ __global__ void conv_norm_kernel(const __grid_constant__ ConvArguments a) {
     __shared__ float sums[Block / 32];
     __shared__ float inverse;
     const std::int64_t work = std::int64_t(a.tokens) * a.batch * kStreams;
+    pdl::wait_for_dependencies();
     for (std::int64_t job = blockIdx.x; job < work; job += gridDim.x) {
         const auto column = job / kStreams;
         const int s       = job % kStreams;
@@ -235,6 +237,7 @@ __global__ void conv_norm_kernel(const __grid_constant__ ConvArguments a) {
         }
         __syncthreads();
     }
+    if (threadIdx.x == 0) pdl::trigger_dependents();
 }
 
 } // namespace ninfer::ops::detail::ple
