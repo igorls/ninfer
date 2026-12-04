@@ -38,6 +38,8 @@ OutputResources::OutputResources(const models::frontend::TextResources& resource
            collect_special_literals(resources, {"</think>", "<tool_call>", "</tool_call>"})),
       close_serialization(tight_reasoning_close ? kTightReasoningCloseSerialization
                                                 : kCanonicalReasoningCloseSerialization),
+      text_framing_specials(
+          collect_special_literals(resources, {"</think>", "<tool_call>", "</tool_call>"})),
       tool_framing_specials(
           collect_special_literals(resources, {"<tool_call>", "</tool_call>"})) {
     const auto& control = resources.control_tokens;
@@ -113,10 +115,13 @@ models::frontend::OutputSession create_output_session(
     }
     const bool has_tools =
         (tool_contract && !tool_contract->tools.empty()) || prompt.has_tool_history;
-    if (!constraint && !tool_constraint && has_tools)
-        output.preserve_special_tokens = true;
     std::vector<TokenId> allowed_specials;
-    if (has_tools && !output.raw) allowed_specials = resources.tool_framing_specials;
+    if (!output.raw) {
+        if (matcher)
+            allowed_specials = resources.text_framing_specials;
+        else if (has_tools)
+            allowed_specials = resources.tool_framing_specials;
+    }
     std::unique_ptr<models::frontend::BodyDecoder> decoder;
     if (!output.raw) {
         auto tools = std::make_unique<ToolCallOutputDecoder>(std::move(tool_contract),

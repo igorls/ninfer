@@ -766,39 +766,48 @@ void parse_sampling(const Json& body, GenerationRequest& output) {
     }
 }
 
-struct TemplateOptions {
-    std::string kwargs_json;
-    std::optional<bool> enable_thinking;
-    std::optional<bool> preserve_thinking;
-};
-
-TemplateOptions parse_template_options(const Json& body) {
+void parse_template_options(const Json& body, GenerationRequest& output) {
     // Qwen's deployment examples use both top-level aliases and
     // chat_template_kwargs. vLLM/SGLang expose the kwargs form. They are normalized here so the
-    // Engine sees one value and conflicting aliases fail before execution.
-    TemplateOptions output;
+    // Engine, response builders, and rejection logs see one value and conflicting aliases fail
+    // before execution.
     output.enable_thinking   = get_optional_bool(body, "enable_thinking");
     output.preserve_thinking = get_optional_bool(body, "preserve_thinking");
 
     if (!body.contains("chat_template_kwargs") || body.at("chat_template_kwargs").is_null()) {
-        return output;
+        return;
     }
     const Json& kwargs = body.at("chat_template_kwargs");
     if (!kwargs.is_object()) {
         bad_request("chat_template_kwargs must be an object", "chat_template_kwargs");
     }
-    output.kwargs_json = kwargs.dump();
-    auto merge         = [&](const char* key, std::optional<bool>& top_level) {
+    output.chat_template_kwargs_json = kwargs.dump();
+    auto merge                       = [&](const char* key, std::optional<bool>& top_level) {
         const std::optional<bool> nested = get_optional_bool(kwargs, key);
         if (top_level && nested && *top_level != *nested) {
             bad_request(std::string("conflicting ") + key + " values", key,
-                                "conflicting_template_option");
+                        "conflicting_template_option");
         }
         if (nested) { top_level = nested; }
     };
     merge("enable_thinking", output.enable_thinking);
     merge("preserve_thinking", output.preserve_thinking);
-    return output;
+    if (kwargs.contains("reasoning_effort") && !kwargs.at("reasoning_effort").is_null()) {
+        if (!kwargs.at("reasoning_effort").is_string()) {
+            bad_request("reasoning_effort must be a string", "reasoning_effort",
+                        "invalid_template_option");
+        }
+        const auto nested =
+            parse_requested_reasoning_effort(kwargs.at("reasoning_effort").get<std::string>());
+        if (!nested) {
+            bad_request("invalid reasoning_effort", "reasoning_effort", "invalid_template_option");
+        }
+        if (output.reasoning_effort && *output.reasoning_effort != *nested) {
+            bad_request("conflicting reasoning_effort values", "reasoning_effort",
+                        "conflicting_template_option");
+        }
+        output.reasoning_effort = *nested;
+    }
 }
 
 void parse_thinking_budget(const Json& body, GenerationRequest& output) {
@@ -820,8 +829,8 @@ void parse_reasoning_effort(const Json& body, GenerationRequest& output) {
     const std::string value = body.at("reasoning_effort").get<std::string>();
     const std::optional<RequestedReasoningEffort> parsed = parse_requested_reasoning_effort(value);
     if (!parsed) {
-        bad_request("reasoning_effort must be one of none, minimal, low, medium, high, xhigh, or "
-                    "max",
+        bad_request("reasoning_effort must be one of none, off, minimal, low, medium, high, "
+                    "xhigh, or max",
                     "reasoning_effort");
     }
     output.reasoning_effort = *parsed;
@@ -922,10 +931,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_output_limit(body, limits, output);
     parse_reasoning_effort(body, output.generation);
     parse_thinking_budget(body, output.generation);
-    const TemplateOptions template_options      = parse_template_options(body);
-    output.generation.enable_thinking           = template_options.enable_thinking;
-    output.generation.preserve_thinking         = template_options.preserve_thinking;
-    output.generation.chat_template_kwargs_json = template_options.kwargs_json;
+    parse_template_options(body, output.generation);
     if (body.contains("response_format") && !body["response_format"].is_null())
         parse_json_output_format(body["response_format"], output.generation, "response_format",
                                  JsonFormatProtocol::Chat);

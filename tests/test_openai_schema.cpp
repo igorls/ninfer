@@ -867,7 +867,10 @@ int test_reasoning_and_extensions() {
                       "Chat Completions reasoning_effort:high did not name the supported efforts");
     body                         = base_request();
     body["chat_template_kwargs"] = Json{{"reasoning_effort", "minimal"}};
-    effort                       = api_error([&] { (void)semantics(parse(body).generation); });
+    const GenerationRequest minimal_kwargs = parse(body).generation;
+    failures += check(minimal_kwargs.reasoning_effort == RequestedReasoningEffort::Minimal,
+                      "chat_template_kwargs.reasoning_effort did not populate parsed request");
+    effort                       = api_error([&] { (void)semantics(minimal_kwargs); });
     failures += check(effort.code == "reasoning_effort_not_supported" &&
                           effort.param == "reasoning_effort" &&
                           effort.message == "Unexpected reasoning effort minimal. Supported types "
@@ -877,6 +880,26 @@ int test_reasoning_and_extensions() {
     failures +=
         check(semantics(parse(body).generation).reasoning_effort == ninfer::ReasoningEffort::Low,
               "a supported kwargs effort was not resolved");
+    body["reasoning_effort"] = "high";
+    failures += check(api_error([&] { (void)parse(body); }).code == "conflicting_template_option",
+                      "conflicting top-level and kwargs reasoning_effort not rejected at parse");
+    body                     = base_request();
+    body["reasoning_effort"] = "off";
+    const GenerationRequest off_effort = parse(body).generation;
+    failures += check(off_effort.reasoning_effort == RequestedReasoningEffort::None &&
+                          semantics(off_effort).enable_thinking == false &&
+                          semantics(off_effort).reasoning_effort == ninfer::ReasoningEffort::None,
+                      "Qwen4 reasoning_effort:off did not map cleanly to disabled thinking");
+    body                         = base_request();
+    body["chat_template_kwargs"] = Json{{"reasoning_effort", "off"}};
+    const GenerationRequest off_kwargs = parse(body).generation;
+    failures += check(off_kwargs.reasoning_effort == RequestedReasoningEffort::None &&
+                          semantics(off_kwargs).enable_thinking == false,
+                      "chat_template_kwargs.reasoning_effort:off did not disable thinking");
+    body["enable_thinking"] = true;
+    failures += check(api_error([&] { (void)semantics(parse(body).generation); }).code ==
+                          "conflicting_template_option",
+                      "reasoning_effort:off did not conflict with enable_thinking:true");
 
     body                        = base_request();
     body["repetition_penalty"]  = 1.0;

@@ -415,6 +415,14 @@ int main() {
     failures += check(started.at("request").at("requested_reasoning_effort") == "xhigh" &&
                           !started.at("request").contains("resolved_reasoning_effort"),
                       "requested and resolved reasoning effort are not distinguished");
+    {
+        RequestLogContext required_tool    = context;
+        required_tool.tool_choice.mode     = ToolChoiceMode::Required;
+        const Json required_started =
+            Json::parse(format_request_start_json("serve-test", 2001, required_tool));
+        failures += check(required_started.at("request").at("tool_choice") == "required",
+                          "required tool_choice logged as unknown instead of required");
+    }
     failures += check(started.at("request").at("preserve_thinking") == true &&
                           started.at("request").at("preserve_thinking_semantic_change") == true,
                       "resolved preserve-thinking metadata missing");

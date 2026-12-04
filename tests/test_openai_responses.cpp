@@ -1189,11 +1189,69 @@ int test_constrained_decoding() {
     return failures;
 }
 
+int test_template_kwargs_and_reasoning_stream_suffix() {
+    int failures = 0;
+    {
+        const Json body = {{"model", "qwen4-35b-a3b"},
+                           {"input", "hello"},
+                           {"chat_template_kwargs",
+                            Json{{"reasoning_effort", "low"}, {"enable_thinking", true}}}};
+        const auto req = parse_openai_responses_create_request(body, limits());
+        failures += check(req.prompt.generation.reasoning_effort == RequestedReasoningEffort::Low &&
+                              req.prompt.generation.enable_thinking == true,
+                          "Responses did not normalize chat_template_kwargs effort/thinking");
+        const auto resp = make_openai_response_object("resp_kw", 1, req, {}, sample_outcome());
+        failures += check(resp.body.at("reasoning").at("effort") == "low",
+                          "Responses echoed null effort when set via chat_template_kwargs");
+    }
+    {
+        const Json body = {{"model", "qwen4-35b-a3b"},
+                           {"input", "hello"},
+                           {"reasoning", Json{{"effort", "off"}}}};
+        const auto req  = parse_openai_responses_create_request(body, limits());
+        failures += check(req.prompt.generation.reasoning_effort == RequestedReasoningEffort::None,
+                          "Responses reasoning.effort:off did not normalize to None");
+    }
+    {
+        const Json conflict = {{"model", "qwen4-35b-a3b"},
+                               {"input", "hello"},
+                               {"reasoning", Json{{"effort", "high"}}},
+                               {"chat_template_kwargs", Json{{"reasoning_effort", "low"}}}};
+        const ApiError err =
+            api_error([&] { (void)parse_openai_responses_create_request(conflict, limits()); });
+        failures += check(err.status == 400 && err.code == "conflicting_template_option" &&
+                              err.param == "reasoning_effort",
+                          "Responses did not reject conflicting reasoning.effort and kwargs");
+    }
+    {
+        // Trailing unstreamed reasoning suffix must still emit a reasoning_text.delta before done.
+        const Json body = {{"model", "qwen4-35b-a3b"}, {"input", "hello"}, {"stream", true}};
+        const auto req  = parse_openai_responses_create_request(body, limits());
+        OpenAIResponsesEventStream stream("resp_rsuf", 1, req, {});
+        (void)stream.start();
+        (void)stream.reasoning_delta("part1");
+        GenerationOutcome outcome = sample_outcome();
+        outcome.reasoning         = "part1_suffix";
+        const auto finished       = stream.finish(outcome);
+        bool saw_suffix_delta     = false;
+        for (const std::string& raw : finished.events_before_terminal) {
+            if (raw.find("response.reasoning_text.delta") != std::string::npos &&
+                raw.find("\"_suffix\"") != std::string::npos) {
+                saw_suffix_delta = true;
+            }
+        }
+        failures += check(saw_suffix_delta,
+                          "Responses stream finish dropped trailing reasoning suffix delta");
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
     int failures = 0;
     failures += test_constrained_decoding();
+    failures += test_template_kwargs_and_reasoning_stream_suffix();
     failures += test_basic_request_and_resolution();
     failures += test_budgets_and_nonsemantic_hints();
     failures += test_typed_items_and_cache_markers();

@@ -23,6 +23,7 @@ public:
                     std::size_t grammar_cache_bytes, bool tight_reasoning_close = false);
     models::frontend::OutputResources text;
     std::string_view close_serialization = kCanonicalReasoningCloseSerialization;
+    std::vector<TokenId> text_framing_specials;
     std::vector<TokenId> tool_framing_specials;
     std::shared_ptr<const models::frontend::ReasoningFormat> normal;
     std::shared_ptr<const models::frontend::ReasoningFormat> constrained;

@@ -3098,6 +3098,110 @@ int test_qwen4_special_framing_and_tight_think() {
                               calls[0].arguments_json.find("Paris") != std::string::npos,
                           "constrained tool call dropped special <tool_call>/</tool_call> or leaked content");
     }
+
+    // 5) Unconstrained tool call preserves special <tool_call>/<tool_call> without leaking <|im_start|>.
+    {
+        ninfer::ChatMessage msg;
+        msg.role = ninfer::ChatRole::User;
+        msg.parts.push_back(
+            ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = "weather", .media = {}});
+        ninfer::PromptInput input;
+        input.messages.push_back(std::move(msg));
+        input.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+        input.options.enable_thinking = false;
+        input.options.tool_jsons      = {
+            R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}})"};
+        const auto tool_prompt = qwen4.prepare(std::move(input));
+        ninfer::ToolChoice free_auto;
+        free_auto.mode        = ninfer::ToolChoiceMode::Auto;
+        free_auto.constraints = ninfer::ToolConstraintMode::Automatic;
+        auto session          = qwen4.make_output_session(tool_prompt, {}, {}, {}, std::nullopt, free_auto);
+        std::vector<ninfer::TokenId> seq;
+        seq.push_back(im_start.front());
+        seq.push_back(tool_open.front());
+        for (auto id : qwen4.tokenize_text(
+                 "\n<function=get_weather>\n<parameter=city>\nLyon\n</parameter>\n</function>\n"))
+            seq.push_back(id);
+        seq.push_back(tool_end.front());
+        seq.push_back(im_end.front());
+        const auto dec   = session.preview_model(seq, 128, ninfer::FinishReason::OutputLimit);
+        const auto out   = session.commit_preview();
+        const auto calls = session.take_tool_calls();
+        failures += check(dec.finish_reason == ninfer::FinishReason::StopToken &&
+                              channel_text(out, ninfer::OutputChannel::Content).empty() &&
+                              calls.size() == 1 && calls[0].name == "get_weather" &&
+                              calls[0].arguments_json.find("Lyon") != std::string::npos,
+                          "unconstrained Qwen4 tool call leaked <|im_start|> or dropped tool tags");
+    }
+
+    // 6) Constrained JSON without tools preserves special </think> / <tool_call> inside JSON strings.
+    {
+        ninfer::ChatMessage msg;
+        msg.role = ninfer::ChatRole::User;
+        msg.parts.push_back(
+            ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = "json", .media = {}});
+        ninfer::PromptInput input;
+        input.messages.push_back(std::move(msg));
+        input.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+        input.options.enable_thinking = false;
+        const auto no_think           = qwen4.prepare(std::move(input));
+        auto session                  = qwen4.make_output_session(
+            no_think, {}, {}, {},
+            ninfer::OutputConstraint{.kind = ninfer::OutputConstraintKind::JsonObject});
+        std::vector<ninfer::TokenId> seq = qwen4.tokenize_text("{\"tag\":\"");
+        seq.push_back(think_end.front());
+        seq.push_back(tool_open.front());
+        for (auto id : qwen4.tokenize_text("\"}")) seq.push_back(id);
+        seq.push_back(im_end.front());
+        const auto dec = session.preview_model(seq, 128, ninfer::FinishReason::OutputLimit);
+        const auto out = session.commit_preview();
+        failures += check(dec.finish_reason == ninfer::FinishReason::StopToken &&
+                              channel_text(out, ninfer::OutputChannel::Content) ==
+                                  "{\"tag\":\"</think><tool_call>\"}",
+                          "constrained JSON stripped XGrammar-admitted special </think>/<tool_call>");
+    }
+
+    // 7) Qwen4-style template accepting only ('off','low','high','xhigh') works with ReasoningEffort::None and "off".
+    {
+        const std::string qwen4_effort_template =
+            "{%- if reasoning_effort is defined and reasoning_effort is not none -%}"
+            "{%- if reasoning_effort not in ('off', 'low', 'high', 'xhigh') -%}"
+            "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}"
+            "{%- endif -%}"
+            "{%- set eff = reasoning_effort -%}"
+            "{%- elif enable_thinking is defined and enable_thinking is false -%}"
+            "{%- set eff = 'off' -%}"
+            "{%- else -%}"
+            "{%- set eff = 'high' -%}"
+            "{%- endif -%}"
+            "<|im_start|>system\nReasoning effort is set to {{ eff }}.<|im_end|>\n"
+            "<|im_start|>user\n{{ messages[0].content }}<|im_end|>\n"
+            "<|im_start|>assistant\n{%- if eff != 'off' %}<think>\n{%- endif %}";
+        const auto compiled = fi::CompiledChatTemplate::resolve(qwen4_effort_template);
+        const auto& caps    = compiled.capabilities().reasoning_effort;
+        failures += check(caps.supported == std::vector<ninfer::ReasoningEffort>{
+                                                ninfer::ReasoningEffort::Low,
+                                                ninfer::ReasoningEffort::High,
+                                                ninfer::ReasoningEffort::XHigh} &&
+                              caps.default_effort == ninfer::ReasoningEffort::High,
+                          "Qwen4 effort capabilities were not observed");
+        const auto none_rendered = compiled.render(
+            {chat_message(ninfer::ChatRole::User, "hi")},
+            {.reasoning_effort = ninfer::ReasoningEffort::None});
+        const auto off_rendered = compiled.render(
+            {chat_message(ninfer::ChatRole::User, "hi")},
+            {.chat_template_kwargs_json = R"({"reasoning_effort":"off"})"});
+        const auto both_off_rendered = compiled.render(
+            {chat_message(ninfer::ChatRole::User, "hi")},
+            {.reasoning_effort          = ninfer::ReasoningEffort::None,
+             .chat_template_kwargs_json = R"({"reasoning_effort":"off"})"});
+        failures += check(!none_rendered.starts_in_reasoning &&
+                              none_rendered.text.find("Reasoning effort is set to off.") !=
+                                  std::string::npos &&
+                              off_rendered.text == none_rendered.text &&
+                              both_off_rendered.text == none_rendered.text,
+                          "Qwen4 template failed or diverged on ReasoningEffort::None vs off");
+    }
     return failures;
 }
 

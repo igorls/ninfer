@@ -3,3 +3,6 @@
 /third_party/spdlog/include/** -whitespace
 /third_party/spdlog/src/** -whitespace
 apps/ninfer-supervisor/dashboard.html text eol=lf
+eval/** text eol=lf
+tests/fixtures/**/*.json text eol=lf
+tools/chat_templates/*.jinja text eol=lf

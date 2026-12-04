@@ -495,14 +495,22 @@ OpenAIResponsesStreamFinish OpenAIResponsesEventStream::finish(const GenerationO
                                                std::make_move_iterator(events.begin()),
                                                std::make_move_iterator(events.end()));
     };
-    if (!outcome.reasoning.empty() && !impl_->reasoning_started) {
+    if (!outcome.reasoning.empty()) {
         append(impl_->ensure_reasoning());
-        impl_->reasoning_text = outcome.reasoning;
-        finished.events_before_terminal.push_back(sse(impl_->event(
-            "response.reasoning_text.delta", Json{{"item_id", impl_->ids.reasoning},
-                                                  {"output_index", impl_->reasoning_index},
-                                                  {"content_index", 0},
-                                                  {"delta", outcome.reasoning}})));
+        if (outcome.reasoning != impl_->reasoning_text) {
+            if (!outcome.reasoning.starts_with(impl_->reasoning_text)) {
+                throw std::logic_error("streamed reasoning does not match terminal reasoning");
+            }
+            const std::string suffix = outcome.reasoning.substr(impl_->reasoning_text.size());
+            if (!suffix.empty()) {
+                impl_->reasoning_text += suffix;
+                finished.events_before_terminal.push_back(sse(impl_->event(
+                    "response.reasoning_text.delta", Json{{"item_id", impl_->ids.reasoning},
+                                                          {"output_index", impl_->reasoning_index},
+                                                          {"content_index", 0},
+                                                          {"delta", suffix}})));
+            }
+        }
     }
     const char* reasoning_status =
         (!outcome.text.empty() || !outcome.tool_calls.empty()) ? "completed" : item_status;

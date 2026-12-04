@@ -52,6 +52,8 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     if (options.preserve_thinking)
         models::frontend::merge_template_option(context, "preserve_thinking",
                                                 *options.preserve_thinking);
+    if (context.contains("reasoning_effort") && context["reasoning_effort"] == "off")
+        context["reasoning_effort"] = "none";
     if (options.reasoning_effort) {
         const auto name = reasoning_effort_name(*options.reasoning_effort);
         if (name.empty()) throw std::invalid_argument("invalid reasoning effort");
@@ -67,17 +69,18 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     if (context.contains("reasoning_effort")) {
         const auto& effort = context["reasoning_effort"];
         if (!effort.is_string() ||
-            (effort != "none" && effort != "minimal" && effort != "low" && effort != "medium" &&
-             effort != "high" && effort != "xhigh" && effort != "max")) {
+            (effort != "none" && effort != "off" && effort != "minimal" && effort != "low" &&
+             effort != "medium" && effort != "high" && effort != "xhigh" && effort != "max")) {
             throw std::invalid_argument("invalid reasoning_effort template parameter");
         }
-        const bool thinking = effort != "none";
+        const bool thinking = effort != "none" && effort != "off";
         if (context.contains("enable_thinking") && context["enable_thinking"] != thinking) {
             throw RequestError(RequestErrorKind::ConflictingPromptOptions,
                                "reasoning_effort conflicts with enable_thinking",
                                "reasoning_effort");
         }
         context["enable_thinking"] = thinking;
+        if (!thinking) context.erase("reasoning_effort");
     }
     if (!context.contains("enable_thinking") && options.defaults.enable_thinking)
         context["enable_thinking"] = *options.defaults.enable_thinking;
