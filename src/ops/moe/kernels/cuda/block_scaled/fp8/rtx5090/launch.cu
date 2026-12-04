@@ -109,20 +109,20 @@ template <class G>
 void launch_vector_shape(const Tensor& x, const CudaSwiGLUExperts& experts,
                          const ExpertRoutes& routes, ExpertSubset subset, bool shared,
                          MoeEpilogue mode, Tensor& destination, const Storage& s,
-                         CudaExecutionView execution) {
+                         const Plan& plan, CudaExecutionView execution, bool programmatic_input) {
     constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     const auto stream        = execution.stream();
     const auto* ids          = static_cast<const int*>(routes.ids.data);
     const auto* mask         = static_cast<const int*>(subset.mask.data);
     const auto* coefficients = static_cast<const float*>(routes.coefficients.data);
-    vector_gate<G><<<dim3(kIntermediate / 4, x.ne[1] * kTopK), 128, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data), experts.bank.gate_up, ids, subset.kind, mask,
-        s.vector_activation);
-    CUDA_CHECK(cudaGetLastError());
+    const bool chained       = plan.programmatic_launch;
+    launch_chained(chained && programmatic_input, dim3(kIntermediate / 4, x.ne[1] * kTopK),
+                   dim3(128), stream, vector_gate<G>, static_cast<const __nv_bfloat16*>(x.data),
+                   experts.bank.gate_up, ids, subset.kind, mask, s.vector_activation);
     const auto down = [&](auto output) {
-        vector_down<G, 4><<<dim3(kHidden / 4, x.ne[1]), kTopK * 32, 0, stream>>>(
-            s.vector_activation, experts.bank.down, ids, coefficients, subset.kind, mask, output);
-        CUDA_CHECK(cudaGetLastError());
+        launch_chained(chained, dim3(kHidden / 4, x.ne[1]), dim3(kTopK * 32), stream,
+                       vector_down<G, 4, decltype(output)>, s.vector_activation,
+                       experts.bank.down, ids, coefficients, subset.kind, mask, output);
     };
     if (shared) {
         down(FloatContribution{s.routed_sum});
@@ -146,10 +146,11 @@ void launch_experts(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
 
 void launch_vector(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
                    ExpertSubset subset, bool shared, MoeEpilogue mode, Tensor& destination,
-                   const Storage& s, const Plan& plan, CudaExecutionView execution) {
+                   const Storage& s, const Plan& plan, CudaExecutionView execution,
+                   bool programmatic_input) {
     with_geometry(plan, [&]<class G>() {
-        launch_vector_shape<G>(x, experts, routes, subset, shared, mode, destination, s,
-                               execution);
+        launch_vector_shape<G>(x, experts, routes, subset, shared, mode, destination, s, plan,
+                               execution, programmatic_input);
     });
 }
 } // namespace ninfer::ops::detail::moe_cuda::block_scaled::fp8

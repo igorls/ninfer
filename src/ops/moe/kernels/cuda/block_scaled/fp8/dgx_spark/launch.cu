@@ -117,7 +117,8 @@ void launch_experts(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
 
 void launch_vector(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
                    ExpertSubset subset, bool shared, MoeEpilogue mode, Tensor& destination,
-                   const Storage& s, const Plan& plan, CudaExecutionView execution) {
+                   const Storage& s, const Plan& plan, CudaExecutionView execution,
+                   bool /*programmatic_input*/) {
     if (plan.format == QType::FP8_E4M3FN_BLOCK64X64_BF16) {
         if (plan.intermediate != 320) throw std::logic_error("unregistered block64 FP8 geometry");
         block64::launch_vector(x, experts, routes, subset, shared, mode, destination, s, execution);

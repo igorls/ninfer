@@ -262,10 +262,11 @@ void launch_shape(const Tensor& x, const CudaSwiGLUExperts& experts, const Exper
     if (subset.kind != ExpertSubsetKind::None && plan.vector) {
         if (plan.format == QType::NVFP4) {
             if (nvfp4::launch_vector(x, experts, routes, subset, shared, mode, destination,
-                                     s, plan, execution, prepared.shared_activation)) return;
+                                     s, plan, execution, prepared.shared_activation,
+                                     prepared.programmatic_input)) return;
         } else {
             fp8::launch_vector(x, experts, routes, subset, shared != nullptr, mode, destination, s,
-                               plan, execution);
+                               plan, execution, prepared.programmatic_input);
         }
         if (!shared) { return; }
     } else if (subset.kind != ExpertSubsetKind::None) {

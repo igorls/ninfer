@@ -127,8 +127,10 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
             publish_routes();
             block_scaled::launch(input, weights.routed, storage.routes, subset, &shared, mode,
                                  output, plan.block_scaled, storage.block_scaled, execution,
-                                 {.shared_activation = true,
-                                  .route_counts = storage.block_scaled.groups.counts != nullptr});
+                                 {.shared_activation  = true,
+                                  .route_counts       = storage.block_scaled.groups.counts != nullptr,
+                                  // Publishing routes puts a copy between the two kernels.
+                                  .programmatic_input = selected_ids == nullptr});
             continue;
         }
         if (subset.kind == ExpertSubsetKind::None) {

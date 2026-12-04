@@ -2,6 +2,7 @@
 
 #include "core/platform.h"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/launch.h"
+#include "ops/moe/kernels/cuda/block_scaled/chain.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/output.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/shared_down.cuh"
 #include "ops/common/cuda/mma.cuh"
@@ -373,6 +374,8 @@ template <class G>
 __global__ void vector_gate(const __nv_bfloat16* x, ExpertMatrixDeviceView bank, const int* ids,
                             ExpertSubsetKind kind, const int* mask, float* activation) {
     constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
+    // May be a programmatic dependent of the route selection that writes ids.
+    pdl::wait_for_dependencies();
     const int assignment = blockIdx.y, expert = ids[assignment];
     if (!expert_in_subset(kind, mask, expert)) { return; }
     const auto weight = resolve(bank, expert);
@@ -413,6 +416,7 @@ void vector_down_shared_row(const float* activation, ExpertMatrixDeviceView bank
     // One row per CTA keeps all eleven paths in flight. Vector loads and the
     // independent expert accumulators hide the short reduction's load latency.
     __shared__ float values[kTopK + 1];
+    pdl::wait_for_dependencies();
     const int row = blockIdx.x, route = threadIdx.x >> 5, lane = threadIdx.x & 31;
     float sum = 0;
     if (route < kTopK) {
@@ -457,6 +461,7 @@ __global__ void vector_down(const float* activation, ExpertMatrixDeviceView bank
     constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     static_assert(Warps == kTopK);
     __shared__ float values[kTopK][Rows];
+    pdl::wait_for_dependencies();
     const int token = blockIdx.y, route = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int assignment = token * kTopK + route, expert = ids[assignment];
     float sum[Rows][2] = {};

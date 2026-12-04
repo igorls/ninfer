@@ -105,34 +105,35 @@ template <class G>
 bool launch_vector_shape(const Tensor& x, const CudaSwiGLUExperts& experts,
                          const ExpertRoutes& routes, ExpertSubset subset,
                          const ScaledSwiGLUTerm* shared, MoeEpilogue mode, Tensor& destination,
-                         const Storage& s, CudaExecutionView execution, bool shared_prepared) {
+                         const Storage& s, const Plan& plan, CudaExecutionView execution,
+                         bool shared_prepared, bool programmatic_input) {
     constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     const auto stream        = execution.stream();
     const auto* ids          = static_cast<const int*>(routes.ids.data);
     const auto* mask         = static_cast<const int*>(subset.mask.data);
     const auto* coefficients = static_cast<const float*>(routes.coefficients.data);
-    vector_gate<G><<<dim3(kIntermediate / 4, x.ne[1] * kTopK), 128, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data), experts.bank.gate_up, ids, subset.kind, mask,
-        s.vector_activation);
-    CUDA_CHECK(cudaGetLastError());
+    const bool chained       = plan.programmatic_launch;
+    launch_chained(chained && programmatic_input, dim3(kIntermediate / 4, x.ne[1] * kTopK),
+                   dim3(128), stream, vector_gate<G>, static_cast<const __nv_bfloat16*>(x.data),
+                   experts.bank.gate_up, ids, subset.kind, mask, s.vector_activation);
     if (shared && shared_prepared && x.ne[1] == 1 &&
         shared->weights.down.weight.qtype == QType::BF16 &&
         shared->weights.down.weight.n == kHidden &&
         shared->weights.down.weight.k == kIntermediate) {
         with_output(destination, mode, [&](auto output) {
-            vector_down_shared_row<G><<<kHidden, (kTopK + 1) * 32, 0, stream>>>(
-                s.vector_activation, experts.bank.down, ids, coefficients, subset.kind, mask,
-                static_cast<const float*>(s.shared_activation),
-                static_cast<const __nv_bfloat16*>(shared->weights.down.weight.qdata),
-                static_cast<const float*>(shared->coefficients.data), output);
+            launch_chained(chained, dim3(kHidden), dim3((kTopK + 1) * 32), stream,
+                           vector_down_shared_row<G, decltype(output)>, s.vector_activation,
+                           experts.bank.down, ids, coefficients, subset.kind, mask,
+                           static_cast<const float*>(s.shared_activation),
+                           static_cast<const __nv_bfloat16*>(shared->weights.down.weight.qdata),
+                           static_cast<const float*>(shared->coefficients.data), output);
         });
-        CUDA_CHECK(cudaGetLastError());
         return true;
     }
     const auto down = [&](auto output) {
-        vector_down<G, 4><<<dim3(kHidden / 4, x.ne[1]), kTopK * 32, 0, stream>>>(
-            s.vector_activation, experts.bank.down, ids, coefficients, subset.kind, mask, output);
-        CUDA_CHECK(cudaGetLastError());
+        launch_chained(chained, dim3(kHidden / 4, x.ne[1]), dim3(kTopK * 32), stream,
+                       vector_down<G, 4, kTopK, decltype(output)>, s.vector_activation,
+                       experts.bank.down, ids, coefficients, subset.kind, mask, output);
     };
     if (shared) {
         down(FloatContribution{s.routed_sum});
@@ -160,10 +161,10 @@ void launch_experts(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
 bool launch_vector(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
                    ExpertSubset subset, const ScaledSwiGLUTerm* shared, MoeEpilogue mode,
                    Tensor& destination, const Storage& s, const Plan& plan,
-                   CudaExecutionView execution, bool shared_prepared) {
+                   CudaExecutionView execution, bool shared_prepared, bool programmatic_input) {
     return with_geometry(plan, [&]<class G>() {
         return launch_vector_shape<G>(x, experts, routes, subset, shared, mode, destination, s,
-                                      execution, shared_prepared);
+                                      plan, execution, shared_prepared, programmatic_input);
     });
 }
 } // namespace ninfer::ops::detail::moe_cuda::block_scaled::nvfp4

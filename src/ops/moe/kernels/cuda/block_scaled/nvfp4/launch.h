@@ -12,5 +12,6 @@ void launch_experts(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
 bool launch_vector(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
                    ExpertSubset subset, const ScaledSwiGLUTerm* shared, MoeEpilogue mode,
                    Tensor& destination, const Storage& storage, const Plan& plan,
-                   CudaExecutionView execution, bool shared_prepared);
+                   CudaExecutionView execution, bool shared_prepared,
+                   bool programmatic_input = false);
 } // namespace ninfer::ops::detail::moe_cuda::block_scaled::nvfp4

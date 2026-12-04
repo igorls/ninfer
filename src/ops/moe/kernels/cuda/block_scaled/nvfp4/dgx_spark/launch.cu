@@ -192,7 +192,8 @@ void launch_experts(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
 bool launch_vector(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
                    ExpertSubset subset, const ScaledSwiGLUTerm* shared, MoeEpilogue mode,
                    Tensor& destination, const Storage& s, const Plan&,
-                   CudaExecutionView execution, bool /*shared_prepared*/) {
+                   CudaExecutionView execution, bool /*shared_prepared*/,
+                   bool /*programmatic_input*/) {
     const auto stream        = execution.stream();
     const auto* ids          = static_cast<const int*>(routes.ids.data);
     const auto* mask         = static_cast<const int*>(subset.mask.data);

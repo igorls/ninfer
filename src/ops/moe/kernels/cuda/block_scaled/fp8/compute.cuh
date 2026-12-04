@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/moe/kernels/cuda/block_scaled/fp8/common.cuh"
+#include "ops/moe/kernels/cuda/block_scaled/chain.cuh"
 
 namespace ninfer::ops::detail::moe_cuda::block_scaled::fp8 {
 template <class S, bool Gate>
@@ -191,6 +192,8 @@ template <class G>
 __global__ void vector_gate(const __nv_bfloat16* x, ExpertMatrixDeviceView bank, const int* ids,
                             ExpertSubsetKind kind, const int* mask, float* activation) {
     constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
+    // May be a programmatic dependent of the route selection that writes ids.
+    pdl::wait_for_dependencies();
     const int assignment = blockIdx.y, expert = ids[assignment];
     if (!expert_in_subset(kind, mask, expert)) { return; }
     const auto weight = resolve(bank, expert);
@@ -222,6 +225,7 @@ __global__ void vector_down(const float* activation, ExpertMatrixDeviceView bank
                             Output output) {
     constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     __shared__ float values[kTopK][Rows];
+    pdl::wait_for_dependencies();
     const int token = blockIdx.y, route = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int assignment = token * kTopK + route, expert = ids[assignment];
     float sum[Rows] = {};

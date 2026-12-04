@@ -12,13 +12,14 @@
 using namespace ninfer;
 
 namespace {
-constexpr int H = 2560, I = 640, E = 512, TopK = 10;
+// Routed geometry selected by --geometry: H2560/I640/E512/top-10 or H2048/I512/E256/top-8.
+int H = 2560, I = 640, E = 512, TopK = 10;
 
 struct Options {
     std::vector<int> tokens{1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
     std::string format       = "nvfp4";
     std::string distribution = "all", operation = "routed", cache = "both";
-    int warmup = 5, repeat = 30, shared_intermediate = I;
+    int geometry = 2560, warmup = 5, repeat = 30, shared_intermediate = 0;
 };
 
 Options parse(int argc, char** argv) {
@@ -27,9 +28,10 @@ Options parse(int argc, char** argv) {
         const std::string key = argv[a];
         if (key == "--help") {
             std::puts(
-                "--format nvfp4|fp8 --tokens M[,M...] --distribution independent|same|mixed|all "
-                "--operation "
-                "routed|routed-shared|complete|route|shared --shared-intermediate 320|640 "
+                "--format nvfp4|fp8 --geometry 2560|2048 --tokens M[,M...] "
+                "--distribution independent|same|mixed|all "
+                "--operation routed|routed-shared|complete|route|shared "
+                "--shared-intermediate 320|640 (geometry 2560) or 512 (geometry 2048) "
                 "--cache cold|warm|both --warmup N --repeat N");
             std::exit(0);
         }
@@ -37,6 +39,8 @@ Options parse(int argc, char** argv) {
         const std::string value = argv[a];
         if (key == "--format") {
             o.format = value;
+        } else if (key == "--geometry") {
+            o.geometry = std::stoi(value);
         } else if (key == "--tokens") {
             o.tokens.clear();
             std::stringstream input(value);
@@ -58,10 +62,16 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("unknown option: " + key);
         }
     }
+    if (o.geometry != 2560 && o.geometry != 2048) {
+        throw std::invalid_argument("invalid benchmark options");
+    }
+    if (o.geometry == 2048) { H = 2048, I = 512, E = 256, TopK = 8; }
+    if (o.shared_intermediate == 0) { o.shared_intermediate = I; }
     if ((o.format != "nvfp4" && o.format != "fp8") || o.tokens.empty() ||
         std::any_of(o.tokens.begin(), o.tokens.end(), [](int x) { return x <= 0; }) ||
         o.warmup < 0 || o.repeat <= 0 ||
-        (o.shared_intermediate != 320 && o.shared_intermediate != 640) ||
+        (o.geometry == 2560 ? o.shared_intermediate != 320 && o.shared_intermediate != 640
+                            : o.shared_intermediate != I) ||
         (o.distribution != "all" && o.distribution != "independent" && o.distribution != "same" &&
          o.distribution != "mixed") ||
         (o.operation != "routed" && o.operation != "routed-shared" && o.operation != "complete" &&
@@ -170,7 +180,9 @@ struct Fixture {
                       ops::ActivationCalibrationView::broadcast(
                           ops::ActivationScaleOperation::Divide, 313.927002F)};
         weights         = {dense(control, E + 1, H),
-                           {{gu.view(), down.view(), E, control.device()}, activation_calibration},
+                           {{gu.view(), down.view(), static_cast<std::uint32_t>(E),
+                             control.device()},
+                            activation_calibration},
                            {{dense(shared_gu, 2 * shared_intermediate, H)},
                             {dense(shared_down, H, shared_intermediate)}}};
         const auto type = fp8 ? QType::FP8_E4M3FN_BLOCK128X128_BF16 : QType::NVFP4;
@@ -343,9 +355,8 @@ int main(int argc, char** argv) {
         cudaStream_t stream;
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         const auto execution = bench::device_context().execution_view(stream);
-        std::puts("format,operation,distribution,shared_intermediate,M,unique,cache,median_us,p95_"
-                  "us,min_us,workspace_MiB,"
-                  "useful_TFLOPs,unique_weight_GBps");
+        std::puts("format,geometry,operation,distribution,shared_intermediate,M,unique,cache,"
+                  "median_us,p95_us,min_us,workspace_MiB,useful_TFLOPs,unique_weight_GBps");
         for (const std::string distribution : {"independent", "same", "mixed"}) {
             if (options.distribution != "all" && options.distribution != distribution) { continue; }
             for (int m : options.tokens) {
@@ -379,8 +390,9 @@ int main(int argc, char** argv) {
                     if (options.operation == "complete" || options.operation == "routed-shared")
                         bytes += 6.0 * H * options.shared_intermediate;
                     if (options.operation == "complete") bytes += 2.0 * H * (E + 1);
-                    std::printf("%s,%s,%s,%d,%d,%d,%s,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
-                                options.format.c_str(), options.operation.c_str(),
+                    std::printf("%s,%d,%s,%s,%d,%d,%d,%s,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+                                options.format.c_str(), options.geometry,
+                                options.operation.c_str(),
                                 distribution.c_str(), options.shared_intermediate, m, state.unique,
                                 cache.c_str(), stats.median_us, stats.p95_us, stats.min_us,
                                 state.workspace_bytes / 1048576.0, flops / stats.median_us / 1e6,

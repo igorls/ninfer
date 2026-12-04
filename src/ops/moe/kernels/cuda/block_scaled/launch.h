@@ -39,6 +39,9 @@ struct Plan {
     bool network_topk      = false;
     int shared_columns     = 32;
     int queued_ctas_per_sm = 0;
+    // Launch the vector chain's consumer kernels as programmatic dependents of the kernel
+    // launched immediately before them; each waits for it before reading anything.
+    bool programmatic_launch = false;
 
     int pool_min_experts = 0, pool_expert_limit = 0, pool_columns = 0;
     int pool_row_window = 0, pool_queued_ctas_per_sm = 0;
@@ -88,6 +91,9 @@ struct Storage {
 struct Preparation {
     bool shared_activation = false;
     bool route_counts      = false;
+    // The stream operation immediately before this launch is the kernel that selected the
+    // routes, so the first expert kernel may be its programmatic dependent.
+    bool programmatic_input = false;
 };
 
 void launch(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,

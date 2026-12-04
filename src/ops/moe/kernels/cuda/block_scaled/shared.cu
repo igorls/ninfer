@@ -1,4 +1,5 @@
 #include "core/platform.h"
+#include "ops/moe/kernels/cuda/block_scaled/chain.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/output.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/shared_down.cuh"
 #include "ops/common/cuda/mma.cuh"
@@ -22,6 +23,8 @@ __global__ void shared_vector(const __nv_bfloat16* x, const __nv_bfloat16* weigh
                               float* shared_gate = nullptr) {
     constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kExperts = G::experts;
     constexpr int kScoreRows = G::score_rows;
+    // The down projection may be a programmatic dependent of the kernel before it.
+    if constexpr (!Gate) { pdl::wait_for_dependencies(); }
     const bool shared_only = control && !scores;
     const int route_blocks = Gate && control ? (shared_only ? 1 : (kExperts + 4) / 4) : 0;
     const bool route       = blockIdx.x < route_blocks;
@@ -237,6 +240,8 @@ __global__ void route_selection(const float* scores, int* ids, float* alpha, flo
     constexpr int Warps = Count ? 8 : 1;
     __shared__ float logits[Warps][kTopK];
     __shared__ int local[Count ? kExperts : 1];
+    // May be a programmatic dependent of the control projection that writes the scores.
+    pdl::wait_for_dependencies();
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int token = blockIdx.x * Warps + warp;
     if constexpr (Count) {
@@ -317,8 +322,11 @@ void launch_shared_impl(const Tensor& x, const ScaledSwiGLUTerm& shared, const E
                             input, gu, storage, coefficients, beta, output);
                 }
                 CUDA_CHECK(cudaGetLastError());
-                shared_vector<G, false, Intermediate><<<dim3(kHidden / 4, tokens), 128, 0, stream>>>(
-                    input, down, storage, coefficients, beta, output);
+                // Follows either the gate above or, when prepared, the last expert kernel.
+                launch_chained(plan.programmatic_launch, dim3(kHidden / 4, tokens), dim3(128),
+                               stream, shared_vector<G, false, Intermediate, decltype(output)>,
+                               input, down, storage, coefficients, beta, output, nullptr, nullptr,
+                               nullptr);
             } else {
                 const auto launch = [&]<int Columns>() {
                     if (!prepared) {
@@ -403,15 +411,19 @@ void launch_control_shared_impl(const Tensor& x, const MoeWeights& weights,
     const auto* mask  = static_cast<const int*>(subset.mask.data);
     const auto select = [&]<bool FixedIndices>() {
         if (storage.groups.counts) {
-            route_selection<G, true, FixedIndices><<<(x.ne[1] + 7) / 8, 256, 0, stream>>>(
-                scores, static_cast<int*>(routes.ids.data),
-                static_cast<float*>(routes.coefficients.data), static_cast<float*>(shared.data),
-                storage.groups.counts, x.ne[1], subset.kind, mask, validity);
+            launch_chained(plan.programmatic_launch, dim3((x.ne[1] + 7) / 8), dim3(256), stream,
+                           route_selection<G, true, FixedIndices>, scores,
+                           static_cast<int*>(routes.ids.data),
+                           static_cast<float*>(routes.coefficients.data),
+                           static_cast<float*>(shared.data), storage.groups.counts, x.ne[1],
+                           subset.kind, mask, validity);
         } else {
-            route_selection<G, false, FixedIndices><<<x.ne[1], 32, 0, stream>>>(
-                scores, static_cast<int*>(routes.ids.data),
-                static_cast<float*>(routes.coefficients.data), static_cast<float*>(shared.data),
-                nullptr, x.ne[1], subset.kind, mask, validity);
+            launch_chained(plan.programmatic_launch, dim3(x.ne[1]), dim3(32), stream,
+                           route_selection<G, false, FixedIndices>, scores,
+                           static_cast<int*>(routes.ids.data),
+                           static_cast<float*>(routes.coefficients.data),
+                           static_cast<float*>(shared.data), nullptr, x.ne[1], subset.kind, mask,
+                           validity);
         }
     };
     if (plan.network_topk)
