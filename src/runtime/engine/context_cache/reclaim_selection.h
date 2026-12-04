@@ -63,6 +63,7 @@ class ReclaimSelection {
     struct Gain {
         const Admission* admission;
         std::shared_ptr<const RecoveryDescription> target;
+        std::optional<typename Recovery::PreparedTarget> prepared;
         std::vector<Handle> sources;
         std::vector<std::uint32_t> groups;
     };
@@ -78,13 +79,17 @@ public:
                      const Cursor& cursor, Evaluation& evaluation, const Inventory& inventory,
                      std::span<const Release> releases,
                      std::span<const Admission* const> admissions,
-                     std::span<const Handle> excluded        = {},
-                     std::span<const Handle> later_snapshots = {})
+                     std::span<const Handle> excluded                        = {},
+                     std::span<const Handle> later_snapshots                 = {},
+                     std::span<const ContextReleaseMeasure> cached_measures  = {})
         : policy_(policy), session_(session), cursor_(cursor), evaluation_(evaluation),
           index_(policy.recovery(session, evaluation)), inventory_(inventory), releases_(releases),
           limits_(session.release_limits(assessment)),
-          measures_(measure(session, assessment, inventory)),
-          measured_(inventory.select(std::span<const ContextReleaseMeasure>(measures_))),
+          measures_(cached_measures.empty() ? measure(session, assessment, inventory)
+                                            : std::vector<ContextReleaseMeasure>{}),
+          measured_(inventory.select(cached_measures.empty()
+                                         ? std::span<const ContextReleaseMeasure>(measures_)
+                                         : cached_measures)),
           committed_(index_.capacity()) {
         std::vector<std::uint32_t> parents(index_.component_capacity());
         std::iota(parents.begin(), parents.end(), 0);
@@ -158,6 +163,7 @@ public:
                                   ? admission->target
                                   : session.recovery_target(*admission->base, admission->frontier,
                                                             admission->placement);
+                gain.prepared = index_.prepare_target(*gain.target);
             } else if (admission->checkpoint && index_.contains(*admission->checkpoint)) {
                 gain.sources = admission->sources;
                 if (gain.sources.empty()) gain.sources.push_back(*admission->checkpoint);
@@ -215,18 +221,24 @@ public:
                 if (part.version != group.version) {
                     const auto changes =
                         std::span<const Handle>(group.removed).subspan(part.observed_removed);
-                    if (!group.private_proof && part.dependencies &&
-                        *part.facts.loss != UINT64_MAX && part.prior_loss != UINT64_MAX &&
-                        group.loss != UINT64_MAX && !part.dependencies->intersects(changes)) {
+                    const bool disjoint_loss =
+                        part.dependencies && part.facts.loss && *part.facts.loss != UINT64_MAX &&
+                        part.prior_loss != UINT64_MAX && group.loss != UINT64_MAX &&
+                        !part.dependencies->intersects(changes);
+                    if (!group.private_proof && disjoint_loss) {
                         part.facts.loss =
                             add_recovery_cost(group.loss, *part.facts.loss - part.prior_loss);
                     } else {
                         auto removed = group.removed;
                         for (const auto h : part.additions)
                             if (!committed_[h.index]) removed.push_back(h);
-                        part.facts = policy_.action_facts(session_, removed, cursor_, evaluation_);
-                        part.facts.loss = index_.loss(removed);
-                        if (!group.private_proof)
+                        const auto next_loss =
+                            disjoint_loss
+                                ? add_recovery_cost(group.loss, *part.facts.loss - part.prior_loss)
+                                : index_.loss(removed);
+                        part.facts      = policy_.action_facts(session_, removed, cursor_, evaluation_);
+                        part.facts.loss = next_loss;
+                        if (!disjoint_loss)
                             part.dependencies = index_.dependencies(group.removed, part.additions);
                     }
                     part.prior_loss       = group.loss;
@@ -287,6 +299,8 @@ public:
 
     [[nodiscard]] const auto& released() const { return released_; }
 
+    [[nodiscard]] const std::vector<ContextReleaseMeasure>& measures() const { return measures_; }
+
     [[nodiscard]] std::uint64_t loss() const { return selected_.loss; }
 
 private:
@@ -310,7 +324,9 @@ private:
     }
 
     std::uint64_t gain_after(Gain& gain, const Candidate& candidate) {
-        if (gain.admission->base) { return index_.gain(*gain.target, measured_.handles()); }
+        if (gain.admission->base) {
+            return index_.gain(*gain.prepared, [&](Handle h) { return measured_.contains(h); });
+        }
         std::vector<Handle> unavailable;
         for (const auto group : gain.groups) {
             const auto& removed = groups_[group].removed;

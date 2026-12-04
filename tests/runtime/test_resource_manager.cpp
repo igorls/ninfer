@@ -222,9 +222,10 @@ struct Program {
     using ReleaseInventory = ninfer::models::context::ReleaseInventory<Usage, Handle>;
     mutable std::shared_ptr<const ReleaseInventory> last_inventory;
     mutable std::uint64_t score_queries = 0, scored_handles = 0;
-    mutable std::uint64_t host_plan_builds = 0;
-    mutable std::uint64_t rebuild_quotes   = 0;
-    mutable std::uint64_t recovery_scans   = 0;
+    mutable std::uint64_t host_plan_builds     = 0;
+    mutable std::uint64_t rebuild_quotes       = 0;
+    mutable std::uint64_t recovery_scans       = 0;
+    mutable std::uint64_t demotion_work_quotes = 0;
     mutable PrefixFixture prefixes;
 
     auto checkpoint_prefix(Handle h) const {
@@ -786,6 +787,7 @@ struct Program {
 
     std::vector<ninfer::runtime::ContextTransferRequirement>
     demotion_work(const Demotion& plan, std::span<const Handle> = {}) const {
+        ++demotion_work_quotes;
         if (!plan.host_bytes) return {};
         return {{.direction   = ninfer::runtime::ContextTransferDirection::DeviceToHost,
                  .image_count = 1,
@@ -3549,8 +3551,260 @@ void test_host_chain_uses_lazy_bounded_source_search() {
     }
 }
 
+void test_subtree_component_loss_matches_oracle_on_fanout_tree() {
+    namespace rt = ninfer::runtime;
+
+    struct Work : rt::RecoveryWork {
+        std::uint64_t& calls;
+        std::uint32_t frontier;
+
+        Work(std::uint32_t end, std::uint64_t& count) : calls(count), frontier(end) {}
+
+        rt::PrefillWork rebuild(std::uint32_t begin) const override {
+            ++calls;
+            return {.tokens = frontier - begin};
+        }
+    };
+
+    // Verify O(1) subtree-scoped loss evaluation on a 512-branch star tree sharing one root.
+    for (unsigned branches : {128U, 512U}) {
+        CountSession session;
+        std::uint64_t calls = 0;
+        std::vector<CountHandle> visible;
+        const Key root_key(64, 7);
+        auto root_desc      = std::make_shared<rt::RecoveryDescription>();
+        root_desc->work     = std::make_shared<Work>(64, calls);
+        root_desc->prefix   = session.prefixes.endpoint(root_key);
+        root_desc->frontier = 64;
+        root_desc->restores.push_back({{}, {}});
+        session.points.push_back({{0}, root_desc});
+        visible.push_back({0});
+        for (unsigned i = 0; i < branches; ++i) {
+            Key key = root_key;
+            key.push_back(1000U + i);
+            key.push_back(2000U + i);
+            auto desc      = std::make_shared<rt::RecoveryDescription>();
+            desc->work     = std::make_shared<Work>(static_cast<std::uint32_t>(key.size()), calls);
+            desc->prefix   = session.prefixes.endpoint(key);
+            desc->frontier = static_cast<std::uint32_t>(key.size());
+            desc->restores.push_back({{}, {}});
+            session.points.push_back({{i + 1}, desc});
+            visible.push_back({i + 1});
+        }
+        rt::ContextMachineCostModel costs;
+        costs.prefill.token_ns_q32 = rt::kContextCostQ32One;
+        rt::RecoveryCostEvaluation<CountSession, CountHandle> values(session, visible, nullptr,
+                                                                     costs);
+        calls = 0;
+        for (unsigned i = 0; i < branches; ++i) {
+            const CountHandle leaf{i + 1};
+            require(values.loss({&leaf, 1}) == 2,
+                    "leaf loss on shared-prefix star tree differed from exact suffix cost");
+        }
+        require(calls <= 8ULL * branches,
+                "single-leaf loss evaluation scanned unrelated sibling branches");
+
+        // Removing the shared root plus one leaf must equal root cost (64) + leaf suffix (2)
+        // when all other leaves stay resident on Device (cost 0).
+        const std::array<CountHandle, 2> root_and_leaf{{{0}, {1}}};
+        require(values.loss(root_and_leaf) == 66,
+                "root+leaf removal lost combined suffix recovery cost");
+
+        // Verify Projection on a single leaf stays O(1) and matches exact H2D cost.
+        calls            = 0;
+        auto demoted     = std::make_shared<rt::RecoveryDescription>(*session.points[1].description);
+        demoted->restores.front().transfers.push_back(
+            {.direction = rt::ContextTransferDirection::HostToDevice, .work = {1, 1}});
+        costs.transfer[1].ns_per_byte_q32 = rt::kContextCostQ32One;
+        rt::RecoveryCostEvaluation<CountSession, CountHandle> proj_values(session, visible, nullptr,
+                                                                          costs);
+        const std::array<rt::RecoveryPoint<CountHandle>, 1> projected{{{CountHandle{1}, demoted}}};
+        calls = 0;
+        {
+            auto scope = proj_values.project(projected);
+            require(proj_values.total_loss() == 1,
+                    "projected leaf demotion returned wrong recovery loss");
+        }
+        require(calls <= 16, "projected leaf demotion scanned unrelated sibling branches");
+    }
+}
+
+void test_branched_shared_prefix_reclaim_stays_bounded() {
+    namespace rt = ninfer::runtime;
+    constexpr unsigned kDeviceBranches = 512;
+    constexpr unsigned kHostBranches   = 64;
+    constexpr std::uint32_t kRootLen   = 64;
+    constexpr std::uint32_t kAnchorLen = 8192;
+
+    rt::ContextMachineCostModel costs;
+    costs.prefill.token_ns_q32        = 100 * rt::kContextCostQ32One;
+    costs.transfer[0].ns_per_byte_q32 = rt::kContextCostQ32One;
+    costs.transfer[1].ns_per_byte_q32 = rt::kContextCostQ32One;
+
+    const auto make_branch = [&](unsigned id, std::uint32_t extra_tokens) {
+        Key key(kRootLen, 42U);
+        key.reserve(kRootLen + extra_tokens);
+        key.push_back(10000U + id);
+        for (std::uint32_t t = 1; t < extra_tokens; ++t) key.push_back(20000U + t);
+        return key;
+    };
+
+    // Regime A: 512+ branched device checkpoints (plus an 8192-token checkpoint_interval anchor
+    // and reused owners) hanging off one shared root prefix; Device full, Host free.
+    {
+        Fixture f(1024);
+        f.program.device_capacity = 4096;
+        f.cache                   = Fixture::Cache(true, costs);
+        const Key root_key(kRootLen, 42U);
+        const auto root = f.program.add(root_key, {}, Role::SharedPrefix);
+        f.program.contents[root.index].demotion_bytes = 16;
+        f.publish(root);
+
+        // Adopt root once so it is hot/reused.
+        const Base root_base{root_key};
+        const auto root_choices = f.cache.candidates(f.program, root_base);
+        require(!root_choices.empty(), "root candidate missing");
+        const auto hot_owner = f.cache.adopt(f.program, root_choices.front(), root_base, 1, false);
+        f.cache.finish(f.program, hot_owner, root_base, 1);
+
+        Handle oldest_cold{};
+        for (unsigned i = 0; i < kDeviceBranches; ++i) {
+            const auto key = make_branch(i, 40U + (i % 32U));
+            const auto h   = f.program.add(key, {}, Role::Continuation);
+            f.program.contents[h.index].demotion_bytes = 16;
+            const Base b{key};
+            const auto owner = f.cache.adopt(f.program, {.source = {}}, b, i + 2, false);
+            f.cache.publish(f.program, owner, h);
+            f.cache.finish(f.program, owner, b, i + 2);
+            if (i == 0) oldest_cold = h;
+        }
+        // Add a branch crossing checkpoint_interval=8192 (LongAnchor + deeper leaf).
+        {
+            const auto long_key   = make_branch(9999U, kAnchorLen + 256U - kRootLen);
+            const Key anchor_key(long_key.begin(), long_key.begin() + kAnchorLen);
+            const auto anchor = f.program.add(anchor_key, {}, Role::LongAnchor);
+            const auto leaf   = f.program.add(long_key, {}, Role::Continuation);
+            f.program.contents[anchor.index].demotion_bytes = 16;
+            f.program.contents[leaf.index].demotion_bytes   = 16;
+            const Base b{long_key};
+            const auto owner =
+                f.cache.adopt(f.program, {.source = {}}, b, kDeviceBranches + 10, false);
+            f.cache.publish(f.program, owner, anchor);
+            f.cache.publish(f.program, owner, leaf);
+            f.cache.finish(f.program, owner, b, kDeviceBranches + 10);
+        }
+
+        // Make one recent branch hot so group.private_proof == true across the shared component.
+        {
+            const auto hot_branch_key = make_branch(kDeviceBranches - 1, 40U + ((kDeviceBranches - 1) % 32U));
+            const Base b{hot_branch_key};
+            const auto c = f.cache.candidates(f.program, b);
+            require(!c.empty() && c.front().source.reused_tokens == hot_branch_key.size(),
+                    "expected exact hit on hot branch");
+            const auto o = f.cache.adopt(f.program, c.front(), b, kDeviceBranches + 11, false);
+            f.cache.finish(f.program, o, b, kDeviceBranches + 11);
+        }
+
+        f.program.rebuild_quotes       = 0;
+        f.program.demotion_work_quotes = 0;
+        f.program.host_plan_builds     = 0;
+        auto cursor                    = f.cache.begin_reclaim(f.program);
+        const auto progress            = f.cache.reclaim(
+            f.program, f.program.pressure(1), std::span<const Handle>(&root, 1), cursor);
+        require(progress == rt::ReclaimProgress::Changed,
+                "Device-full/Host-free branched reclaim failed");
+        require(f.program.demoted == std::vector<Handle>{oldest_cold},
+                "Device-full/Host-free reclaim did not demote the oldest cold branch");
+        require(f.program.demotion_work_quotes <= 4,
+                "Device-full/Host-free reclaim called demotion_work for every branch");
+        require(f.program.rebuild_quotes <= 16ULL * (kDeviceBranches + 4),
+                "Device-full/Host-free reclaim exhibited quadratic recovery work");
+        require(f.program.valid_checkpoint(root), "hot shared root was evicted");
+
+        // Regime C: preserve_capture for a new 8192-token checkpoint on the same 512-branch tree.
+        f.program.rebuild_quotes       = 0;
+        f.program.demotion_work_quotes = 0;
+        const Base cap_base{make_branch(8888U, kAnchorLen - kRootLen)};
+        auto cap_cursor = f.cache.begin_reclaim(
+            f.program,
+            f.cache.capture_admission(f.program, 0, cap_base, kAnchorLen, Role::SharedPrefix));
+        const auto cap_progress =
+            f.cache.preserve_capture(f.program, f.program.pressure(1), cap_cursor);
+        require(cap_progress == rt::ReclaimProgress::Changed,
+                "preserve_capture on 512-branch tree failed");
+        require(f.program.demotion_work_quotes <= 4,
+                "preserve_capture called demotion_work for every branch");
+        require(f.program.rebuild_quotes <= 16ULL * (kDeviceBranches + 4),
+                "preserve_capture exhibited quadratic recovery work");
+    }
+
+    // Regime B: Device full AND Host full (512 Device branches + 64 Host branches, all hanging off
+    // the same shared root prefix). Reproduces the req#470..487 Host-eviction O(N^3) stall.
+    {
+        Fixture f(kHostBranches * 16);
+        f.program.device_capacity = 4096;
+        f.cache                   = Fixture::Cache(true, costs);
+        const Key root_key(kRootLen, 42U);
+        const auto root = f.program.add(root_key, {}, Role::SharedPrefix);
+        f.program.contents[root.index].demotion_bytes = 16;
+        f.publish(root);
+
+        // Pre-fill Host to exact capacity with 64 cold Host-only branches of varying suffix lengths
+        // (shortest suffix = cheapest Host victim).
+        Handle cheapest_host{};
+        for (unsigned i = 0; i < kHostBranches; ++i) {
+            const auto extra = i == 7 ? 2U : 100U + i;
+            const auto key   = make_branch(5000U + i, extra);
+            const auto block = f.program.host_block(16);
+            const auto h     = f.program.add(key, {block}, Role::Continuation);
+            f.program.contents[h.index].device_state = false;
+            f.program.contents[h.index].main_pages   = 0;
+            const Base b{key};
+            const auto owner = f.cache.adopt(f.program, {.source = {}}, b, i + 1, false);
+            f.cache.publish(f.program, owner, h);
+            f.cache.finish(f.program, owner, b, i + 1);
+            if (i == 7) cheapest_host = h;
+        }
+        // Fill Device with 512 cold Device branches (each has higher recovery value than
+        // cheapest_host's 2-token suffix so demotion + evicting cheapest_host is admitted).
+        Handle oldest_device{};
+        for (unsigned i = 0; i < kDeviceBranches; ++i) {
+            const auto key = make_branch(i, 60U + (i % 32U));
+            const auto h   = f.program.add(key, {}, Role::Continuation);
+            f.program.contents[h.index].demotion_bytes = 16;
+            const Base b{key};
+            const auto owner =
+                f.cache.adopt(f.program, {.source = {}}, b, kHostBranches + i + 2, false);
+            f.cache.publish(f.program, owner, h);
+            f.cache.finish(f.program, owner, b, kHostBranches + i + 2);
+            if (i == 0) oldest_device = h;
+        }
+
+        f.program.rebuild_quotes       = 0;
+        f.program.demotion_work_quotes = 0;
+        f.program.host_plan_builds     = 0;
+        auto cursor                    = f.cache.begin_reclaim(f.program);
+        const auto progress            = f.cache.reclaim(
+            f.program, f.program.pressure(1), std::span<const Handle>(&root, 1), cursor);
+        require(progress == rt::ReclaimProgress::Changed,
+                "Device-full/Host-full branched reclaim failed");
+        require(f.program.demoted == std::vector<Handle>{oldest_device},
+                "Device-full/Host-full reclaim did not demote the oldest cold device branch");
+        require(f.program.released == std::vector<Handle>{cheapest_host},
+                "Device-full/Host-full reclaim did not evict the cheapest cold host branch");
+        require(f.program.host_plan_builds == 1,
+                "Device-full/Host-full reclaim rebuilt host release inventory per demotion");
+        require(f.program.demotion_work_quotes <= 4,
+                "Device-full/Host-full reclaim called demotion_work for every branch");
+        require(f.program.rebuild_quotes <= 24ULL * (kDeviceBranches + kHostBranches + 4),
+                "Device-full/Host-full reclaim exhibited super-linear recovery work");
+    }
+}
+
 int main() {
     try {
+        test_subtree_component_loss_matches_oracle_on_fanout_tree();
+        test_branched_shared_prefix_reclaim_stays_bounded();
         test_replay_preparation_is_priced_only_for_later_targets();
         test_host_chain_uses_lazy_bounded_source_search();
         test_lazy_cursor_survives_external_retirement();

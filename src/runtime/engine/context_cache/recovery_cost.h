@@ -337,6 +337,8 @@ class RecoveryCostEvaluation {
         bool reference_visible = false, current_visible = false, target = false;
         bool restored_reference = false, externally_removed = false;
         std::uint32_t next_slot = UINT32_MAX;
+        std::uint32_t preorder_begin = 0, preorder_end = 0;
+        std::uint32_t removed_stamp = 0, unavailable_stamp = 0;
         std::optional<std::uint64_t> reference_cost, current_cost;
     };
 
@@ -344,9 +346,10 @@ class RecoveryCostEvaluation {
 
     struct Component {
         std::vector<RecoveryHandle> targets;
-        std::uint64_t baseline = 0;
-        bool changed           = false;
-        std::size_t projected  = 0;
+        std::uint64_t baseline      = 0;
+        bool changed                = false;
+        std::size_t projected       = 0;
+        std::uint32_t changed_begin = 0, changed_end = 0;
     };
 
     static_assert(sizeof(Entry) + sizeof(Component) + sizeof(NativeSlot) + 2 * sizeof(std::size_t) +
@@ -453,13 +456,85 @@ public:
         }
         topology_.synchronize(view_);
         core_.emplace(topology_.evaluate({}));
+        {
+            // Preorder [begin, end) over the representative forest lets component_loss()
+            // visit only targets in the subtrees of changed/removed/projected handles.
+            const auto n = entries_.size();
+            std::vector<std::uint32_t> first_child(n + 1, UINT32_MAX);
+            std::vector<std::uint32_t> next_sibling(n + 1, UINT32_MAX);
+            std::vector<std::uint32_t> parent_node(n + 1, 0);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                if (relations_[i].representative != i) continue;
+                const auto parent = relations_[i].parent == UINT32_MAX
+                                        ? 0U
+                                        : relations_[relations_[i].parent].representative + 1U;
+                const auto node    = i + 1U;
+                parent_node[node]  = parent;
+                next_sibling[node] = first_child[parent];
+                first_child[parent] = node;
+            }
+            std::vector<std::uint32_t> node_begin(n + 1, 0), node_end(n + 1, 0);
+            std::uint32_t clock = 0, id = 0;
+            for (;;) {
+                node_begin[id] = clock++;
+                if (first_child[id] != UINT32_MAX) {
+                    id = first_child[id];
+                    continue;
+                }
+                for (;;) {
+                    node_end[id] = clock;
+                    if (!id) break;
+                    if (next_sibling[id] != UINT32_MAX) {
+                        id = next_sibling[id];
+                        break;
+                    }
+                    id = parent_node[id];
+                }
+                if (!id) break;
+            }
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto node            = relations_[i].representative + 1U;
+                entries_[i].preorder_begin = node_begin[node];
+                entries_[i].preorder_end   = node_end[node];
+            }
+        }
         memory_.reserve(components_, core_->component_capacity());
         components_.resize(core_->component_capacity());
+        std::vector<std::uint32_t> changed_counts(components_.size());
+        const auto is_entry_changed = [](const Entry& entry) {
+            return !entry.externally_removed &&
+                   (entry.current != entry.reference || entry.restored_reference ||
+                    entry.reference_visible != entry.current_visible);
+        };
         for (std::uint32_t i = 0; i < entries_.size(); ++i) {
             const auto& entry = entries_[i];
-            auto& group       = components_[core_->component({i})];
-            group.changed |= entry.current != entry.reference && !entry.externally_removed;
-            group.projected += entry.current != entry.projected;
+            const auto c      = core_->component({i});
+            auto& group       = components_[c];
+            if (is_entry_changed(entry)) {
+                group.changed = true;
+                ++changed_counts[c];
+            }
+            if (entry.current != entry.projected) {
+                ++group.projected;
+                projected_entries_.push_back({i});
+            }
+        }
+        std::uint32_t total_changed = 0;
+        for (std::size_t c = 0; c < components_.size(); ++c) {
+            components_[c].changed_begin = total_changed;
+            total_changed += changed_counts[c];
+            components_[c].changed_end = total_changed;
+        }
+        if (total_changed) {
+            memory_.reserve(changed_entries_, total_changed);
+            changed_entries_.resize(total_changed);
+            std::vector<std::uint32_t> write_pos(components_.size());
+            for (std::size_t c = 0; c < components_.size(); ++c)
+                write_pos[c] = components_[c].changed_begin;
+            for (std::uint32_t i = 0; i < entries_.size(); ++i) {
+                if (is_entry_changed(entries_[i]))
+                    changed_entries_[write_pos[core_->component({i})]++] = {i};
+            }
         }
         std::vector<std::size_t> target_counts(components_.size());
         memory_.acquire(target_counts.capacity() * sizeof(std::size_t));
@@ -474,6 +549,13 @@ public:
             targets.push_back({i});
             const auto placement = description({i}).placement;
             if (!contains(placements_, placement)) placements_.push_back(placement);
+        }
+        for (auto& component : components_) {
+            std::sort(component.targets.begin(), component.targets.end(),
+                      [&](RecoveryHandle a, RecoveryHandle b) {
+                          return entries_[a.index].preorder_begin <
+                                 entries_[b.index].preorder_begin;
+                      });
         }
         memory_.acquire(placements_.capacity() * sizeof(PlacementId));
         memory_.reserve(component_stamps_, components_.size());
@@ -506,7 +588,8 @@ public:
 
     class Projection {
     public:
-        Projection(RecoveryCostEvaluation& owner, std::span<const Point> points) : owner_(&owner) {
+        Projection(RecoveryCostEvaluation& owner, std::span<const Point> points)
+            : owner_(&owner), prior_projected_(owner.projected_entries_.size()) {
             if (owner.has_projection_) throw std::logic_error("nested recovery projection");
             owner.memory_.reserve(prior_, points.size());
             for (const auto& point : points) {
@@ -516,6 +599,7 @@ public:
                 prior_.emplace_back(id->index, entry.projected);
                 entry.projected =
                     std::make_shared<Value>(owner.session_, *point.description, owner.costs_);
+                owner.projected_entries_.push_back(*id);
                 const auto c = owner.core_->component(*id);
                 if (!owner.components_[c].projected++) owner.projected_components_.push_back(c);
             }
@@ -529,6 +613,7 @@ public:
                 owner_->entries_[i].projected = std::move(value);
                 --owner_->components_[owner_->core_->component({i})].projected;
             }
+            owner_->projected_entries_.resize(prior_projected_);
             owner_->has_projection_ = false;
             owner_->projected_components_.clear();
             owner_->memory_.release(prior_.capacity() *
@@ -536,6 +621,7 @@ public:
         }
     private:
         RecoveryCostEvaluation* owner_;
+        std::size_t prior_projected_ = 0;
         std::vector<std::pair<std::uint32_t, std::shared_ptr<const Value>>> prior_;
     };
 
@@ -615,6 +701,46 @@ public:
         return gain_from(recovery_cost(target, removed), target);
     }
 
+    // Precomputed prefix sources for a fixed recovery target, sorted by ascending cost so
+    // repeated candidate trials evaluate gain(target, removed) in O(1) amortized time.
+    struct PreparedTarget {
+        std::uint64_t root_cost   = 0;
+        std::uint64_t target_cost = UINT64_MAX;
+        std::vector<std::pair<Handle, std::uint64_t>> sources;
+    };
+
+    [[nodiscard]] PreparedTarget prepare_target(const RecoveryDescription& target) const {
+        PreparedTarget result;
+        result.root_cost   = costs_.prefill_ns(target.work->rebuild(0));
+        result.target_cost = restore_cost(target, target.placement);
+        for (const auto& entry : entries_) {
+            const auto& source = entry.current;
+            if (!source || !entry.current_visible ||
+                !session_.recovery_precedes(source->prefix, source->frontier, target.prefix,
+                                            target.frontier))
+                continue;
+            const auto cost = source_cost(*source, target);
+            if (cost < result.root_cost) result.sources.emplace_back(entry.handle, cost);
+        }
+        std::sort(result.sources.begin(), result.sources.end(),
+                  [](const auto& a, const auto& b) { return a.second < b.second; });
+        return result;
+    }
+
+    template <class IsRemoved>
+    [[nodiscard]] std::uint64_t gain(const PreparedTarget& target, IsRemoved&& is_removed) const {
+        if (target.target_cost == UINT64_MAX) return 0;
+        auto before = target.root_cost;
+        for (const auto& [h, cost] : target.sources) {
+            if (!is_removed(h)) {
+                before = cost;
+                break;
+            }
+        }
+        if (before == UINT64_MAX) return 0;
+        return before > target.target_cost ? before - target.target_cost : 0;
+    }
+
 private:
     enum class Mode { Reference, Current, Projected };
 
@@ -684,21 +810,47 @@ private:
             costs_.prefill_ns(target.work->rebuild(source.frontier)));
     }
 
-    std::uint64_t cost_to(RecoveryHandle target, std::span<const Handle> removed,
-                          std::span<const Handle> unavailable, Mode mode) const {
+    void mark_removed(std::span<const Handle> removed) {
+        if (removed.empty()) return;
+        if (!++removed_epoch_) {
+            for (auto& entry : entries_) entry.removed_stamp = 0;
+            ++removed_epoch_;
+        }
+        for (auto h : removed)
+            if (const auto id = find(h)) entries_[id->index].removed_stamp = removed_epoch_;
+    }
+
+    void mark_unavailable(std::span<const Handle> unavailable) {
+        if (unavailable.empty()) return;
+        if (!++unavailable_epoch_) {
+            for (auto& entry : entries_) entry.unavailable_stamp = 0;
+            ++unavailable_epoch_;
+        }
+        for (auto h : unavailable)
+            if (const auto id = find(h)) entries_[id->index].unavailable_stamp = unavailable_epoch_;
+    }
+
+    std::uint64_t cost_to(RecoveryHandle target, bool has_removed, bool has_unavailable,
+                          Mode mode) const {
         const auto& goal     = description(target);
         const auto& own      = entries_[target.index];
         const bool reference = mode == Mode::Reference;
         const auto& local    = reference               ? own.reference
                                : mode == Mode::Current ? own.current
                                                        : own.projected;
-        if (local && !contains(unavailable, own.handle) && !(reference && own.externally_removed) &&
-            !(!reference && contains(removed, own.handle)) &&
+        const auto is_removed = [&](std::uint32_t i) {
+            return has_removed && entries_[i].removed_stamp == removed_epoch_;
+        };
+        const auto is_unavailable = [&](std::uint32_t i) {
+            return has_unavailable && entries_[i].unavailable_stamp == unavailable_epoch_;
+        };
+        if (local && !is_unavailable(target.index) && !(reference && own.externally_removed) &&
+            !(!reference && is_removed(target.index)) &&
             restore_cost(*local, goal.placement) == 0)
             return 0;
         auto result = costs_.prefill_ns(goal.work->rebuild(0));
-        if (local && !contains(unavailable, own.handle) && !(reference && own.externally_removed) &&
-            !(!reference && contains(removed, own.handle)))
+        if (local && !is_unavailable(target.index) && !(reference && own.externally_removed) &&
+            !(!reference && is_removed(target.index)))
             result = std::min(result, restore_cost(*local, goal.placement));
         core_->visit_prefixes(target, [&](RecoveryHandle id) {
             const auto& entry = entries_[id.index];
@@ -710,9 +862,8 @@ private:
             const auto& source = reference               ? entry.reference
                                  : mode == Mode::Current ? entry.current
                                                          : entry.projected;
-            if (!source || contains(unavailable, entry.handle) ||
-                (reference && entry.externally_removed) ||
-                (!reference && contains(removed, entry.handle)))
+            if (!source || is_unavailable(id.index) || (reference && entry.externally_removed) ||
+                (!reference && is_removed(id.index)))
                 return true;
             const bool visible = reference ? entry.reference_visible : entry.current_visible;
             if (!visible && entry.handle != own.handle) return true;
@@ -726,26 +877,79 @@ private:
                                  std::span<const Handle> unavailable, Mode mode) {
         const auto id = static_cast<std::uint32_t>(&group - components_.data());
         // Identical source sets prove zero degradation even if their absolute price is
-        // unavailable. This proof is different from subtracting two saturated estimates.
-        if (!group.changed && (mode != Mode::Projected || !group.projected) &&
-            std::none_of(removed.begin(), removed.end(),
-                         [&](auto h) { return component(h) == id; }))
-            return 0;
+        // unavailable. Only targets in the subtree of a removed/changed/projected entry
+        // can have non-zero degradation; all other targets in the component have delta == 0.
+        affected_intervals_.clear();
+        const auto include_entry = [&](std::uint32_t entry_index) {
+            const auto& e = entries_[entry_index];
+            affected_intervals_.emplace_back(e.preorder_begin, e.preorder_end);
+        };
+        for (auto h : removed) {
+            if (const auto r = find(h); r && core_->component(*r) == id) include_entry(r->index);
+        }
+        for (std::uint32_t k = group.changed_begin; k < group.changed_end; ++k)
+            include_entry(changed_entries_[k].index);
+        if (mode == Mode::Projected && group.projected) {
+            for (const auto r : projected_entries_)
+                if (core_->component(r) == id) include_entry(r.index);
+        }
+        if (affected_intervals_.empty() || group.targets.empty()) return 0;
+        if (affected_intervals_.size() > 1) {
+            std::sort(affected_intervals_.begin(), affected_intervals_.end());
+            std::size_t out = 0;
+            for (std::size_t i = 1; i < affected_intervals_.size(); ++i) {
+                if (affected_intervals_[i].first <= affected_intervals_[out].second) {
+                    affected_intervals_[out].second =
+                        std::max(affected_intervals_[out].second, affected_intervals_[i].second);
+                } else {
+                    affected_intervals_[++out] = affected_intervals_[i];
+                }
+            }
+            affected_intervals_.resize(out + 1);
+        }
+        std::span<const RecoveryHandle> targets_span = group.targets;
+        const auto first_b = entries_[group.targets.front().index].preorder_begin;
+        const auto last_b  = entries_[group.targets.back().index].preorder_begin;
+        const bool covers_all = affected_intervals_.size() == 1 &&
+                                affected_intervals_[0].first <= first_b &&
+                                affected_intervals_[0].second > last_b;
+        if (!covers_all) {
+            affected_targets_.clear();
+            auto search_begin = group.targets.begin();
+            for (const auto& [b, e] : affected_intervals_) {
+                auto it = std::lower_bound(
+                    search_begin, group.targets.end(), b,
+                    [&](RecoveryHandle h, std::uint32_t value) {
+                        return entries_[h.index].preorder_begin < value;
+                    });
+                while (it != group.targets.end() && entries_[it->index].preorder_begin < e) {
+                    affected_targets_.push_back(*it);
+                    ++it;
+                }
+                search_begin = it;
+            }
+            targets_span = affected_targets_;
+        }
+        if (targets_span.empty()) return 0;
+        const bool has_removed     = !removed.empty();
+        const bool has_unavailable = !unavailable.empty();
+        mark_removed(removed);
+        mark_unavailable(unavailable);
         std::uint64_t total = 0;
         for (auto placement : placements_)
-            total = add_recovery_cost(total, core_->aggregate(group.targets, [&](RecoveryHandle h) {
+            total = add_recovery_cost(total, core_->aggregate(targets_span, [&](RecoveryHandle h) {
                 if (description(h).placement != placement) return std::uint64_t{0};
                 auto& entry       = entries_[h.index];
                 const auto cached = [&](std::optional<std::uint64_t>& value, Mode requested) {
-                    if (!value) value = cost_to(h, {}, {}, requested);
+                    if (!value) value = cost_to(h, false, false, requested);
                     return *value;
                 };
-                const auto before = unavailable.empty()
+                const auto before = !has_unavailable
                                         ? cached(entry.reference_cost, Mode::Reference)
-                                        : cost_to(h, {}, unavailable, Mode::Reference);
-                const auto after  = mode == Mode::Current && removed.empty() && unavailable.empty()
+                                        : cost_to(h, false, true, Mode::Reference);
+                const auto after  = mode == Mode::Current && !has_removed && !has_unavailable
                                         ? cached(entry.current_cost, Mode::Current)
-                                        : cost_to(h, removed, unavailable, mode);
+                                        : cost_to(h, has_removed, has_unavailable, mode);
                 return recovery_cost_increase(before, after);
             }));
         return total;
@@ -759,10 +963,13 @@ private:
     std::vector<PrefixRelation> relations_;
     std::vector<NativeSlot> native_slots_;
     std::vector<Component> components_;
+    std::vector<RecoveryHandle> changed_entries_, projected_entries_, affected_targets_;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> affected_intervals_;
     std::vector<PlacementId> placements_;
     std::vector<std::uint64_t> component_stamps_;
     std::vector<std::uint32_t> dirty_components_, projected_components_;
     std::uint64_t component_epoch_ = 0;
+    std::uint32_t removed_epoch_ = 0, unavailable_epoch_ = 0;
     RecoveryCostSum baseline_sum_;
     std::uint64_t revision_ = 1, baseline_ = 0;
     std::size_t native_capacity_ = 0;
