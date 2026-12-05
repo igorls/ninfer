@@ -1,4 +1,5 @@
 #include "ops/linear/projection/fp8/fp8_shapes.h"
+#include "core/target.h"
 #include "ops/linear/projection/fp8/fp8_launch.cuh"
 
 // FP8_E4M3FN_ROW_FP32 [2048,4096]: Qwen4 GDN and QSA output projections.
@@ -11,12 +12,39 @@ using Tma64x128 = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>;
 using MidBulk   = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 3, 1>;
 using Bulk      = Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1>;
 
+template <int Tokens>
+void decode(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    // One output row per warp gives this narrow projection enough independent CTAs.
+    using Tile = Fp8A16SimtSchedule<4, 1, 8, Tokens, 4, Fp8SimtActivationAccess::TokenPacked,
+                                    Fp8CodeCache::Default, 2, Fp8SimtBlockOrder::RowsContiguous, 2>;
+    fp8_linear_a16_simt<Geometry, Tokens, Tile, true, Scale>(x, weight, out, stream);
+}
+
 void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     const int tokens = x.ne[1];
     if (tokens == 1) return fp8_linear_a16_gemv<Geometry, Gemv, Scale>(x, weight, out, stream);
+#if NINFER_TARGET_RTX5090
+    switch (tokens) {
+    case 2:
+        return decode<2>(x, weight, out, stream);
+    case 3:
+        return decode<3>(x, weight, out, stream);
+    case 4:
+        return decode<4>(x, weight, out, stream);
+    case 5:
+        return decode<5>(x, weight, out, stream);
+    case 6:
+        return decode<6>(x, weight, out, stream);
+    case 7:
+        return decode<7>(x, weight, out, stream);
+    case 8:
+        return decode<8>(x, weight, out, stream);
+    }
+#endif
     if (tokens <= 48) {
-        using Tile = Fp8A16SimtSchedule<4, 2, 8, 8, 4, Fp8SimtActivationAccess::SharedPhase,
-            Fp8CodeCache::Default, 2, Fp8SimtBlockOrder::RowsContiguous, 2>;
+        using Tile =
+            Fp8A16SimtSchedule<4, 2, 8, 8, 4, Fp8SimtActivationAccess::SharedPhase,
+                               Fp8CodeCache::Default, 2, Fp8SimtBlockOrder::RowsContiguous, 2>;
         return fp8_linear_a16_simt<Geometry, 0, Tile, false, Scale>(x, weight, out, stream);
     }
     if (tokens <= 64)

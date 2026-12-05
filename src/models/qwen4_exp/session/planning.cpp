@@ -77,6 +77,9 @@ runtime::ContextMetadataPlan session_metadata_plan(const ExecutionPlan& executio
         vision, vision ? qwen::kMinimumMediaSpanTokens : 0, qwen::kMinimumMediaSpanTokens};
     const auto concurrency =
         execution.shape.purpose == EnginePurpose::Generation ? execution.shape.max_concurrency : 0U;
+    if (rank == 0 && execution.shape.lookup_min_match)
+        metadata.fixed_bytes +=
+            concurrency * speculative::SuffixLookup::capacity_bytes(execution.shape.max_context);
     const auto checkpoint_cost =
         detail::Checkpoints::metadata_bytes(1) - detail::Checkpoints::metadata_bytes(0);
     const auto recovery_cost = context::RecoveryIndex<>::metadata_bytes(1) -

@@ -156,6 +156,7 @@ int test_settings_flags_are_engine_flags() {
         case ParamKind::Flag: args.pop_back(); args.emplace_back(spec.flag); break;
         case ParamKind::Int: args.push_back(std::to_string(spec.min_value)); break;
         case ParamKind::Text: args.emplace_back("served-name"); break;
+        case ParamKind::Decimal: args.emplace_back("0.5"); break;
         case ParamKind::Enum: args.emplace_back(spec.choices[0]); break;
         case ParamKind::CapacityOrAuto: args.emplace_back("auto"); break;
         case ParamKind::Capacity: args.emplace_back("1GiB"); break;
@@ -1864,6 +1865,12 @@ int test_engine_param_validation() {
         "Flash rejects DFlash2");
     f += check(!validate_engine_param_combination({{"proposal_head", "optimized"}}).empty(),
                "draft head requires speculation");
+    for (const auto* depth : {"6", "7", "8"}) {
+        const auto errors = validate_engine_param_combination({{"spec", "mtp"}, {"draft_tokens", depth}},
+                                                               "qwen4-35b-a3b",
+                                                               {.architecture = "Qwen4ExpForCausalLM"});
+        f += check(errors.empty() == (std::string_view(depth) != "8"), "Qwen4Exp draft ceiling");
+    }
     const auto head = parse_engine_args({"model.ninfer", "--spec", "dflash2", "--proposal-head", "optimized"});
     f += check(head.passthrough.empty() && find_param_value(head.params, "proposal_head"),
                "draft head is editable instead of passthrough");
@@ -1888,7 +1895,28 @@ int test_engine_param_validation() {
                     {{"spec", "mtp"}, {"draft_tokens", "3"}, {"lookup_draft", "3"}}, "qwen3.8-27b")
                     .empty() &&
                    !validate_engine_param_combination({{"lookup_draft", "3"}}, "qwen3.8-27b").empty(),
-               "lookup drafts need the DFlash2 backend");
+               "Qwen3.8-27B lookup drafts need the DFlash2 backend");
+    const ArtifactPositionLimits qwen4_positions{.architecture = "Qwen4ExpForCausalLM"};
+    f += check(!validate_engine_param_combination({{"yarn_factor", "2"}}, {}, qwen4_positions).empty(),
+               "Qwen4 rejects YaRN when the artifact has no public model name");
+    f += check(validate_engine_params({{"systemone_readout","averaged"},{"systemone_escalate_entropy","0.75"},
+                                        {"rerank_weight_substitute","-0.5"},{"rerank_max_documents","3"}}).empty() &&
+                   !validate_engine_params({{"systemone_escalate_entropy","1.01"}}).empty() &&
+                   !validate_engine_params({{"rerank_weight_exact","nan"}}).empty(),
+               "Dashboard policy and ranking settings use the server's numeric ranges");
+    for (const auto* backend : {"none", "mtp", "dflash", "dflash2", "dspark"}) {
+        const bool supported = std::string_view(backend) == "none" || std::string_view(backend) == "mtp";
+        f += check(validate_engine_param_combination({{"spec", backend}}, {}, qwen4_positions).empty() == supported,
+                   "Qwen4 uses its artifact architecture to select native MTP or ordinary decoding");
+    }
+    const std::vector<EngineParam> qwen4_lookup{
+        {"spec", "mtp"}, {"draft_tokens", "7"}, {"proposal_head", "optimized"}, {"lookup_draft", "8"}};
+    f += check(validate_engine_param_combination(qwen4_lookup, "qwen4-35b-a3b", qwen4_positions).empty(),
+               "Qwen4 MTP preset accepts lookup drafts");
+    auto eager_lookup = qwen4_lookup;
+    eager_lookup.push_back({"no_cuda_graph", "true"});
+    f += check(!validate_engine_param_combination(eager_lookup, "qwen4-35b-a3b", qwen4_positions).empty(),
+               "Qwen4 lookup drafts require graph execution");
     f += check(validate_engine_param_combination(
                    {{"spec", "mtp"}, {"draft_tokens", "3"}, {"lookup_draft", "0"}}, "qwen3.8-27b")
                    .empty(),

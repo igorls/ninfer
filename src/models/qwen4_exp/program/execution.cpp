@@ -334,9 +334,15 @@ void RankProgramImpl::prepare_main() {
                                .head          = f.verify || forward->sample != SampleKind::None,
                                .active_tokens = dimension(f.batch.active_tokens)};
         if (!host_ple) {
+            const bool needs_mask = std::ranges::any_of(f.rows, &WorkRow::constrained);
+            // Ordinary decode ingress already carries every sampling control except a host
+            // grammar mask. The resident target can select and copy its result in one replay.
+            f.target_replay.decision = f.target_replay.head && !f.first_sample && !needs_mask &&
+                                       !resources.experts && !parallel;
             if (f.verify) {
-                f.target_replay.readback = std::ranges::any_of(f.rows, &WorkRow::constrained);
-                const ProposalReplay proposal{.buckets = f.draft_buckets};
+                f.target_replay.readback = needs_mask;
+                const ProposalReplay proposal{.buckets = f.draft_buckets,
+                    .lookup = !std::get<MtpWork>(f.request.work.operation).lookup_drafts.empty()};
                 if (graphs->topology() == ProposalTopology::SplitProposal)
                     graphs->launch_proposal(route, proposal);
                 else
@@ -595,7 +601,7 @@ void RankProgramImpl::prepare_decision() {
                           : f.sequence ? 1
                                        : dimension(f.physical.rows);
     if (f.graph && !f.first_sample) {
-        graphs->decide(*f.graph_route);
+        if (!f.target_replay.decision) graphs->decide(*f.graph_route);
     } else {
         if (f.verify) {
             accept_forward(batch, f.verify->width);

@@ -18,6 +18,12 @@ inline constexpr int kSparseGqaWidthIndependentQueries = 48;
 // contract). Narrower launches above the decode bound keep the cost model; they lie inside the
 // small-chunk routes that the contract already excludes.
 inline constexpr int kSparseGqaChunkIndependentQueries = 256;
+// Sequence frames of the 16Q/2KV packages pass the bucket of the configured context limit, not
+// of the prompt, so that a chunk boundary cannot select another plan. For that geometry no plan
+// above K2 may depend on the bucket either: the same prompt must compute the same columns at
+// every --max-context (fork capacity-independence contract). Launches up to the decode bound take
+// the one-query plan and wider ones the L2-regime cost model, whatever the bucket; K2 keeps its
+// prefix instance. The bucket still sizes the launch domain and the workspace.
 
 std::int64_t sparse_gqa_direct_queries(int query_heads, int kv_heads, int sms);
 enum class SparseGqaInstance { Mma, FullPrefix, Grouped };

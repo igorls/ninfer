@@ -822,6 +822,62 @@ int scale_layout(DeviceContext& device, KvCacheStorage storage, int tokens, int 
                          " T=" + std::to_string(tokens));
 }
 
+// Sequence frames pass the bucket of the configured context limit. Above K2 a 16Q/2KV launch
+// wider than the decode bound must therefore plan, lay out and launch identically at every
+// bucket, or a prompt's columns would change with the limit.
+int capacity_independence(KvCacheStorage storage) {
+    int failures = 0;
+    for (const int sms : {170, 188})
+        for (const int batch : {1, 8})
+            for (const int tokens : {49, 64, 128, 155, 255, 256, 1024, 4096}) {
+                const auto profile = [&](ContextBucket bucket) {
+                    return ops::qsa_sparse_gqa_graph_profile(storage, 16, 2, bucket, batch, tokens,
+                                                             sms);
+                };
+                const auto reference = profile(ContextBucket::K8);
+                for (auto bucket :
+                     {ContextBucket::K16, ContextBucket::K32, ContextBucket::K64,
+                      ContextBucket::K128, ContextBucket::K256, ContextBucket::K512,
+                      ContextBucket::M1})
+                    if (profile(bucket) != reference) {
+                        std::cerr << "16Q/2KV plan depends on the bucket: storage=" << int(storage)
+                                  << " sms=" << sms << " B=" << batch << " T=" << tokens
+                                  << " bucket=" << ops::context_bucket_name(bucket) << '\n';
+                        ++failures;
+                    }
+            }
+    return failures;
+}
+
+// A prompt prefilled from an empty cache at a context limit far above its length, through the
+// dense entry: positions 0..T-1, every block selected, and the bucket of the limit. The partial
+// workspace holds stale finite values, as an arena reused across layers does.
+int short_prefill(DeviceContext& device, KvCacheStorage storage, int tokens, ContextBucket bucket,
+                  int query_heads, int kv_heads) {
+    Fixture f(tokens, 1, tokens, false, storage, false, query_heads, kv_heads);
+    f.bucket         = std::max(f.bucket, bucket);
+    const auto bytes = std::max<std::size_t>(
+        256, ops::qsa_sparse_gqa_workspace_capacity_bytes(
+                 storage, f.q_heads, f.kv_heads, f.bucket, 1, tokens, tokens,
+                 device.execution_view().multiprocessor_count()));
+    int failures = 0;
+    // FP32 12.08 and -24.2.
+    for (const int stale : {0x41, 0xc1}) {
+        GuardedDeviceBuffer scratch(bytes);
+        scratch.fill(stale);
+        MemoryArena arena(scratch.span());
+        f.reset(0, 512, stale == 0x41 ? 1.F : 1.8F);
+        f.launch(arena, device.execution_view());
+        device.synchronize();
+        const auto label = "short prefill storage=" + std::to_string(int(storage)) +
+                           " T=" + std::to_string(tokens) + " bucket=" +
+                           std::string(ops::context_bucket_name(f.bucket)) +
+                           " stale=" + std::to_string(stale);
+        failures += verify(f, label) + scratch.verify_guards(label);
+    }
+    return failures;
+}
+
 int wide_scales(DeviceContext& device, KvCacheStorage storage, int tokens, int history,
                 int kv_heads = 2, int query_heads = 24) {
     Fixture f(tokens, 1, history, false, storage, false, query_heads, kv_heads);
@@ -1403,6 +1459,12 @@ void add_h16_2_cases(OpSuite& suite, KvCacheStorage storage) {
                                  ContextBucket::K8, 16);
         },
         "graph");
+    special("capacity_independence", [=] { return capacity_independence(storage); });
+    for (int tokens : {49, 155, 255, 256})
+        special("short_prefill/256k/t" + std::to_string(tokens), [=] {
+            return short_prefill(cuda_environment().context, storage, tokens, ContextBucket::K256,
+                                 16, 2);
+        });
     if (storage == KvCacheStorage::BFloat16) {
         special("ragged/peeled_long_last",
                 [] { return peeled_sparse({1, 2048}, 2, true, 16); }, "graph");

@@ -101,6 +101,10 @@ private:
 
 } // namespace
 
+bool routed_swiglu_cpu_supports(const RoutedSwiGLUProfile& profile) noexcept {
+    return impl::find_shape(profile) != nullptr;
+}
+
 std::size_t routed_swiglu_workspace_capacity_bytes(const RoutedSwiGLUProfile& profile,
                                                    ExpertSubsetKind subset, std::int32_t first,
                                                    std::int32_t last) {

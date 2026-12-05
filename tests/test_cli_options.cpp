@@ -107,6 +107,7 @@ void test_arguments() {
                                                {"--seed", "18446744073709551616"},
                                                {"--temperature", "nan"},
                                                {"--linear-state-dtype", "fp16"},
+                                               {"--spec", "mtp", "--draft-tokens", "8"},
                                                {"--spec", "dflash2", "--draft-tokens", "16"}}) {
         std::vector<std::string> args{"ninfer", "model.ninfer", "--prompt", "hello"};
         args.insert(args.end(), suffix.begin(), suffix.end());
@@ -120,6 +121,12 @@ void test_arguments() {
     require(parse({"ninfer", "model.ninfer", "--prompt", "x", "--regex", ""}).constraint.kind ==
                 ConstraintKind::Regex,
             "empty regex was treated as absent");
+    for (const auto* depth : {"6", "7"}) {
+        const auto config = parse(
+            {"ninfer", "model.ninfer", "--prompt", "x", "--spec", "mtp", "--draft-tokens", depth});
+        require(config.launch.engine.speculative.draft_tokens == std::stoul(depth),
+                "Qwen4Exp draft depth rejected before model selection");
+    }
     for (const auto* backend : {"mtp", "dflash", "dflash2"}) {
         const auto configured = parse({"ninfer", "model.ninfer", "--prompt", "x", "--spec", backend,
                                        "--draft-tokens", "3", "--vision"});

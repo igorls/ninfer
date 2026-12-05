@@ -1,6 +1,6 @@
 """Parse the JavaScript shipped in the Supervisor's executable HTML resource, check the capacity
 arithmetic the Settings page shows against a plan the engine reported, and check the chat's
-Markdown, code and math rendering."""
+Markdown, code and math rendering and the document its page preview runs."""
 
 import argparse
 from html.parser import HTMLParser
@@ -167,8 +167,77 @@ const proto = html('$\\constructor \\toString \\left\\valueOf x\\right)$');
 assert.ok(!/function|native code/.test(proto), 'command names never resolve through Object.prototype: ' + proto);
 assert.ok(MD.math('\\alpha', false) && MD.math('\\begin{nosuchenv}x\\end{nosuchenv}', true) === null);
 
+// A page preview: a Preview key on page blocks only; the policy comes first and allows no
+// network source; linked files come from the reply's other blocks without closing their elements.
+const previewKey = s => /class="md-preview"/.test(html(s));
+assert.ok(previewKey('```html\n<p>x</p>\n```') && previewKey('```svg\n<svg></svg>\n```'), 'html and svg blocks have a Preview key');
+assert.ok(previewKey('```\n<!DOCTYPE html><p>x</p>\n```'), 'so does an unlabelled page');
+assert.ok(!previewKey('```js\nlet a = 1;\n```') && !previewKey('```\nplain\n```'), 'other blocks have none');
+const page = MD.preview({lang: 'html', text: '<!DOCTYPE html>\n<html><head><link rel="stylesheet" href="./style.css">' +
+    '<script src="https://cdn.example/lib.js"></script><script src="game.js" defer></script></head><body><p>x</p></body></html>'},
+  [{lang: 'css', name: 'style.css', text: 'p{color:red}</style><b>'}, {lang: 'javascript', name: '', text: 'let s = "</script><!--";'}]);
+assert.ok(page.html.startsWith('<!DOCTYPE html><meta http-equiv="Content-Security-Policy" content="'), 'the policy follows the doctype: ' + page.html.slice(0, 90));
+const csp = /content="([^"]*)"/.exec(page.html)[1];
+assert.ok(/default-src 'none'/.test(csp) && /connect-src 'none'/.test(csp) && /form-action 'none'/.test(csp), 'the policy denies by default: ' + csp);
+assert.ok(!/https?:|\*|'self'|\/\//.test(csp), 'the policy names no network source: ' + csp);
+assert.ok(page.html.includes('<style>p{color:red}<\\/style><b></style>'), 'a linked style sheet is inlined without closing its element early');
+assert.ok(page.html.includes('<p>x</p><script>let s = "<\\/script><\\!--";</script></body>'), 'a deferred script is inlined, escaped, at the end of the body: ' + page.html);
+assert.ok(!page.html.includes('src="game.js"') && page.html.includes('<script src="https://cdn.example/lib.js"></script>'), 'a remote script stays as written, for the policy to block');
+assert.deepStrictEqual(page.inlined, ['style.css', 'game.js']);
+assert.deepStrictEqual(page.missing, []);
+assert.deepStrictEqual(page.blocked, ['https://cdn.example/lib.js']);
+const byName = MD.preview({lang: 'html', text: '<script src="a.js"></script><script src="b.js"></script>'}, [{lang: 'js', name: 'b.js', text: 'B'}, {lang: 'js', name: 'a.js', text: 'A'}]);
+assert.ok(byName.html.endsWith('<script>A</script><script>B</script>'), 'scripts are matched by file name before order: ' + byName.html);
+const short = MD.preview({lang: 'html', text: '<script src="a.js"></script><script src="b.js"></script>'}, [{lang: 'js', name: '', text: 'X'}]);
+assert.deepStrictEqual(short.missing, ['a.js', 'b.js'], 'with fewer blocks than links nothing is guessed');
+const mod = MD.preview({lang: 'html', text: '<script type="module" src="m.js"></script><p>after</p>'}, [{lang: 'js', name: 'm.js', text: 'M'}]);
+assert.ok(mod.html.endsWith('<script type="module">M</script><p>after</p>'), 'a module script stays where it was linked: ' + mod.html);
+assert.ok(MD.preview({lang: 'html', text: '<p>hi</p>'}, []).html.startsWith('<meta http-equiv="Content-Security-Policy"'), 'without a doctype the policy leads');
+const svg = MD.preview({lang: 'svg', text: '<svg><circle r="4"/></svg>'}, []).html;
+assert.ok(svg.startsWith('<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy"') && svg.includes('<body><svg><circle r="4"/></svg></body>'), 'an svg is shown inside a page with the policy');
+// The page's first script: storage that an opaque origin lacks, and what it tells the dashboard.
+const runtime = /<script>([\s\S]*?)<\/script>/.exec(MD.preview({lang: 'html', text: '<p>x</p>'}, []).html)[1];
+assert.ok(!/<\/script|<!--/i.test(runtime), 'the runtime cannot end its own script element');
+assert.ok(page.html.indexOf(runtime) < page.html.indexOf('<html>'), 'the runtime runs before anything of the page');
+{
+  const sent = [], on = {};
+  const win = {addEventListener: (t, f) => { on[t] = f; }, parent: {postMessage: (d, to) => sent.push([d.type, d.text, d.ninferPreview, to])}, document: {}};
+  for (const n of ['localStorage', 'sessionStorage']) Object.defineProperty(win, n, {get() { throw new Error('SecurityError'); }, configurable: true});
+  Object.defineProperty(win.document, 'cookie', {get() { throw new Error('SecurityError'); }, configurable: true});
+  win.window = win;
+  require('vm').runInNewContext(runtime, win);
+  win.localStorage.setItem('best', 7);
+  assert.strictEqual(win.localStorage.getItem('best'), '7', 'a page can keep a value in localStorage');
+  assert.strictEqual(win.localStorage.getItem('none'), null);
+  assert.strictEqual(win.localStorage.length, 1);
+  win.localStorage.removeItem('best');
+  assert.strictEqual(win.localStorage.length, 0);
+  assert.strictEqual(win.sessionStorage.getItem('x'), null, 'sessionStorage is separate and empty');
+  assert.strictEqual(win.document.cookie, '', 'reading cookies does not throw');
+  on.error({message: 'boom'});
+  on.unhandledrejection({reason: new Error('late')});
+  win.alert('Game over');
+  on.keydown({key: 'Escape', defaultPrevented: false});
+  on.keydown({key: 'Escape', defaultPrevented: true});
+  on.keydown({key: 'a', defaultPrevented: false});
+  on.error({message: 'x'.repeat(5000)});
+  assert.deepStrictEqual(sent.slice(0, 4), [['error', 'boom', 1, '*'], ['error', 'late', 1, '*'], ['alert', 'Game over', 1, '*'], ['escape', '', 1, '*']],
+    'errors, alert text and an unused Escape reach the dashboard');
+  assert.strictEqual(sent.length, 5, 'an Escape the page used and other keys are not reported');
+  assert.strictEqual(sent[4][1].length, 300, 'a message is cut to 300 characters');
+}
+assert.strictEqual(MD.fileName('css', '', 'body{}', 'Create index.html, style.css and script.js.'), 'style.css', 'the name of the block\'s own kind is taken from the text before it');
+assert.strictEqual(MD.fileName('javascript', '', '// game.js\nlet a', ''), 'game.js', 'a first-line comment names its block');
+assert.strictEqual(MD.fileName('html', 'html index.html', '', ''), 'index.html', 'the info string names its block');
+assert.strictEqual(MD.fileName('', '', 'x', 'Save it as snake.html.'), 'snake.html', 'a full stop is not part of a name');
+assert.strictEqual(MD.fileName('css', '', '#game { color: red }', ''), '', 'a CSS id selector is not a comment');
+
 // Hostile input stays bounded: no stack overflow, and roughly linear time.
 const t0 = Date.now();
+MD.preview({lang: 'html', text: '<script src=a.js>'.repeat(20000)}, []);
+MD.preview({lang: 'html', text: '<link href=x.css '.repeat(20000)}, []);
+MD.preview({lang: 'html', text: '@import "'.repeat(20000) + 'url('.repeat(20000)}, []);
+MD.fileName('js', 'js ' + 'a.'.repeat(20000), '// ' + 'a/'.repeat(20000), 'b-'.repeat(20000));
 html('$' + '{'.repeat(20000) + 'x' + '}'.repeat(20000) + '$');
 html('$5 '.repeat(20000));
 html('\\('.repeat(20000));
@@ -190,6 +259,10 @@ def main():
     if not html.scripts:
         raise AssertionError("Supervisor resource contains no JavaScript")
     for index, (script, module, _) in enumerate(html.scripts):
+        # Inside an inline script a comment opener changes how the browser finds the script's
+        # end, so the page writes it as "<\!--"; a closing tag would end the script outright.
+        if "<!--" in script:
+            raise AssertionError(f"Supervisor script {index} contains a literal HTML comment opener")
         command = [args.node, "--check", "-"]
         if module:
             command.insert(1, "--input-type=module")

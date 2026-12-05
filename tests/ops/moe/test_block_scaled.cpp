@@ -216,6 +216,7 @@ struct Fixture {
     std::array<std::vector<double>, 3> logits;
     // The M=1 complete-route output of token 0 for each replay; wider runs compare against it.
     std::array<std::vector<std::uint8_t>, 4> single_token_rows;
+    std::array<std::vector<std::uint8_t>, 4> wide_rows;
 
     Fixture(const Geometry& geometry, bool is_fp8)
         : g(geometry), fp8(is_fp8),
@@ -513,9 +514,10 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
             std::cerr << label << ": workspace query differs from execution\n";
             ++failures;
         }
-        // Scheduling expert jobs must not make an identical prefill change its output.
+        // Scheduling expert jobs must not make an identical prefill change its output, at the
+        // narrow tiles and at the widths a prefill chunk launches.
         // Routed FP32 and complete BF16 outputs use their actual public cast boundary.
-        if (!f.fp8 && tokens == 129 &&
+        if (!f.fp8 && (tokens == 129 || tokens >= 2048) &&
             kind == ops::ExpertSubsetKind::All && mode == ops::MoeEpilogue::Write) {
             const auto expected = from_device<std::uint8_t>(output.data, output.bytes());
             for (int repeat = 0; repeat < 3; ++repeat) {
@@ -538,6 +540,17 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
                 single = row;
             else
                 failures += verify_exact((label + " single-token parity").c_str(), row, single);
+        }
+        // Above the small-width routes the prefill chunk selects the launch width. Tile widths
+        // and grouping follow it; a row's public output must not, or chunking changes scores.
+        if (!f.fp8 && !padded && complete && shared && kind == ops::ExpertSubsetKind::All &&
+            mode == ops::MoeEpilogue::Write && dtype == DType::BF16 && tokens >= 400) {
+            const auto row = from_device<std::uint8_t>(output.data, output.bytes() / tokens);
+            auto& wide     = f.wide_rows[replay];
+            if (wide.empty())
+                wide = row;
+            else
+                failures += verify_exact((label + " wide-row parity").c_str(), row, wide);
         }
     }
     if (graph) {
@@ -789,7 +802,7 @@ int main(int argc, char** argv) {
                     failures += run(fixture, execution, 2, ExpertSubsetKind::MaskZeros, true,
                                     false, DType::BF16, MoeEpilogue::AddResidual, true);
                 }
-                for (int m : {1, 2, 7, 8, 9, 47, 48, 49, 65, 1024, 2047, 2048, 4096}) {
+                for (int m : {1, 2, 7, 8, 9, 47, 48, 49, 65, 400, 1024, 2047, 2048, 4096}) {
                     failures += run(fixture, execution, m, ExpertSubsetKind::All, true, true,
                                     DType::BF16, MoeEpilogue::Write, true);
                 }

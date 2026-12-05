@@ -2,6 +2,8 @@
 #include "oracle.h"
 #include "core/decode_graph.h"
 
+#include <algorithm>
+
 namespace ninfer::test::gdn_control {
 
 int verify_column_invariance(CudaExecutionView execution) {
@@ -24,6 +26,36 @@ int verify_column_invariance(CudaExecutionView execution) {
             cuda_synchronize(execution.stream());
             const auto count = std::size_t{48} * columns;
             const auto name = "Flash-Next control shared columns T=" + std::to_string(columns);
+            failed += verify_exact((name + " g").c_str(),
+                from_device<std::uint32_t>(f.g.data(), count),
+                std::vector<std::uint32_t>(reference_g.begin(), reference_g.begin() + count));
+            failed += verify_exact((name + " beta").c_str(),
+                from_device<std::uint32_t>(f.beta.data(), count),
+                std::vector<std::uint32_t>(reference_b.begin(), reference_b.begin() + count));
+        }
+    }
+    // Qwen4-35B-A3B keeps its tuned decode and short-window routes, so its shared arithmetic
+    // starts at 128 columns: a prefill chunk of any greater width must reduce K identically.
+    // The arena covers every compared width rather than the reference's own requirement.
+    {
+        Fixture f({32, 2048}, {8193}, false);
+        const auto bytes =
+            std::max<std::size_t>(256, workspace_capacity(f.weights.prepared, false, 1, 8193));
+        GuardedDeviceBuffer scratch(bytes);
+        MemoryArena arena(scratch.span().subspan(0, bytes));
+        f.invoke(arena, execution);
+        cuda_synchronize(execution.stream());
+        const auto reference_g = from_device<std::uint32_t>(f.g.data(), 32 * 8193);
+        const auto reference_b = from_device<std::uint32_t>(f.beta.data(), 32 * 8193);
+        for (int columns : {128, 129, 384, 768, 1024, 1025, 1536, 2048, 2049, 3072, 4096, 4097}) {
+            const auto input = f.input.slice(1, 0, columns);
+            ops::GdnControlOutputs out{f.outputs.g.slice(1, 0, columns),
+                                       f.outputs.beta.slice(1, 0, columns)};
+            ops::gdn_control_proj(input, f.weights.prepared, f.a_log_tensor,
+                                  f.dt_bias_tensor, out, arena, execution);
+            cuda_synchronize(execution.stream());
+            const auto count = std::size_t{32} * columns;
+            const auto name = "Qwen4-35B control shared columns T=" + std::to_string(columns);
             failed += verify_exact((name + " g").c_str(),
                 from_device<std::uint32_t>(f.g.data(), count),
                 std::vector<std::uint32_t>(reference_g.begin(), reference_g.begin() + count));

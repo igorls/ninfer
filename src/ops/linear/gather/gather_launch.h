@@ -19,4 +19,12 @@ void linear_indexed_gather_partial_keys_launch(const float* logits, const std::i
                                                std::int32_t id_token_stride,
                                                std::int32_t groups, cudaStream_t stream);
 
+// Writes the top-1 id and its shortlist probability. `valid` may be null.
+void linear_indexed_gather_confidence_launch(const float* logits, const std::int32_t* ids,
+                                             const std::int32_t* top_ids, const float* top_scores,
+                                             const std::int32_t* valid, std::int32_t* draft_ids,
+                                             float* confidences, std::int32_t candidates,
+                                             std::int32_t tokens, std::int32_t id_token_stride,
+                                             cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

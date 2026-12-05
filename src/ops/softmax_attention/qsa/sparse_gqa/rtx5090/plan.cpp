@@ -136,8 +136,12 @@ SparseGqaPlan partition_mma(KvCacheStorage storage, int query_heads, int kv_head
     const bool dual_packet    = kv_heads == 2 && !single_packet;
     const bool sparse_history = visible > kMaxSelectedTokens;
     const auto row_bytes = paged_kv_storage_layout(storage, 256).physical_bytes_per_token_head();
-    // Leave space in L2 for Q and the partials.
-    const bool large = std::uint64_t(visible) * batch * kv_heads * row_bytes > kSplitCacheBytes;
+    // Leave space in L2 for Q and the partials. 16Q/2KV reaches this cost model only above the
+    // decode bound, where the bucket is a configured capacity rather than a cache footprint, so
+    // it plans for the L2 regime at every bucket (capacity-independence contract in plan.h).
+    const bool capacity_bucket = kv_heads == 2 && query_heads == 16;
+    const auto cache_bytes     = std::uint64_t(visible) * batch * kv_heads * row_bytes;
+    const bool large           = !capacity_bucket && cache_bytes > kSplitCacheBytes;
     const MmaProblem problem{storage, query_heads, kv_heads, batch, sms, queries, large,
                              sparse_history};
     const int maximum_splits =

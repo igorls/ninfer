@@ -22,6 +22,7 @@ struct ProposalStepCapture {
 
 struct ProposalCapture {
     GraphBody prefix;
+    GraphBody lookup;
     std::vector<ProposalStepCapture> steps;
     cudaStream_t handoff_stream = nullptr;
     GraphBody before_readback, readback, drafts_ready, verify_ids;
@@ -31,6 +32,7 @@ struct ProposalReplay {
     std::span<const ops::ContextBucket> buckets;
     std::optional<std::uint32_t> slot;
     bool readback = false;
+    bool lookup   = false;
 };
 
 // The same proposal sequence can be recorded alone or before the resident target.
@@ -54,7 +56,8 @@ private:
 
     std::vector<Step> steps_;
     std::optional<CudaCompletionEvent> fork_, join_;
-    DecodeGraphSection draft_readback_;
+    DecodeGraphSection draft_readback_, first_neural_step_, lookup_;
+    bool has_lookup_ = false;
     MtpGraphSteps gates_;
 };
 

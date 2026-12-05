@@ -163,6 +163,7 @@ void check_suite(Fixture& f, SpeculativeBackend backend, ProposalTopology topolo
         out.readback     = f.increment(5);
         out.drafts_ready = [&] { drafts_ready.record_external(f.device.stream()); };
         out.verify_ids   = f.increment(6);
+        if (topology == ProposalTopology::FusedGatedMtp) out.lookup = f.increment(12);
         const auto steps = route.mtp_steps ? route.mtp_steps : 1;
         for (std::size_t i = 0; i < steps; ++i) {
             auto& step    = out.steps.emplace_back();
@@ -297,6 +298,20 @@ void check_suite(Fixture& f, SpeculativeBackend backend, ProposalTopology topolo
                         f.read(9) == (depth == 2) && f.read(10) == (depth != 2) &&
                         copied[2] == ((target_readback || proposal_readback) ? 1U : 42U),
                     "fused stage, readback, head, decision or commit changed");
+        }
+        if (gated) {
+            const auto route = routes.select_route({1, 1}, backend, 3);
+            for (bool lookup : {true, false, true}) {
+                f.clear();
+                const ProposalReplay source{.buckets = initial, .lookup = lookup};
+                require(suite.start_target(route, {.proposal = source}) == TargetProgress::Complete,
+                        "alternate MTP source did not submit");
+                for (unsigned step = 0; step < 3; ++step)
+                    require(f.read(step) == (lookup ? 0U : 1U),
+                            "alternate MTP source leaked a neural draft step");
+                require(f.read(12) == unsigned(lookup) && f.read(6) == 1 && f.read(7) == 1,
+                        "switching proposal source changed target or verification");
+            }
         }
         if (mixed_dflash) {
             const auto route = routes.select_route({1, 1}, backend, 3);

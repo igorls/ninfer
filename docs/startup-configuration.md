@@ -178,7 +178,8 @@ MoE CPU team override 保留原有调用/模型接口；这些内部选项不属
 | TOML 字段 | 命令行 | 类型 / 默认 | 含义与行为 |
 |---|---|---|---|
 | `speculative.backend` | `--spec` | `none/mtp/dflash/dflash2/dspark` / `none` | 选一个启动固定的 backend；`dspark` 仅用于 Inkling-2-Mini |
-| `speculative.draft_tokens` | `--draft-tokens` | 非负整数 / 0 | none 为 0；MTP 为 1..5；DFlash/DFlash2 为 1..15；DSpark 为 1..7 |
+| `speculative.draft_tokens` | `--draft-tokens` | 非负整数 / 0 | none 为 0；MTP 为 1..5（Qwen4Exp 为 1..7）；DFlash/DFlash2 为 1..15；DSpark 为 1..7 |
+| `speculative.lookup_min_match` | `--lookup-draft` | 0..16 / 0 | 当前请求历史的最短匹配后缀，0 关闭。Qwen4 的本机 CUDA Graph、Device PLE 和全驻留 experts 支持命中时用历史 token 验证，未命中时运行最多两列神经 MTP。 |
 | `speculative.length_policy` | `--spec-length-policy` | `default/adaptive/fixed` / `default` | Fork: `default` resolves to `fixed` for every entry point (upstream resolves `ninfer-serve` and `ninfer_bench` to `adaptive`). `adaptive` calibrates execution cost at startup and can shorten or bypass verification per row |
 | `speculative.proposal_head` | `--proposal-head` | `full/optimized` / `full` | 选择 proposal head；实际可用表示由参数绑定与执行准备检查 |
 

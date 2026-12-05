@@ -5,6 +5,8 @@
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_indexed_gather.h"
+#include "models/qwen4_exp/shortlist.h"
 #include "ninfer/ops/linear_split.h"
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/sampling.h"
@@ -208,7 +210,24 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
             ? std::min(chunk, 1024U)
             : dimension(std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1));
     out.finish = linear(p.text.head, 1, head_columns);
-    if (p.mtp) out.finish = std::max(out.finish, linear(p.mtp->head, 1, o.max_concurrency));
+    if (p.mtp) {
+        if (p.mtp->runtime_shortlist) {
+            constexpr int kRows = shortlist::rows;
+            const int batch     = dimension(o.max_concurrency);
+            WorkspaceLayoutBuilder shortlist;
+            {
+                auto scope = shortlist.scope();
+                (void)shortlist.alloc(DType::FP32, {kRows, batch});
+                (void)shortlist.alloc(DType::I32, {16, batch});
+                (void)shortlist.alloc(DType::FP32, {16, batch});
+                (void)shortlist.alloc_bytes(
+                    ops::linear_indexed_gather_topk_workspace_capacity_bytes(kRows, batch));
+            }
+            out.finish = std::max(out.finish, shortlist.peak_bytes());
+        } else {
+            out.finish = std::max(out.finish, linear(p.mtp->head, 1, o.max_concurrency));
+        }
+    }
     if (o.purpose == EnginePurpose::Generation) {
         const bool distributed = p.local.size > 1;
         const int vocab        = dimension(p.local.vocabulary);

@@ -90,9 +90,10 @@ void GraphInputs::stage() {
     copy_bytes(r.ingress().subspan(0, ingress.bytes), ingress.bind(r.persistent()), owner_.cuda);
 }
 
-void GraphInputs::stage_proposal(std::uint32_t rows, std::uint32_t depth, std::uint32_t visible) {
+void GraphInputs::stage_proposal(std::uint32_t rows, std::uint32_t width, std::uint32_t depth,
+                                 std::uint32_t visible) {
     auto& r           = owner_.resources;
-    auto call         = r.main_batch(owner_.shape.draft_tokens + 1, rows, visible);
+    auto call         = r.main_batch(width, rows, visible);
     const auto extent = std::min(depth, visible - 1);
     for (std::size_t s = 0; s < r.buffers().mtp->draft_steps.size(); ++s) {
         const auto bound = s < extent ? visible : 0U;

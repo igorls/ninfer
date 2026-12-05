@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/program/planning.h"
+#include "models/common/speculative/lookup.h"
 #include "models/qwen4_exp/parallel/plan.h"
 #include "models/qwen4_exp/session/planning.h"
 #include "core/platform.h"
@@ -18,9 +19,9 @@ PersistentLayout persistent(const execution::ModelProfile& p, const EngineOption
                                o.max_concurrency, o.kv_cache);
     if (p.mtp)
         out.mtp = plan_qsa_cache(b, p.local.qsa, 1, o.max_context, o.max_concurrency, o.kv_cache);
-    out.buffers =
-        plan_buffers(b, p.config, o, o.prefill_chunk, p.public_tokens, p.local.gdn,
-                     p.local.vocabulary, p.local.size, p.ple_placement == ple::Placement::Device);
+    out.buffers = plan_buffers(
+        b, p.config, o, o.prefill_chunk, p.public_tokens, p.local.gdn, p.local.vocabulary,
+        p.local.size, p.ple_placement == ple::Placement::Device, p.mtp && p.mtp->runtime_shortlist);
     if (o.purpose == EnginePurpose::Generation)
         out.readout = qwen::plan_distribution_readout(b,
             static_cast<int>(p.config.mtp ? o.speculative.draft_tokens + 1 : 1),
@@ -38,6 +39,7 @@ std::shared_ptr<const moe::Plan> describe_moe_plan(const execution::ModelProfile
     std::vector<moe::LayerSpec> layers;
     for (std::size_t i = 0; i < p.text.layers.size(); ++i) {
         const auto& m = p.text.layers[i].moe;
+        if (!ops::routed_swiglu_cpu_supports(m.math.routed)) return {};
         moe::LayerSpec layer{m.bank, m.math, ops::MoeEpilogue::Write, {}, {64, 15}};
         if (o.expert_priority)
             layer.priority = (*o.expert_priority)[i];
@@ -68,8 +70,14 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
     } else if (o.speculative.backend != SpeculativeBackend::Mtp || !o.speculative.draft_tokens ||
                o.speculative.draft_tokens > 7)
         throw std::invalid_argument("Qwen4Exp MTP draft count must be in [1,7]");
-    if (o.speculative.lookup_min_match)
-        throw std::invalid_argument("Qwen4Exp does not support lookup drafts");
+    if (profile.mtp && profile.mtp->runtime_shortlist && profile.local.size != 1)
+        throw std::invalid_argument("Qwen4Exp runtime shortlist requires an unsharded head");
+    if (o.speculative.lookup_min_match &&
+        (o.speculative.lookup_min_match > speculative::kLookupMinMatchMaximum ||
+         o.speculative.backend != SpeculativeBackend::Mtp || !o.use_cuda_graph ||
+         profile.local.size != 1 || profile.ple_placement != ple::Placement::Device))
+        throw std::invalid_argument("Qwen4Exp lookup requires local graph MTP with device PLE and "
+                                    "a match length in [1,16]");
     if (o.purpose == EnginePurpose::CausalScoring &&
         (o.max_concurrency != 1 || o.enable_vision ||
          o.speculative.backend != SpeculativeBackend::None))
@@ -92,9 +100,12 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     out.batches = std::move(batches);
     out.profile = std::move(profile);
     out.shape   = describe_execution_shape(*out.profile, o);
+    if (out.shape.lookup_min_match && schedule)
+        throw std::invalid_argument("Qwen4Exp lookup requires resident experts");
     if (out.shape.cuda_graph)
         out.decode_routes = std::make_shared<const speculative::DecodeGraphRoutes>(
-            *out.batches, o.speculative.backend, out.shape.draft_tokens);
+            *out.batches, o.speculative.backend, out.shape.draft_tokens,
+            out.shape.mtp_verify_widths());
     out.persistent        = persistent(*out.profile, o);
     out.workspace         = execution::plan_workspace(*out.profile, o, o.prefill_chunk,
                                                       device.multiprocessor_count(), schedule);
@@ -154,7 +165,8 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
             o.use_cuda_graph,
             o.observability.gpu_timing,
             o.speculative.length_policy,
-            o.linear_state_dtype};
+            o.linear_state_dtype,
+            o.speculative.lookup_min_match};
 }
 
 std::size_t ExecutionPlan::device_bytes() const {

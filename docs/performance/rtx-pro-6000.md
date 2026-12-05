@@ -590,3 +590,195 @@ checks cover 17 independent reference cases; BF16 Linear and LinearTopK pass the
 numerical oracles, including the existing FP8 top-k regression. These establish integration,
 not long-horizon coding quality. The launcher defaults this derivative to ordinary decoding and
 exposes both speculative backends for deliberate testing.
+
+## Qwen4-35B-A3B runtime MTP shortlist
+
+On 2026-12-04, a Windows CUDA 13.3 Release build served the NVFP4 checkpoint with resident PLE
+and FP8 KV on one shared 96 GB RTX PRO 6000 Blackwell. Each configuration started a fresh server,
+warmed it once, and ran four prompts twice in the same order over loopback Chat Completions.
+The prompts requested Python topological sort, JSON meeting records, a Portuguese explanation of
+deadlines, and a Chinese explanation of lunar phases. Requests used temperature zero, seed 42,
+thinking off, read-only prefix caching, a 128-token output cap and concurrency one. The context
+limit was 8,192 with 4 GiB of device context, 512 MiB of Host cache and an 8 GiB desktop reserve.
+
+Each cell gives the harmonic mean of eight engine decode rates (tok/s) and total accepted draft
+tokens divided by total proposed tokens. The prefix experiment used the lowest 28,672 ordinary
+token IDs. The frequency experiment selected the same number from the converter's training
+counts. Both added 33 framing IDs and up to 4,063 IDs from request history and verified against
+the full target head. The two experiments also differed in eviction when the history tail filled.
+
+| Draft tokens | Full head | 32K prefix | 32K frequency |
+|---:|---:|---:|---:|
+| 2 | 264.1 / 58.2% | 275.3 / 44.6% | 254.5 / 50.9% |
+| 3 | 252.0 / 45.4% | 282.5 / 32.9% | 228.9 / 35.7% |
+| 4 | 240.9 / 35.1% | 257.7 / 24.8% | 215.6 / 27.4% |
+| 6 | 175.8 / 23.9% | 193.1 / 15.8% | 201.0 / 17.6% |
+
+Prefix K3 led this fixed-budget mix. At K2 the prefix moved Chinese from 273.3 to 231.5 tok/s,
+while the frequency set reached 273.5. At K3 the frequency set moved Portuguese from 227.0 to
+179.0 tok/s. All shortlist depths reduced acceptance. The arms ran sequentially on a shared
+desktop. Responses differed across heads and verification widths, so these rates do not predict
+elapsed time to finish a naturally terminating task.
+
+A separate Nsight Systems capture of a single 96-token coding request at frequency K3 recorded
+306 ms summed graph-kernel time. NVFP4 routed gate and down kernels accounted for 12.1% and
+10.2% respectively. The BF16 indexed gather accounted for 3.5%. The per-round candidate-tail
+uploads took 0.15 ms in total. These percentages describe that request and kernel-time
+denominator. The current measurements cover the Windows PRO 6000 NVFP4 route.
+
+The target-only quick perplexity run used the Git LF corpus, a 4,096-token window and a
+2,048-token stride. It scored 261,161 tokens at PPL 4.771692 (Chinese reference 5.819269,
+English long form 7.956031, English reference 6.649847, code 1.669940). The earlier NVFP4
+overall reference was 4.774239. Reading the same checkout with stale CRLF line endings
+produced 261,217 scored tokens and PPL 5.353331. Scoring uses the full target and leaves
+draft acceptance and generated-task quality to the separate generation measurements.
+
+Two 500-request HTTP runs exercised branched shared-prefix reclamation. Each completed all
+requests, reused 1,026 tokens on 499 and reclaimed 924 checkpoints with a 24 GiB device context
+pool and 3 GiB Host cache. On the pushed baseline, the 314 logged queue waits had a 347 ms p95
+and a 581 ms maximum. With the selected-victim release calculation, the corresponding values
+were 382 and 521 ms. The last 100 client requests had p95 latencies of 481 and 522 ms. In a
+separate direct measurement with 256 checkpoint handles sharing two state images, a one-victim
+quote fell from 30.5 to 0.7 microseconds and a three-victim quote from 35.5 to 3.7 microseconds
+(alternating calls, 60 measured per implementation). The local saving did not lower end-to-end
+p95 in these runs.
+
+At draft depth 3, 1,800 four-token verification gate calls accounted for 35.95 ms and the
+matching down calls for 31.14 ms in the 96-token capture. Four separate 128-token requests
+produced 252 full-width verification rounds. Across their 40 layers, 322,560 token-to-expert
+assignments selected 192,960 distinct experts counted per layer and round. This gives a 40.2%
+upper bound on repeated weight-tile loads that grouping could remove at that width.
+
+Two experimental BF16 tensor-core gates that processed one assignment per tile were slower
+than the vector gate at every tested token count (1, 3, 4, 6 and 8), even with sampled
+normalized FP64 errors below 2e-7. A follow-up gave the tensor-core tile multiple tokens
+known to share all eight experts and excluded grouping costs. At four tokens it still took
+25.26 versus 17.23 microseconds. At eight it took 25.31 versus 28.67 microseconds. These are
+median gate-only timings from 12 alternating launches with 192 MiB of cache eviction requested
+before each launch.
+
+A vector prototype preserved each assignment's A16 accumulation order and shared weight
+expansion within a warp. The comparison replayed 48 evenly spaced layer/round routing samples
+from each of two real four-prompt traces against synthetic BF16 inputs and packed NVFP4 weights.
+Every output matched the existing vector gate bit for bit, including the all-shared and
+all-distinct controls. At M=4, four-way reuse cut summed median gate latency by 5.12% and won
+40 of 48 samples. The all-shared control rose from 19.17 to 21.22 microseconds. At M=3, the
+verification width used by K2, 33.55% of assignments selected a repeated expert. Four-way
+reuse increased summed gate latency by 1.56% and won 12 of 48 samples. Two-way reuse saved
+1.56% at M=4 and cost 2.75% at M=3. The engine uses the existing vector gate. These results
+describe the gate microbenchmark only.
+
+## Qwen4-35B-A3B prompt-copy verification
+
+The Windows CUDA 13.3 Release build used one shared RTX PRO 6000 Blackwell, the resident
+Qwen4-35B-A3B NVFP4 checkpoint, FP8 KV, device PLE and batch one. The comparison used the
+existing 32K neural proposal head at depth two as its baseline. Two changes went into the
+new depth-two route. Exact-width A16 kernels handle the small FP8 output and GDN input
+projections, and unconstrained resident decoding submits target sampling in the target
+CUDA Graph. Constrained requests can start preparing masks when the draft copy completes.
+
+The optional prompt-copy route runs the neural drafter at up to two positions on a suffix
+miss. With `--draft-tokens 7 --lookup-draft 8`, a matching eight-token suffix lets the
+target verify up to seven consecutive tokens from the request's own history. It still
+computes the full target vocabulary and repairs MTP state from accepted target conditioning.
+
+The output-projection shape is 2,048 × 4,096. With 32 rotating weight banks and captured
+launches, the seven widths from two through eight took 7.28–9.92 µs with the selected
+four-warp kernels, versus 18.71–24.54 µs previously. All 71,680 BF16 outputs across those
+widths matched bit for bit, and sampled rows passed an independent FP64 dot product over
+decoded E4M3 weights and FP32 row scales. At three columns, a separate sweep of five
+BF16 Tensor Core layouts took 11.93–52.35 µs versus 6.75 µs for the selected kernel.
+The 12,288 × 2,048 GDN projection-only controls went from 26.36 to 21.12 µs at three
+columns and from 24.97 to 21.16 µs at four. These timings exclude convolution and serving.
+
+Nsight Systems captured the same 96-token coding request at neural depth two on both builds.
+The generation range went from 380.95 to 337.48 ms, with 35,453 graph kernels in each trace.
+The 1,800 output projections took 29.10 versus 13.95 ms and the 1,350 fused GDN inputs took
+30.00 versus 27.91 ms. Total graph kernel time fell from 283.94 to 263.83 ms and graph
+launches from 138 to 92. Stream synchronizations increased from 89 to 94. The two largest
+gaps around speculative commit together fell from 45.90 to 30.15 ms.
+
+The frozen and new neural-only server also ran four repeats of 128 generated tokens and
+one run of 512 per prompt. At 128, code/JSON/Portuguese/Chinese went from
+281/299/225/206 to 260/295/202/177 tok/s. At 512, the same workloads went from
+271/262/192/206 to 299/319/225/213 tok/s. All twenty fixed-length answers matched byte
+for byte. A graph-only intermediate reached 265/268/200/186 tok/s at 128. These shared-GPU
+measurements do not establish a neural-only speedup across all output lengths.
+
+### Complete application workloads
+
+Each arm started a fresh server, warmed it once and timed the same 155 structured extraction
+requests followed by 75 conversation requests, with natural stops, low reasoning, a 32,768-token
+context limit, a 12 GiB device context pool, 1 GiB of host cache and an 8 GiB desktop reserve.
+Elapsed seconds include client and server work for the full suites. The decode rates pool
+generated tokens after the first over decode time from the individual server requests.
+
+| Arm, in execution order | Extraction (s) | Conversation (s) | Total (s) | Extraction decode (tok/s) | Conversation decode (tok/s) |
+|---|---:|---:|---:|---:|---:|
+| Frozen depth 2, first run | 303.61 | 44.86 | 348.47 | 270.5 | 239.7 |
+| Kernel and graph changes, neural depth 2 | 271.39 | 36.34 | 307.74 | 298.3 | 262.4 |
+| Eight-token match, first run | 222.16 | 34.33 | 256.48 | 348.2 | 293.1 |
+| Frozen depth 2, repeat | 258.13 | 34.80 | 292.92 | 316.1 | 283.3 |
+| Eight-token match, repeat | 222.31 | 36.53 | 258.85 | 350.8 | 274.2 |
+| Six-token match | 244.42 | 33.16 | 277.58 | 357.2 | 294.7 |
+
+In the repeat pair, 125 of 155 extraction requests finished sooner, including a largest saving
+of 6.83 s and a largest slowdown of 2.67 s. Only 21 of 75 conversation requests finished sooner,
+and the largest slowdown there was 0.25 s. Both frozen runs generated about 75.3K extraction
+tokens. The two eight-token runs generated 70.4K and 71.0K. End-to-end time reflects both
+decode speed and generation length. Startup added 27.4 and 27.7 s to the repeat pair. The
+first frozen startup took 37.9 s. The shared desktop's substantial baseline variation limits
+speedup attribution for the neural-only arm.
+
+All 230 requests completed naturally in every arm. On 144 scorable extraction labels, the
+two frozen runs agreed with 126 and 127. They missed six and five deadlines, had zero late
+deadlines, and produced ten false tasks each. The two eight-token runs agreed with 129 and
+127, missed four and five, had zero late deadlines, and produced ten and eleven false tasks.
+The extraction key is provisional. Both frozen runs passed 367/368 hard, 69/72 soft and 9/9
+contrast checks on the conversation suite. Both eight-token runs passed 367/368, 71/72 and 9/9.
+The seventh copied token was accepted on 1,233/2,190 attempts in extraction and 1/51 attempts
+in conversation during the repeat.
+
+The six-token threshold reached the highest pooled decode rate and the shortest
+conversation time, yet the combined suites took 18.73 s longer than the eight-token
+repeat. Extraction generated 80,546 tokens, agreed on 127/144 labels, missed seven
+deadlines and produced nine false tasks. Its slowest individual request took 14.30 s,
+13.47 s longer than the same request on the frozen repeat. It had zero late deadlines and
+passed the same conversation checks as the eight-token repeat. Per-request source telemetry,
+enabled on this arm, recorded 12,949 accepted copy tokens out of 22,346 offered on 3,193
+extraction rounds and 212/712 on 102 conversation rounds. The eight-token threshold gave
+the shortest combined completion time in these measurements.
+
+### Fixed-length controls
+
+The following trials used the same kernel and graph build on both sides, with three rotated
+requests per workload, seed 42, greedy decoding, thinking off, read-only caching and 8,192
+maximum context. Each rate divides all output tokens after the first by summed engine decode
+time. The copy and edit prompts used a register of distinct names, parcel IDs and timestamps.
+
+| Workload | Output cap | Neural depth 2 (tok/s) | Eight-token match, depth 7 (tok/s) |
+|---|---:|---:|---:|
+| Reproduce the register verbatim | 512 | 398.9 | 869.6 |
+| Replace one word in every register entry | 256 | 405.3 | 551.8 |
+| Python topological sort | 128 | 331.7 | 328.7 |
+| JSON meeting records | 128 | 352.1 | 341.7 |
+| Portuguese explanation | 128 | 260.6 | 261.7 |
+| Chinese explanation | 128 | 233.6 | 236.1 |
+
+Running the neural drafter at depth seven on the same build reached 314.1, 292.1, 205.8,
+225.4, 153.5 and 161.5 tok/s in the same workload order. Its verbatim and edited outputs
+matched the history-assisted route. For the three verbatim copies, mean client time was
+1.69 s at neural depth seven, 1.35 s at neural depth two and 0.65 s with prompt copying.
+
+Both arms reproduced the expected register prefixes exactly on each of the six copy/edit
+requests. The copy arm cut verification rounds from 573 to 198 across the three long copies.
+The JSON continuations differed in all three runs. Code, Portuguese and Chinese were identical.
+Both arms passed the strict-schema check and selected a full-target top-1 token on all 96
+reported greedy logprob rows. The 8K single-lane device plan grew by 8.13 MiB and reported host
+allocations by 0.16 MiB. The session also budgets its CPU suffix index, 128 KiB per lane at 8K
+and 512 KiB at 32K. These measurements cover the Windows PRO 6000 resident route.
+
+A two-lane run completed 63 batched decode steps. Two simultaneous copies and a copy paired
+with a coding request reproduced the corresponding isolated answer or exact register prefix.
+The adaptive-policy smoke run calibrated widths 1, 3 and 8, then completed constrained,
+sampled and greedy requests. The timed comparisons above used the fixed policy.

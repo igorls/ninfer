@@ -346,6 +346,15 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                     any |= extent != 0;
                 }
                 if (!any) throw std::invalid_argument("Qwen4Exp MTP work has no draft positions");
+                if (!operation.lookup_drafts.empty()) {
+                    std::size_t count = 0;
+                    for (const auto n : operation.draft_extents) count += n;
+                    if (!shape.lookup_min_match || operation.lookup_drafts.size() != count ||
+                        !operation.shortlist_tails.empty())
+                        throw std::invalid_argument(
+                            "Qwen4Exp lookup candidates differ from the draft extents");
+                    tokens(operation.lookup_drafts, public_tokens);
+                }
             } else if constexpr (std::is_same_v<T, ScoreWork>) {
                 if (shape.purpose != EnginePurpose::CausalScoring || operation.row.ids.empty() ||
                     operation.row.ids.size() > shape.prefill_chunk ||

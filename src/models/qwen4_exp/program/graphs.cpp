@@ -83,6 +83,8 @@ ProposalCapture bind_proposal(RankProgramImpl& p, ops::ContextBucketRange bucket
             };
     }
     capture.verify_ids = [&p, batch, width] { prepare_verify_ids(p, batch, width); };
+    if (p.shape.lookup_min_match)
+        capture.lookup = [&p, batch, width] { p.replay_lookup(batch, width - 1); };
     return capture;
 }
 
@@ -331,12 +333,12 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
         const auto rows = route.shape.rows, width = route.width;
         const bool verify = width > 1;
         resources.select_batch(rows);
-        if (!observation.capturing() && (!verify || route.mtp_steps == shape.draft_tokens))
+        if (!observation.capturing() && (!verify || route.mtp_steps + 1 == width))
             warmup_readouts(*this, *graph_inputs, buckets, route);
         main              = resources.main_batch(width, rows, shape.max_context);
         const auto active = resources.plan.batches->minimum_rows(rows);
         if (verify) {
-            graph_inputs->stage_proposal(rows, route.mtp_steps, shape.max_context);
+            graph_inputs->stage_proposal(rows, width, route.mtp_steps, shape.max_context);
             main.active_tokens = active * (std::min(route.mtp_steps, shape.max_context - 1) + 1);
         } else {
             if (speculative == SpeculativeBackend::Mtp)
@@ -348,7 +350,7 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
             main.active_tokens = active;
         }
         if (speculative == SpeculativeBackend::Mtp &&
-            (!verify || route.mtp_steps == shape.draft_tokens))
+            (!verify || route.mtp_steps + 1 == width))
             graph_inputs->stage_commit(rows, width);
         draft_buckets.assign(route.mtp_steps, buckets.last);
         const auto slot = host_ple ? std::optional<std::uint32_t>{0} : std::nullopt;
@@ -370,10 +372,6 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     bindings.proposal      = [&](const speculative::RoundRoute& route) {
         return bind_proposal(*this, buckets, route);
     };
-    bindings.target = [&](const speculative::RoundRoute&) -> TargetCapture {
-        if (resources.experts) return bind_offloaded(*this, buckets, main);
-        return bind_resident(*this, buckets, main);
-    };
     bindings.decision = [&](const speculative::RoundRoute& route) {
         const bool verify = route.width > 1;
         if (verify)
@@ -381,6 +379,13 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
         else
             sample_forward(main.batch, false);
         copy_sample_result(main.batch, verify);
+    };
+    bindings.target = [&](const speculative::RoundRoute& route) -> TargetCapture {
+        if (resources.experts) return bind_offloaded(*this, buckets, main);
+        auto capture = bind_resident(*this, buckets, main);
+        if (!host_ple && !parallel)
+            capture.decision = [&, route] { bindings.decision(route); };
+        return capture;
     };
     if (speculative == SpeculativeBackend::Mtp)
         bindings.commit = [&](const speculative::RoundRoute&, const SectionRecorder& repair,

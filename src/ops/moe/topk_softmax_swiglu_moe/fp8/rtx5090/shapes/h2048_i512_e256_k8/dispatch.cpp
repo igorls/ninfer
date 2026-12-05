@@ -7,24 +7,24 @@ Plan select_plan(int tokens, int, ExpertSubsetKind) {
     plan.implementation = kernel::ExpertImplementation::BlockScaled;
     const int gate      = tokens <= 16 ? 8 : tokens <= 64 ? 16 : tokens < 1024 ? 32 : tokens < 2048 ? 64 : 128;
     const int down      = tokens <= 16 ? 16 : tokens <= 64 ? 32 : 64;
-    const bool wide     = tokens >= 1024;
-    plan.block_scaled   = {.format                  = QType::FP8_E4M3FN_BLOCK128X128_BF16,
-                           .hidden                  = 2048,
-                           .intermediate            = 512,
-                           .experts                 = 256,
-                           .top_k                   = 8,
-                           .gate_columns            = gate,
-                           .down_columns            = down,
-                           .vector                  = tokens <= 4,
-                           .atomic_output           = true,
-                           .single_block_grouping   = tokens <= 64,
-                           .shared_algorithm        = tokens <= 16
-                                                          ? kernel::block_scaled::SharedAlgorithm::Vector
-                                                          : kernel::block_scaled::SharedAlgorithm::Mma,
-                           .shared_split_activation = !wide,
-                           .shared_columns          = wide ? 64 : 32,
-                           .queued_ctas_per_sm      = 6,
-                           .programmatic_launch     = true};
+    // The shared activation keeps its residual plane at every width, so launch width does not
+    // select the shared expert's precision. FP8 routed sums accumulate atomically at every
+    // width and are not reproducible bit for bit.
+    plan.block_scaled   = {.format                = QType::FP8_E4M3FN_BLOCK128X128_BF16,
+                           .hidden                = 2048,
+                           .intermediate          = 512,
+                           .experts               = 256,
+                           .top_k                 = 8,
+                           .gate_columns          = gate,
+                           .down_columns          = down,
+                           .vector                = tokens <= 4,
+                           .atomic_output         = true,
+                           .single_block_grouping = tokens <= 64,
+                           .shared_algorithm      = tokens <= 16
+                                                        ? kernel::block_scaled::SharedAlgorithm::Vector
+                                                        : kernel::block_scaled::SharedAlgorithm::Mma,
+                           .queued_ctas_per_sm    = 6,
+                           .programmatic_launch   = true};
     return plan;
 }
 } // namespace

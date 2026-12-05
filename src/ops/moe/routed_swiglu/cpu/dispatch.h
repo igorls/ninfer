@@ -11,6 +11,7 @@ struct ShapePolicy {
 
 enum class Isa { Avx2, Avx512, Avx512Bf16 };
 Isa select_isa(CpuFeatures features);
+const ShapePolicy* find_shape(const RoutedSwiGLUProfile& profile) noexcept;
 const ShapePolicy& shape_dispatch(const RoutedSwiGLUProfile& profile);
 const ShapePolicy& q4_q5_h2048_i512_e256_k8();
 const ShapePolicy& q4_q6_h2048_i512_e256_k8();

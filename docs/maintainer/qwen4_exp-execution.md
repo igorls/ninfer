@@ -14,7 +14,7 @@ PLE 流水、MTP/Vision、CUDA Graph 和完整 continuation 的提交规则。
 | Text | 公共 Engine 的 prefill、ordinary decode、forced control、Replay 和取消 |
 | 并发与上下文 | 启动固定 1–8 路 resident lanes；本实例最大上下文 262144，实际容量由启动预算决定 |
 | Vision | 图像、视频、多媒体消息；共享 Vision 编码器、MRoPE 和跨 Text chunk 特征交接 |
-| 原生 MTP | draft 数 1–5，支持 Text/Vision、1–8 路、采样 penalty 和约束输出 |
+| 原生 MTP | draft 数 1–7，支持 Text/Vision、1–8 路、采样 penalty 和约束输出 |
 | MTP head | 默认共享 Main BF16 head；完整词表 Q4 head 已集成源码，硬件资格另行记录 |
 | CUDA Graph | ordinary、MTP draft/target/Finish、单列 control；Main 使用分段图 |
 | KV 存储 | BF16、INT8-G64、FP8-row256、NVFP4-G16、K8V4；index keys 固定 BF16 |
@@ -26,7 +26,8 @@ PLE 流水、MTP/Vision、CUDA Graph 和完整 continuation 的提交规则。
 
 当前限制：
 
-- Speculative backend 仅支持原生 MTP；不支持 DFlash、DFlash2 或 indexed proposal head；`--lm-head-draft` 仅选择独立的完整词表 MTP head。
+- Speculative backend 使用原生 MTP。Qwen4-35B-A3B 的 2048 维 BF16 head 可用
+  `--proposal-head optimized` 选择 32K 候选。Flash-Next 的独立 Q4 head 使用完整词表。
 - Offload 模式保留完整 Host expert 来源。GPU 缓存没有请求自适应排序或 decode 动态换入；
   全驻留模式直接使用 GPU banks。
   小批量缺失 expert 由 CPU 计算，没有按需换入 GPU 计算的第三条分工路径。
@@ -229,11 +230,15 @@ GPU 数学见 [PLE 合同](../../include/ninfer/ops/ple.h)。
 
 ## 5. MTP 的生成与采用
 
-MTP draft 数 K 在启动时固定为 1–5；物理 target 窗口 T=K+1。
+MTP draft 数 K 在启动时固定为 1–7；物理 target 窗口 T=K+1。
 各行按剩余输出/上下文预算缩短有效长度；混合 batch 保持这一物理窗口，
 整批都无法再产生 draft 时走 ordinary。
-Draft 在完整词表上做 argmax。`--proposal-head full` 共享 Main BF16 head；
+Draft 在所选 proposal head 的候选词表上做 argmax。`--proposal-head full` 共享 Main BF16 head；
 `--proposal-head optimized` 加载并绑定产物的独立 Q4 head，以 BF16 激活执行 A16 Linear。
+对于没有独立 proposal 权重的 Qwen4-35B-A3B，单卡 optimized 模式从共享 BF16 head
+按行读取每条序列的 32,768 个候选。Session 从已提交的 prompt 和输出更新动态 ID；
+RankProgram 维护固定 ID 和逐行的动态缓冲区。Target 验收始终使用完整词表。
+
 每次 draft head 的列数是 B，正常 K 步 draft 调用 K 次。TP2 按词表分片计算，
 沿用设备侧全局候选选择；Eager 和 CUDA Graph 使用同一绑定。
 Workspace 规划包含所选 draft head 的实际需求，权重在启动时完成物化。
@@ -255,6 +260,12 @@ Target 仍使用 Main head，验收支持请求的 greedy 或 sampling 配置，
    用 Main conditioning 与已接受 shifted IDs 重建其后 a-1 列历史，提交到 F+a-1。
 5. **结算。** 正式 penalty counts 只增加最终发布的 tokens；拒绝后缀不进入有效
    State/KV coverage，余下的 correction/bonus 成为下一轮 anchor。
+
+Qwen4 的单卡全驻留 CUDA Graph 路径支持可选的 `--lookup-draft N`。Session 为每条请求建立独立的
+token 后缀索引，容量计入 Host metadata。若本轮所有获得 draft 配额的成员均匹配至少 N 个 token，
+则使用各自历史中的后续 token。RankProgram 将这些候选送入原有 target verifier，同时只为 anchor
+执行一次 MTP history 更新。没有全批匹配时，神经 MTP 最多提出两列。两种来源共用上述采用与结算规则。
+目标图按验证宽度分别捕获。受约束请求在独立的决策阶段应用 grammar mask，无约束请求可以在目标图中完成采样。
 
 即使零 draft 被接受，正常一轮仍采用 anchor，即 a=1。零接受的取消/失败行不采用候选，
 按 Engine 终态流程释放。Checkpoint 保存 Main 末端 pair 和已提交 Backend 状态；
@@ -374,6 +385,9 @@ Ordinary 和 MTP target/draft 的 eager 调用也选择同一组上下文档位�
 位置与 valid columns 仍表示真实输入；仅提交方式切换时，不以较窄的 eager
 envelope 改变 QSA 的算术分区。Prefill 固定使用实例 `max_context` 的 QSA envelope，
 chunk 边界不选择另一种注意力算术路径；真实位置和 valid columns 保持因果范围。
+该 envelope 只确定 QSA 的执行域和工作区：K2 以上，16Q/2KV 的 Prefill 与 Scoring
+分区规划不随 `max_context` 改变，同一提示在不同上下文上限下得到相同的注意力列；
+`max_context` 不超过 2048 的实例仍使用 K2 的 prefix 实例。
 
 MTP 每步 draft 图后在图外提交 ID event/D2H，增量准备 PLE。
 Target 与 Finish 分开，Host 在 Finish 前生成约束 mask。最终接受长度仍由 Host

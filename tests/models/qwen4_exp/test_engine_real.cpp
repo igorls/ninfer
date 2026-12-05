@@ -861,6 +861,9 @@ bool causal_prefix_independence() {
 // they are prefilled in one chunk or several, including past QSA's sparse boundary. Every chunk
 // here, the final one included, stays above the small-chunk routes (the A16 MoE below 256
 // tokens and the small-T projection tiles through 288), which a short final chunk may still take.
+// The widths straddle the MoE policy boundaries of the supported geometries (513, 1024, 2048,
+// 3584) and the former GDN control split boundaries (1025, 2049): those may select tiles,
+// never a row's arithmetic. Chunks are multiples of 128; 640 leaves a 400-token final chunk.
 bool prefill_chunk_invariance() {
     static const std::vector<std::string> sentences{
         "The telescope records distant galaxies across the southern sky.",
@@ -871,7 +874,7 @@ bool prefill_chunk_invariance() {
     std::vector<ninfer::TokenId> tokens;
     std::vector<float> reference;
     bool passed = true;
-    for (const std::uint32_t chunk : {4096U, 1024U, 1536U}) {
+    for (const std::uint32_t chunk : {4096U, 2048U, 1536U, 1024U, 768U, 640U}) {
         auto options          = base_options();
         options.purpose       = ninfer::EnginePurpose::CausalScoring;
         options.prefill_chunk = chunk;

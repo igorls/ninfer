@@ -153,7 +153,20 @@ lists, task lists, tables, quotes, code blocks with their language, monochrome h
 `$$…$$` or `\[…\]` (and a bare `\begin{align}` block) is drawn as MathML by the browser; a dollar
 amount such as `$5 and $10` stays text, and a formula the page cannot read is shown as its source.
 Only http, https and mailto addresses become links (opened in a new tab); images are never fetched,
-and HTML in a reply is shown as text. Tool calls the model makes are shown as the function's name over
+and HTML in a reply is shown as text. A code block that holds a page (`html` or `svg`, or one that
+starts with a doctype) has **Preview** once the reply is complete, on the block and again in the
+reply's footer for its last page; a long block keeps its keys in view while it scrolls. It runs the
+page inside the reply, as tall as the conversation pane,
+in a frame with its own opaque origin, scripts allowed, and a policy that loads nothing from the
+network, so the page cannot reach the dashboard, its storage, the Supervisor or the engine, and
+cannot submit forms, open windows or navigate the dashboard. Style sheets and scripts the page links
+by a relative name come from the reply's other code blocks (matched by the file name in the block's
+first-line comment or the text just before it, otherwise in order); the line under the preview names
+them and any network address it did not load. A page that keeps values in `localStorage` or
+`sessionStorage` gets a store of its own that lasts until the preview closes or reloads. The same
+line shows the first error that stopped the page's script and the text of its last `alert()`.
+**Reload** runs the page again, **Expand** fills the window (**Esc** or **Collapse** returns, also
+while the page has the keyboard, unless the page uses Esc itself), and **Code** closes it. Tool calls the model makes are shown as the function's name over
 its arguments and go back into the conversation with the reply. While a reply has not started, it
 shows how long it has waited, and while the model thinks, its time, token count and the line it is
 on; a finished reply's reasoning lists its tokens and time. **Esc** stops an answer. The log follows
@@ -276,6 +289,13 @@ what the choice buys:
   Its maximum of 8 is the Engine compile-time lane cap (`kMaximumConcurrency`): CUDA Graphs and
   kernels are built for exact batch `1..8`, so it is not a memory estimate. The panel shows how long
   each request can be when all of them run.
+- **Lookup drafts** (`--lookup-draft`) sets the number of matching tokens needed to copy a continuation
+  from the conversation. Qwen3.8-27B uses DFlash2 for lookup. Qwen4 uses native MTP with CUDA graphs,
+  device-resident PLE and resident experts. Zero disables lookup.
+- **Requests** includes System One's default readout, reasoning budget and escalation threshold,
+  and the reranker's model ID, document limit and four relevance weights. Select a model preset,
+  edit these values and choose **Save and restart** to apply them to the managed server. Qwen4
+  uses its native context length and offers ordinary decoding and native MTP.
 - **Desktop reserve** (`--desktop-reserve`) is the GPU memory kept free at startup for Windows and
   other apps. Its limit follows the context capacity saved with it, so a smaller pool and a larger
   reserve can be saved together.

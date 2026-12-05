@@ -19,6 +19,10 @@ add_library(ninfer_engine STATIC
   contract/sampling.cpp
   engine/engine.cpp
 )
+if(MSVC)
+  # The engine with every model family enabled exceeds the standard COFF section limit.
+  set_property(SOURCE engine/engine.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj)
+endif()
 ninfer_internal_includes(ninfer_engine)
 target_include_directories(ninfer_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(ninfer_engine PRIVATE

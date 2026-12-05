@@ -59,4 +59,14 @@ void linear_indexed_gather_topk(const Tensor& logits, const Tensor& candidate_id
                                 Tensor& top_ids, Tensor& top_scores, MemoryArena& workspace,
                                 CudaExecutionView execution);
 
+/**
+ * Writes the winning gathered id and its probability over the finite shortlist rows.
+ * `valid` is optional contiguous I32 `[T]`; a zero lane writes id 0 and confidence 0.
+ * Negative candidate ids are padding and are excluded from the sum. Graph-capturable.
+ */
+void linear_indexed_gather_confidence(const Tensor& logits, const Tensor& candidate_ids,
+                                      const Tensor& top_ids, const Tensor& top_scores,
+                                      const Tensor* valid, Tensor& draft_ids, Tensor& confidences,
+                                      CudaExecutionView execution);
+
 } // namespace ninfer::ops

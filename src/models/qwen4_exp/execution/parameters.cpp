@@ -127,9 +127,10 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
                          p.linear({m.fc_hidden}),
                          p.tensor(m.embedding_norm),
                          p.tensor(m.hidden_norm),
-                         m.proposal_token_ids ? std::optional<Tensor>(p.tensor(*m.proposal_token_ids))
+               m.proposal_token_ids ? std::optional<Tensor>(p.tensor(*m.proposal_token_ids))
                                               : std::nullopt,
                          m.proposal_rows,
+                         m.runtime_shortlist,
                          p.block(m.layer, this->profile->mtp.value().layer, true),
                          p.final_hc(m.final_hc),
                          p.history(m.layer, this->profile->mtp.value().layer)};

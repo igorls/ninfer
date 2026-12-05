@@ -23,14 +23,11 @@ Isa select_isa(CpuFeatures features) {
     return Isa::Avx2;
 }
 
-const ShapePolicy& shape_dispatch(const RoutedSwiGLUProfile& profile) {
+const ShapePolicy* find_shape(const RoutedSwiGLUProfile& profile) noexcept {
     const auto& ffn = profile.ffn;
-    if (ffn.softcap) throw std::invalid_argument("routed_swiglu CPU: softcap is not registered");
-    if (ffn.clamp_limit)
-        throw std::invalid_argument("routed_swiglu CPU: clamped profile is not registered");
-    if (!valid_linear_policy(ffn.gate_up_policy) || !valid_linear_policy(ffn.down_policy)) {
-        throw std::invalid_argument("routed_swiglu CPU: invalid linear policy");
-    }
+    if (ffn.softcap || ffn.clamp_limit || !valid_linear_policy(ffn.gate_up_policy) ||
+        !valid_linear_policy(ffn.down_policy))
+        return nullptr;
     switch (ffn.gate_up_type) {
     case QType::Q4_G64_FP16:
         if (ffn.hidden == 2048 && ffn.intermediate == 512 && profile.experts == 256 &&
@@ -38,9 +35,9 @@ const ShapePolicy& shape_dispatch(const RoutedSwiGLUProfile& profile) {
             ffn.down_layout == QuantLayout::RowSplit) {
             switch (ffn.down_type) {
             case QType::Q5_G64_FP16:
-                return q4_q5_h2048_i512_e256_k8();
+                return &q4_q5_h2048_i512_e256_k8();
             case QType::Q6_G64_FP16:
-                return q4_q6_h2048_i512_e256_k8();
+                return &q4_q6_h2048_i512_e256_k8();
             default:
                 break;
             }
@@ -51,12 +48,17 @@ const ShapePolicy& shape_dispatch(const RoutedSwiGLUProfile& profile) {
             profile.top_k == 10 && ffn.down_type == QType::NVFP4 &&
             ffn.gate_up_layout == QuantLayout::BlockScaleK16M128x4 &&
             ffn.down_layout == QuantLayout::BlockScaleK16M128x4) {
-            return nvfp4_h2560_i640_e512_k10();
+            return &nvfp4_h2560_i640_e512_k10();
         }
         break;
     default:
         break;
     }
+    return nullptr;
+}
+
+const ShapePolicy& shape_dispatch(const RoutedSwiGLUProfile& profile) {
+    if (const auto* shape = find_shape(profile)) return *shape;
     throw std::invalid_argument("routed_swiglu CPU: unsupported profile");
 }
 

@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/load/bindings.h"
+#include "models/qwen4_exp/shortlist.h"
 
 #include <algorithm>
 
@@ -133,8 +134,18 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const TextWeights& main,
         break;
     case ProposalHead::Optimized: {
         const auto& proposal = b.binder.reader().directory().component("text").proposal;
-        if (!proposal)
-            throw artifact::ArtifactError("Qwen4Exp artifact has no optimized proposal head");
+        if (!proposal) {
+            // Published artifacts have the dense head only. Score a runtime 32,768-id shortlist
+            // over that head; verification still uses the full vocabulary.
+            if (c.vocabulary != 248320 || c.hidden != 2048)
+                throw artifact::ArtifactError(
+                    "Qwen4Exp runtime shortlist requires the 2048-wide dense head");
+            out.runtime_shortlist = true;
+            out.proposal_rows     = shortlist::rows;
+            out.head              = b.parameter("mtp/output_head", {c.vocabulary, c.hidden},
+                                                {"mtp/final_hidden"}, QType::BF16);
+            break;
+        }
         const auto rows = proposal->indexed ? proposal->rows : std::uint64_t(c.vocabulary);
         if (!rows || rows > c.vocabulary)
             throw artifact::ArtifactError("Qwen4Exp proposal rows exceed vocabulary");

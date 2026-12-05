@@ -149,7 +149,8 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
     if (w.mtp) {
         const auto& m = *w.mtp;
         out->mtp      = {d.linear({m.fc_embedding}), d.linear({m.fc_hidden}), d.linear({m.head}),
-                         d.block(m.layer, true),     d.final_hc(m.final_hc),  d.history(m.layer)};
+                         d.block(m.layer, true),     d.final_hc(m.final_hc),  d.history(m.layer),
+                         m.runtime_shortlist};
     }
     if (w.vision)
         out->vision = qwen::describe_vision(*w.vision,

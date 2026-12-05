@@ -14,6 +14,7 @@
 #include "ninfer/ops/sampling.h"
 
 #include <deque>
+#include <vector>
 
 namespace ninfer::models::qwen4_exp::detail {
 
@@ -154,6 +155,10 @@ public:
                                               std::uint32_t visible);
     void draft_forward(std::uint32_t step, std::int32_t batch, std::uint32_t visible,
                        const execution::QsaSubmit& = {});
+    void initialize_shortlist();
+    void stage_shortlist(const MtpWork& work);
+    void stage_lookup(const MtpWork&);
+    void replay_lookup(std::int32_t batch, std::int32_t depth);
     void install_decode(std::int32_t batch);
     [[nodiscard]] Tensor draft_proposals(std::int32_t batch);
     [[nodiscard]] Tensor draft_output_ids(std::uint32_t step, std::int32_t batch);

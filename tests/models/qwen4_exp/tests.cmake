@@ -34,6 +34,9 @@ set_tests_properties(ninfer_qwen4_exp_loading_real_test PROPERTIES
 ninfer_add_test(ninfer_qwen4_exp_loading_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loading.cpp"
   LIBRARIES ninfer_model_loading)
+ninfer_add_test(ninfer_qwen4_exp_shortlist_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_shortlist.cpp"
+  LIBRARIES ninfer_model_control)
 ninfer_add_test(ninfer_qwen4_exp_state_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_state.cpp"
   LIBRARIES ninfer_model_execution)

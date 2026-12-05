@@ -3,9 +3,9 @@
 
 #include "models/common/context/physical_reclaim.h"
 #include "models/common/context/recovery_store.h"
-#include "models/common/context/recovery_store.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace ninfer::models::qwen4_exp::detail {
@@ -201,14 +201,43 @@ SessionImpl::checkpoint_pages(std::span<const CheckpointHandle> records, std::ui
 ContextReleaseSet SessionImpl::footprint(std::span<const CheckpointHandle> input,
                                          bool released) const {
     ContextReleaseSet result;
+    if (input.empty()) return result;
     if (released) {
-        if (std::any_of(input.begin(), input.end(),
-                        [&](auto handle) { return !checkpoints.erasable(handle); }))
-            return result;
-        const auto facts = physical_facts(*this, input);
-        auto selected    = facts.inventory->select();
-        auto probe       = selected.probe(input);
-        return selected.released();
+        std::unordered_set<std::uint32_t> seen;
+        std::unordered_map<std::uint32_t, std::pair<Image, std::uint32_t>> images;
+        std::vector<std::vector<const context::HistoryPrefix*>> prefixes(directory.pool_count());
+        for (const auto handle : input) {
+            if (!checkpoints.erasable(handle)) return {};
+            if (!seen.insert(handle.index).second) continue;
+            const auto& snapshot = checkpoints.at(handle).snapshot;
+            const auto image     = snapshot.continuation().image;
+            auto& holders        = images[image.index];
+            holders.first        = image;
+            ++holders.second;
+            result.catalog.push_back(checkpoints.retirement(handle));
+            for (std::size_t pool = 0; pool < snapshot.prefixes().size(); ++pool)
+                prefixes.at(pool).push_back(&snapshot.prefix(pool));
+        }
+        const auto& states = directory.states();
+        for (const auto& item : images) {
+            const auto [image, references] = item.second;
+            if (references == states.checkpoint_references(image) &&
+                states.can_release_after_checkpoint_references(image, references))
+                result.merge(directory.state_release(image));
+        }
+        for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool) {
+            const auto& histories = directory.pool(pool).histories();
+            const auto retired    = histories.released_histories(prefixes[pool]);
+            result.histories.insert(result.histories.end(), retired.begin(), retired.end());
+            for (const auto page : histories.released_pages(prefixes[pool])) {
+                const auto facts = directory.page_release(page);
+                result.records.insert(result.records.end(), facts.records.begin(),
+                                      facts.records.end());
+                result.pages.push_back(page);
+            }
+        }
+        result.normalize();
+        return result;
     }
     for (const auto image : checkpoint_images(input)) result.merge(directory.state_release(image));
     for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool) {

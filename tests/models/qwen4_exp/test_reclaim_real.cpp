@@ -152,6 +152,15 @@ void reclaim(q4::detail::SessionImpl& p, Executor& executor) {
     require(tail_release != plan.releases.end() && family_release != plan.releases.end(),
             "complete physical release cohorts missing");
     auto selection = plan.inventory->select();
+    for (unsigned mask = 0; mask < (1U << all.size()); ++mask) {
+        std::vector<q4::CheckpointHandle> subset;
+        for (unsigned i = 0; i < all.size(); ++i)
+            if (mask & (1U << i)) subset.push_back(all[i]);
+        auto probe = selection.probe(subset);
+        if (!subset.empty()) subset.push_back(subset.front());
+        require(p.footprint(subset, true) == selection.released(),
+                "victim release facts differ from the selected physical holders");
+    }
     {
         auto probe = selection.probe({&shallow, 1});
         require(selection.released() ==

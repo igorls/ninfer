@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/program/buffers.h"
+#include "models/qwen4_exp/shortlist.h"
 #include "ninfer/ops/sampling.h"
 #include "models/common/vocabulary.h"
 #include "models/common/qwen/frontend/prepared_prompt.h"
@@ -48,7 +49,8 @@ PackedInputLayout packed_input_layout(std::size_t begin, int tokens, int segment
 
 BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions& o,
                           std::uint32_t chunk, std::uint32_t public_tokens, const GdnConfig& gdn,
-                          std::uint32_t local_vocabulary, std::uint32_t ranks, bool device_ple) {
+                          std::uint32_t local_vocabulary, std::uint32_t ranks, bool device_ple,
+                          bool runtime_shortlist) {
     const auto hidden = dimension(c.text.hidden), channels = dimension(c.text.residual_width());
     const auto index_key = dimension(c.text.qsa.index_key_width());
     const auto batch     = dimension(o.max_concurrency);
@@ -142,6 +144,10 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
                                     c.vision.has_value());
         last_host        = out.mtp->history.visual_indices ? *out.mtp->history.visual_indices
                                                            : out.mtp->history.record_offsets;
+    }
+    if (runtime_shortlist) {
+        out.shortlist_ids = tensor(DType::I32, {shortlist::rows, batch}, "MTP shortlist IDs");
+        last_host         = *out.shortlist_ids;
     }
     out.host_region = {out.ingress.offset,
                        last_host.region.offset + last_host.region.bytes - out.ingress.offset, 256};

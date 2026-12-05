@@ -70,6 +70,7 @@ struct MtpProfile {
     BlockProfile layer;
     ops::HcBf16FinalMixProfile final_hc;
     MtpHistoryProfile history;
+    bool runtime_shortlist = false;
 };
 
 // Immutable, address-free descriptions of the selected actual representations.

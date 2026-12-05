@@ -562,11 +562,27 @@ button.cdu-tab{cursor:pointer}
 .md blockquote>*+*{margin-top:.5em}
 .md hr{height:0;margin:.8em 0;border:0;border-top:1px solid var(--s-line-strong)}
 .md-code{background:var(--s-soft);border:1px solid var(--s-line);border-radius:8px;color:var(--s-ink-2)}
-.md-code-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:20px;padding:2px 8px 0 10px}
+.md-code-head{position:sticky;top:-12px;z-index:1;display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:20px;padding:2px 8px 0 10px;border-radius:7px 7px 0 0;background:var(--s-soft)}
 .md-code-lang{font:600 12px/1.2 var(--s-font);color:var(--s-gray)}
-.md-copy{flex:none;width:46px;margin-left:auto;padding:0;border:0;background:none;color:var(--s-gray);font:600 10.5px/1.2 var(--s-font);text-align:right;white-space:nowrap;user-select:none}
+.md-code-keys{display:flex;align-items:center;gap:14px;margin-left:auto}
+.md-copy{flex:none;width:46px;padding:0;border:0;background:none;color:var(--s-gray);font:600 10.5px/1.2 var(--s-font);text-align:right;white-space:nowrap;user-select:none}
 .md-copy:hover{color:var(--s-ink)}
 .md-copy.failed{color:var(--s-ink)}
+.md-preview,.md-preview-key{flex:none;padding:0;border:0;background:none;color:var(--s-gray);font:600 10.5px/1.2 var(--s-font);white-space:nowrap;user-select:none}
+.md-preview:hover,.md-preview-key:hover{color:var(--s-ink)}
+.md-code.previewing .md-preview{color:var(--s-ink)}
+.msg-streaming .md-preview{display:none}
+.md-code.previewing>pre{display:none}
+.md-preview-wrap{display:flex;flex-direction:column;height:min(480px,62vh);min-height:160px;margin-top:3px;overflow:hidden;resize:vertical;border-top:1px solid var(--s-line);border-radius:0 0 7px 7px}
+.md-preview-frame{display:block;flex:1;width:100%;min-height:0;border:0;background:#fff}
+.md-preview-note{margin:0;padding:5px 10px 6px;border-top:1px solid var(--s-line);font:11.5px/1.4 var(--s-font);color:var(--s-gray)}
+.md-preview-note:empty{display:none}
+.md-preview-note .pv-error{color:var(--s-ink)}
+.md-code.preview-expanded{position:fixed;inset:14px;z-index:80;margin:0;display:flex;flex-direction:column;box-shadow:0 0 0 100vmax var(--backdrop),0 18px 50px var(--dialog-shadow)}
+.md-code.preview-expanded .md-preview-wrap{flex:1;height:auto !important;resize:none}
+.md-code.preview-expanded .md-code-head{position:static;min-height:34px;padding:0 12px}
+.md-code.preview-expanded .md-code-keys{gap:18px}
+.md-code.preview-expanded .md-code-keys button{font-size:12.5px}
 .md-code pre{margin:0;padding:3px 10px 8px;overflow-x:auto;font:12.5px/1.5 var(--f-mono);white-space:pre;overflow-wrap:normal;tab-size:4}
 .md-code code{padding:0;border-radius:0;background:none;box-shadow:none;font:inherit}
 .md-code .tk-k{font-weight:650;color:var(--s-ink)}
@@ -2313,7 +2329,7 @@ window.NInferMarkdown = (() => {
   family('yaml yml toml ini conf cfg properties dockerfile makefile cmake nginx',
     /(#[^\n]*|;[^\n]*)|("(?:[^"\\\n]|\\.)*"?|'[^'\n]*'?)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_][\w.-]*(?=\s*[:=]))/g, null);
   family('html xml svg vue xhtml',
-    /(<!--[\s\S]*?(?:-->|$))|("[^"]*"?|'[^']*'?)|(&\w+;)|(<\/?[A-Za-z][\w:-]*|\/?>)/g, null);
+    /(<\!--[\s\S]*?(?:-->|$))|("[^"]*"?|'[^']*'?)|(&\w+;)|(<\/?[A-Za-z][\w:-]*|\/?>)/g, null);
   family('css scss sass less',
     /(\/\*[\s\S]*?(?:\*\/|$))|("(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)|(-?\b\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|s|ms|deg)?\b|#[\da-fA-F]{3,8}\b)|(@[\w-]+|!important)/g, null);
   Object.setPrototypeOf(FAMILIES, null);
@@ -2354,10 +2370,15 @@ window.NInferMarkdown = (() => {
   // A code block: a header row (language legend, Copy key) over the highlighted code. The Copy key
   // reads the text of its own <code> element, which is the block's source exactly as written.
   // `code` is returned with the HTML so a block that is still filling in can be updated in place.
+  // A block holding a page (html, svg) also gets a Preview key; see previewDocument.
   function codeBlock(info, code) {
     const lang = (info.split(/\s+/)[0] || '').replace(/^\{\.?/, '').replace(/[^\w.+#-]/g, '').slice(0, 24);
-    const html = '<div class="md-code"><div class="md-code-head">' + (lang ? `<span class="md-code-lang">${esc(lang)}</span>` : '') +
-      `<button type="button" class="md-copy" aria-label="Copy ${lang ? esc(lang) + ' ' : ''}code">Copy</button></div><pre><code>${highlight(lang, code)}</code></pre></div>`;
+    const file = blockFileName(lang, info, code, '');
+    const preview = previewable(lang, code) ? '<button type="button" class="md-preview" aria-label="Preview this page">Preview</button>' : '';
+    const html = `<div class="md-code" data-lang="${esc(lang)}"${file ? ` data-file="${esc(file)}"` : ''}><div class="md-code-head">` +
+      (lang ? `<span class="md-code-lang">${esc(lang)}</span>` : '') +
+      `<span class="md-code-keys">${preview}<button type="button" class="md-copy" aria-label="Copy ${lang ? esc(lang) + ' ' : ''}code">Copy</button></span></div>` +
+      `<pre><code>${highlight(lang, code)}</code></pre></div>`;
     return [html, {lang, text: code}];
   }
   function parseFence(lines, i, m) {
@@ -2702,6 +2723,163 @@ window.NInferMarkdown = (() => {
     return nodesHtml(emphasis(nodes));
   }
 
+  // ---- page preview ---------------------------------------------------------------
+  // The document a Preview runs: the block's page with a Content Security Policy put first,
+  // which allows inline code and data:/blob: resources and nothing from the network. Style
+  // sheets and scripts the page links by a relative name are taken from the reply's other code
+  // blocks: by file name first, then in order when as many blocks as links are left. The caller
+  // runs the result in a frame sandboxed to scripts only, so the page has an opaque origin.
+  const PREVIEW_CSP = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: blob:; " +
+    "style-src 'unsafe-inline' data: blob:; img-src data: blob:; media-src data: blob:; font-src data: blob:; " +
+    "worker-src data: blob:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'";
+  // Runs first in the previewed page. An opaque origin has no storage, so pages that keep a score
+  // in localStorage would stop at their first line: they get a store that lasts until the preview
+  // closes. Script errors and alert() text go to the dashboard, which shows them under the page,
+  // and so does an Escape the page did not use. The messages carry text only.
+  const PREVIEW_RUNTIME = `(function(){
+function tell(type,text){try{parent.postMessage({ninferPreview:1,type:type,text:String(text==null?'':text).slice(0,300)},'*')}catch(_){}}
+function store(){var m={};var s={getItem:function(k){k=String(k);return Object.prototype.hasOwnProperty.call(m,k)?m[k]:null},setItem:function(k,v){m[String(k)]=String(v)},removeItem:function(k){delete m[String(k)]},clear:function(){m={}},key:function(i){var k=Object.keys(m)[i];return k==null?null:k}};Object.defineProperty(s,'length',{get:function(){return Object.keys(m).length}});return s}
+['localStorage','sessionStorage'].forEach(function(n){try{window[n].length}catch(_){try{Object.defineProperty(window,n,{value:store(),configurable:true})}catch(_){}}});
+try{document.cookie}catch(_){try{Object.defineProperty(document,'cookie',{get:function(){return ''},set:function(){},configurable:true})}catch(_){}}
+window.addEventListener('error',function(e){if(e&&e.message)tell('error',e.message)});
+window.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;tell('error',r&&r.message?r.message:r)});
+window.alert=function(t){tell('alert',t)};
+window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPrevented)tell('escape','')});
+})();`;
+  const FILE_KIND = {html: /\.(?:html?|xhtml)$/i, css: /\.css$/i, js: /\.m?js$/i, svg: /\.svg$/i};
+  function langKind(lang) {
+    const l = String(lang || '').toLowerCase();
+    if (l === 'html' || l === 'htm' || l === 'xhtml') return 'html';
+    if (l === 'js' || l === 'javascript' || l === 'mjs') return 'js';
+    return l === 'css' || l === 'svg' ? l : '';
+  }
+  function previewable(lang, code) {
+    const k = langKind(lang);
+    return k === 'html' || k === 'svg' || (!lang && /^\s*(?:<!doctype\s+html|<html[\s>]|<svg[\s>])/i.test(code));
+  }
+  // File names in a text, in order: "index.html", "src/game.js". A sentence's full stop is not part
+  // of the name.
+  function fileNames(text) {
+    const re = /(?:^|[^\w.\/-])((?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)*\.(?:html?|xhtml|css|m?js|svg))(?![\w\/-]|\.\w)/gi;
+    const out = [];
+    let m;
+    while ((m = re.exec(text))) out.push(m[1]);
+    return out;
+  }
+  // The file a code block stands for: a name in its info string ("js game.js"), in a comment on
+  // its first line, or the last name of its kind in the text just before it.
+  function blockFileName(lang, info, code, before) {
+    const kind = langKind(lang);
+    const pick = list => {
+      for (let i = list.length - 1; i >= 0; i--) if (!kind || FILE_KIND[kind].test(list[i])) return list[i];
+      return '';
+    };
+    // Each text is cut to 240 characters: names are short, and the name pattern is not linear.
+    const named = pick(fileNames(String(info || '').trim().split(/\s+/).slice(1).join(' ').slice(0, 240)));
+    if (named) return named;
+    const first = /^\s*(?:<\!--([^\n]*?)-->|\/\/([^\n]*)|\/\*([^\n]*?)\*\/|#\s([^\n]*))/.exec(String(code || ''));
+    const commented = first ? pick(fileNames((first[1] || first[2] || first[3] || first[4] || '').slice(0, 240))) : '';
+    return commented || pick(fileNames(String(before || '').slice(-240)));
+  }
+  function tagAttrs(tag) {
+    const out = {}, re = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    const body = tag.replace(/^<[\w-]+/, '').replace(/\/?>$/, '');
+    let m;
+    while ((m = re.exec(body))) {
+      const k = m[1].toLowerCase();
+      if (!(k in out)) out[k] = m[2] != null ? m[2] : m[3] != null ? m[3] : m[4] != null ? m[4] : '';
+    }
+    return out;
+  }
+  const localUrl = u => !!u && !/^(?:[a-z][\w+.-]*:|\/\/|#)/i.test(u.trim());
+  const remoteUrl = u => /^(?:https?:)?\/\//i.test(String(u || '').trim());
+  const urlFile = u => u.trim().split(/[?#]/)[0].split('/').pop().toLowerCase();
+  // Addresses the page would load from the network, which its policy blocks. Tag and address
+  // patterns are bounded, so text full of unclosed tags is still scanned in linear time.
+  function remoteLoads(text) {
+    const found = [], add = u => { u = String(u || '').trim(); if (remoteUrl(u) && !found.includes(u) && found.length < 8) found.push(u); };
+    const tagRe = /<(script|link|img|iframe|audio|video|source|embed|object|input|track)\b[^>]{0,4096}>/gi;
+    let m;
+    while ((m = tagRe.exec(text))) {
+      const a = tagAttrs(m[0]);
+      if (m[1].toLowerCase() === 'link' && !/stylesheet|preload|icon|manifest/i.test(a.rel || '')) continue;
+      for (const k of ['src', 'href', 'data', 'poster']) if (a[k]) add(a[k]);
+    }
+    const cssRe = /url\(\s*["']?([^"')\s]{1,2048})|@import\s+(?:url\(\s*)?["']([^"']{1,2048})/gi;
+    while ((m = cssRe.exec(text))) add(m[1] || m[2]);
+    return found;
+  }
+  // Inlined text must not end its own element early. (This script is itself inline in a page,
+  // so it never spells a closing script tag or a comment opener literally either.)
+  const inlineScript = t => t.replace(/<\/(script)/gi, '<\\/$1').replace(/<\!--/g, '<\\!--');
+  const inlineStyle = t => t.replace(/<\/(style)/gi, '<\\/$1');
+  function previewDocument(main, files) {
+    const text = String(main.text || '');
+    const meta = `<meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}"><script>${PREVIEW_RUNTIME}<\/script>`;
+    const result = {html: '', inlined: [], missing: [], blocked: remoteLoads(text)};
+    if (langKind(main.lang) === 'svg' || (!main.lang && /^\s*<svg[\s>]/i.test(text))) {
+      result.html = `<!DOCTYPE html><html><head>${meta}<style>html,body{margin:0}svg{display:block;max-width:100%;height:auto}</style></head><body>${text}</body></html>`;
+      return result;
+    }
+    // A script's text is not markup, so the scan jumps to its end; text after a script that is
+    // never closed belongs to that script.
+    const refs = [], tagRe = /<link\b[^>]{0,4096}>|<script\b[^>]{0,4096}>/gi, closeRe = /<\/script\s*>/gi;
+    let m;
+    while ((m = tagRe.exec(text))) {
+      const open = m[0], link = /^<link/i.test(open), a = tagAttrs(open);
+      let end = m.index + open.length;
+      if (!link) {
+        closeRe.lastIndex = end;
+        const c = closeRe.exec(text);
+        if (!c) break;
+        end = tagRe.lastIndex = c.index + c[0].length;
+      }
+      if (link ? /(?:^|\s)stylesheet(?:\s|$)/i.test(a.rel || '') && localUrl(a.href) : a.src != null && localUrl(a.src)) {
+        refs.push({kind: link ? 'css' : 'js', url: link ? a.href : a.src, start: m.index, end, a});
+      }
+    }
+    const pool = {css: [], js: []};
+    for (const f of files || []) {
+      const k = FILE_KIND.css.test(f.name || '') ? 'css' : FILE_KIND.js.test(f.name || '') ? 'js' : langKind(f.lang);
+      if (k === 'css' || k === 'js') pool[k].push(f);
+    }
+    const chosen = new Map();
+    for (const k of ['css', 'js']) {
+      const want = refs.filter(r => r.kind === k), used = new Set();
+      for (const r of want) {
+        const f = pool[k].find(x => !used.has(x) && x.name && urlFile(x.name) === urlFile(r.url));
+        if (f) { used.add(f); chosen.set(r, f); }
+      }
+      const left = want.filter(r => !chosen.has(r)), spare = pool[k].filter(x => !used.has(x));
+      if (left.length && left.length === spare.length) left.forEach((r, i) => chosen.set(r, spare[i]));
+    }
+    // A deferred or async script runs after the document is parsed, so its inlined copy goes to
+    // the end of the body; any other script stays where it was linked.
+    let out = '', at = 0, tail = '';
+    for (const r of refs) {
+      out += text.slice(at, r.start);
+      at = r.end;
+      const f = chosen.get(r);
+      if (!f) { out += text.slice(r.start, r.end); result.missing.push(r.url.trim()); continue; }
+      result.inlined.push(f.name || r.url.trim());
+      if (r.kind === 'css') { out += `<style>${inlineStyle(String(f.text))}</style>`; continue; }
+      const attrs = Object.entries(r.a).filter(([k]) => !/^(?:src|defer|async|integrity|crossorigin)$/.test(k))
+        .map(([k, v]) => ` ${k}="${esc(v)}"`).join('');
+      const tag = `<script${attrs}>${inlineScript(String(f.text))}<\/script>`;
+      if (!/^module$/i.test(r.a.type || '') && (r.a.defer != null || r.a.async != null)) tail += tag;
+      else out += tag;
+    }
+    out += text.slice(at);
+    if (tail) {
+      const end = out.toLowerCase().lastIndexOf('</body');
+      out = end >= 0 ? out.slice(0, end) + tail + out.slice(end) : out + tail;
+    }
+    // The policy goes after the doctype, so the page keeps its rendering mode.
+    const head = /^\ufeff?(?:\s|<\!--[\s\S]*?-->)*<!doctype[^>]*>/i.exec(out);
+    result.html = head ? head[0] + meta + out.slice(head[0].length) : meta + out;
+    return result;
+  }
+
   // ---- public -------------------------------------------------------------------
   function render(text, o) { return blocks(text, o).map(b => b.html).join(''); }
   // A growing reply inside `container`: only the blocks at its end are parsed and replaced.
@@ -2739,7 +2917,7 @@ window.NInferMarkdown = (() => {
       }
     };
   }
-  return {blocks, render, live, math: TEX.toMathML};
+  return {blocks, render, live, math: TEX.toMathML, preview: previewDocument, fileName: blockFileName};
 })();
 </script>
 <script>(function() {
@@ -4466,17 +4644,15 @@ window.NInferMarkdown = (() => {
           $('param-yarn_factor').focus();
         }
         if (spec.key === 'spec') {
-          // Lookup drafts exist only beside DFlash2: any other choice clears them, and coming
-          // back to DFlash2 brings the saved value back.
-          if (input.value !== 'dflash2') cfgEdit('params', 'lookup_draft', '', (cfgData.params || {}).lookup_draft || '');
+          if (!input.value || input.value !== cfgData.lookup_draft_backend) cfgEdit('params', 'lookup_draft', '', (cfgData.params || {}).lookup_draft || '');
           else if (cfgEdits.params.lookup_draft === '') { delete cfgEdits.params.lookup_draft; cfgSetDirtyUi(); }
           if (!input.value || input.value === 'none') {
             cfgEdit('params', 'draft_tokens', '', (cfgData.params || {}).draft_tokens || '');
             cfgEdit('params', 'proposal_head', '', (cfgData.params || {}).proposal_head || '');
           } else {
-            const limit = input.value === 'mtp' ? 5 : 15;
+            const limit = input.value === 'mtp' ? cfgData.mtp_max_drafts : 15;
             const draft = draftParam('draft_tokens');
-            if (!draft || Number(draft) > limit) cfgEdit('params', 'draft_tokens', String(input.value === 'mtp' ? limit : 7), (cfgData.params || {}).draft_tokens || '');
+            if (!draft || Number(draft) > limit) cfgEdit('params', 'draft_tokens', String(input.value === 'mtp' ? 5 : 7), (cfgData.params || {}).draft_tokens || '');
           }
           renderConfig();
           $('param-spec').focus();
@@ -4499,7 +4675,7 @@ window.NInferMarkdown = (() => {
   function fieldRow(spec, value) {
     spec = {...spec};
     const backend = draftParam('spec');
-    if (spec.key === 'draft_tokens') spec.max = backend === 'mtp' ? 5 : 15;
+    if (spec.key === 'draft_tokens') spec.max = backend === 'mtp' ? cfgData.mtp_max_drafts : 15;
     const {row, ctl} = makeRow('params:' + spec.key, findText(spec.label, spec.flag, spec.help, FIND_WORDS[spec.key]), spec.key);
     const {el, input} = paramControl(spec, value);
     ctl.append(labelLine(spec.label, spec.flag, input.id), el);
@@ -4507,7 +4683,7 @@ window.NInferMarkdown = (() => {
     input.setAttribute('aria-describedby', help.id);
     row.appendChild(help);
     if (spec.key === 'draft_tokens' || spec.key === 'proposal_head') input.disabled = !backend || backend === 'none';
-    if (spec.key === 'lookup_draft') input.disabled = backend !== 'dflash2';
+    if (spec.key === 'lookup_draft') input.disabled = !backend || backend !== cfgData.lookup_draft_backend;
     return row;
   }
   function plainField(section, key, label, value, opts) {
@@ -5597,6 +5773,132 @@ window.NInferMarkdown = (() => {
     key.classList.toggle('failed', !ok);
     key._reset = setTimeout(() => { key.textContent = 'Copy'; key.classList.remove('failed'); }, 1500);
   });
+  // Preview: a block's page runs in a frame sandboxed to scripts only. Without allow-same-origin
+  // the page has an opaque origin, so it cannot read this dashboard, its storage or the
+  // Supervisor API, and its document's policy (NInferMarkdown.preview) blocks every network load.
+  // Forms, pop-ups and navigating this window are not allowed. Closing the preview ends the page.
+  function chatPrecedingText(node, stop) {
+    for (let n = node; n && n !== stop; n = n.parentElement) {
+      for (let p = n.previousSibling; p; p = p.previousSibling) {
+        if (p.nodeType === 1 && p.classList.contains('md-code')) return '';
+        const t = (p.textContent || '').trim();
+        if (t) return t;
+      }
+    }
+    return '';
+  }
+  function chatHost(url) {
+    try { return new URL(url, 'https://x.invalid/').host || url; } catch (_) { return url; }
+  }
+  function chatPreviewKeys(block, on) {
+    const key = block.querySelector('.md-preview');
+    block.querySelectorAll('.md-preview-key').forEach(k => k.remove());
+    key.textContent = on ? 'Code' : 'Preview';
+    key.setAttribute('aria-label', on ? 'Show the code' : 'Preview this page');
+    const expanded = block.classList.contains('preview-expanded');
+    if (on) key.insertAdjacentHTML('afterend', `<button type="button" class="md-preview-key" data-pv="reload">Reload</button><button type="button" class="md-preview-key" data-pv="expand">${expanded ? 'Collapse' : 'Expand'}</button>`);
+  }
+  function chatPreviewRun(block) {
+    const scope = block.closest('.md') || block.parentElement;
+    const files = [...scope.querySelectorAll('.md-code')].filter(b => b !== block).map(b => {
+      const text = b.querySelector('code').textContent;
+      return {lang: b.dataset.lang || '', text, name: b.dataset.file || MD.fileName(b.dataset.lang || '', '', text, chatPrecedingText(b, scope))};
+    });
+    const doc = MD.preview({lang: block.dataset.lang || '', text: block.querySelector('code').textContent}, files);
+    const notes = [];
+    if (doc.inlined.length) notes.push(`Uses ${doc.inlined.join(', ')} from this reply.`);
+    if (doc.missing.length) notes.push(`Not found in this reply: ${doc.missing.join(', ')}.`);
+    const hosts = [...new Set(doc.blocked.map(chatHost))];
+    if (hosts.length) notes.push(`Not loaded, because previews use no network: ${hosts.join(', ')}.`);
+    block._pv = {notes, errors: [], said: ''};
+    const frame = document.createElement('iframe');
+    frame.className = 'md-preview-frame';
+    frame.setAttribute('sandbox', 'allow-scripts');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.title = 'Preview of the page in this code block';
+    // The document is set before the frame is attached, so it never loads about:blank first.
+    frame.srcdoc = doc.html;
+    // The page gets the keyboard when it opens, unless the reader is typing somewhere.
+    frame.addEventListener('load', () => { const a = document.activeElement; if (!a || !/^(?:INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) frame.focus({preventScroll: true}); }, {once: true});
+    const note = document.createElement('p');
+    note.className = 'md-preview-note';
+    let wrap = block.querySelector('.md-preview-wrap');
+    const fresh = !wrap;
+    if (fresh) { wrap = document.createElement('div'); wrap.className = 'md-preview-wrap'; block.append(wrap); }
+    wrap.replaceChildren(frame, note);
+    chatPreviewNote(block);
+    block.classList.add('previewing');
+    chatPreviewKeys(block, true);
+    // A page laid out for a whole window needs room: a new preview takes the height of the
+    // conversation pane and moves to its top. Reload keeps the size the reader chose.
+    if (fresh && !block.classList.contains('preview-expanded')) {
+      // 90 px stay free under it for the page's notes and the Jump to latest key.
+      wrap.style.height = Math.max(240, Math.min(chatLog.clientHeight - 90, 760)) + 'px';
+      chatPreviewAlign(block);
+    }
+  }
+  // Under the page: what the preview left out, the first script error and how many followed,
+  // and the last alert() text. All of it is the page's own text, shown as text.
+  function chatPreviewNote(block) {
+    const note = block.querySelector('.md-preview-note'), pv = block._pv;
+    if (!note || !pv) return;
+    const parts = pv.notes.map(t => document.createTextNode(t + ' '));
+    if (pv.errors.length) {
+      const e = document.createElement('span');
+      e.className = 'pv-error';
+      e.textContent = `The page's script stopped: ${pv.errors[0]}${pv.errors.length > 1 ? ` (and ${pv.errors.length - 1} more)` : ''}. `;
+      parts.unshift(e);
+    }
+    if (pv.said) parts.push(document.createTextNode(`The page says: ${pv.said}`));
+    note.replaceChildren(...parts);
+  }
+  window.addEventListener('message', e => {
+    const d = e.data;
+    if (!d || d.ninferPreview !== 1 || typeof d.type !== 'string') return;
+    const frame = [...chatLog.querySelectorAll('.md-preview-frame')].find(f => f.contentWindow === e.source);
+    const block = frame && frame.closest('.md-code');
+    if (!block || !block._pv) return;
+    const text = String(d.text == null ? '' : d.text).slice(0, 300);
+    if (d.type === 'escape') { if (block.classList.contains('preview-expanded')) chatPreviewExpand(block, false); return; }
+    if (d.type === 'error') { if (block._pv.errors.length < 99) block._pv.errors.push(text); }
+    else if (d.type === 'alert') block._pv.said = text;
+    else return;
+    chatPreviewNote(block);
+  });
+  function chatPreviewAlign(block) {
+    chatLog.scrollTop += block.getBoundingClientRect().top - chatLog.getBoundingClientRect().top - 2;
+  }
+  function chatPreviewExpand(block, on) {
+    const was = block.classList.contains('preview-expanded');
+    block.classList.toggle('preview-expanded', on);
+    if (was && !on && block.classList.contains('previewing')) chatPreviewAlign(block);
+    const key = block.querySelector('[data-pv="expand"]');
+    if (key) key.textContent = on ? 'Collapse' : 'Expand';
+  }
+  function chatPreviewClose(block) {
+    chatPreviewExpand(block, false);
+    const wrap = block.querySelector('.md-preview-wrap');
+    if (wrap) wrap.remove();
+    block.classList.remove('previewing');
+    chatPreviewKeys(block, false);
+  }
+  chatLog.addEventListener('click', e => {
+    const key = e.target.closest && e.target.closest('.md-preview, .md-preview-key');
+    const block = key && key.closest('.md-code');
+    if (!block || !chatLog.contains(key)) return;
+    if (key.classList.contains('md-preview')) (block.classList.contains('previewing') ? chatPreviewClose : chatPreviewRun)(block);
+    else if (key.dataset.pv === 'reload') chatPreviewRun(block);
+    else if (key.dataset.pv === 'expand') chatPreviewExpand(block, !block.classList.contains('preview-expanded'));
+  });
+  // Esc leaves an expanded preview before it would stop a reply. Keys typed inside the page stay
+  // with the page; Collapse is always on screen.
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || e.defaultPrevented) return;
+    const open = chatLog.querySelector('.md-code.preview-expanded');
+    if (!open) return;
+    e.preventDefault();
+    chatPreviewExpand(open, false);
+  });
   function chatTime(d) { return new Date(d).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'}); }
   function chatPct(a, b) { return b > 0 ? Math.round(100 * a / b) + '%' : '—'; }
   function chatVitals(st, m) {
@@ -5704,6 +6006,7 @@ window.NInferMarkdown = (() => {
   // answer costs only its new text per paint, stays selectable, and the reasoning box keeps
   // its scroll position.
   function chatLiveMessage(m, el) {
+    el.classList.add('msg-streaming');
     el.innerHTML = `${chatHead(m)}<span class="msg-state"></span><span class="msg-live"></span></header><div class="msg-progress" hidden><span class="msg-bar"><span></span></span><span></span></div><details class="msg-reasoning" hidden${m.reasoningOpen ? ' open' : ''}><summary>Reasoning<span class="msg-reasoning-peek"></span></summary><div class="msg-reasoning-body md"></div></details><div class="msg-body md"></div><div class="msg-tools"></div>`;
     const det = el.querySelector('.msg-reasoning');
     det.addEventListener('toggle', () => { m.reasoningOpen = det.open; chatLiveUpdate(m, el); });
@@ -5862,7 +6165,8 @@ window.NInferMarkdown = (() => {
     const ended = m.state === 'done' || m.state === 'stopped' || m.state === 'error';
     const tokenKey = m.tokens && m.tokens.length ? `<button type="button" class="client-evidence" data-act="tokens" aria-pressed="${m.tokenView ? 'true' : 'false'}">${m.tokenView ? 'Text view' : 'Token view'}</button>` : '';
     const copyKey = m.content ? '<button type="button" class="client-evidence" data-act="copy">Copy</button>' : '';
-    const actions = ended ? `<div class="msg-actions">${copyKey}${tokenKey}${i === chat.messages.length - 1 ? '<button type="button" class="client-evidence" data-act="regen">Regenerate</button>' : ''}</div>` : '';
+    const previewKey = m.content && m.state === 'done' && !m.tokenView ? '<button type="button" class="client-evidence" data-act="preview" hidden>Preview</button>' : '';
+    const actions = ended ? `<div class="msg-actions">${previewKey}${copyKey}${tokenKey}${i === chat.messages.length - 1 ? '<button type="button" class="client-evidence" data-act="regen">Regenerate</button>' : ''}</div>` : '';
     const answerTokens = split ? (split.answer.length ? split.answer : m.tokens) : null;
     const answerOffset = split && split.answer.length ? split.think.length : 0;
     const tools = chatToolsHtml(m.toolCalls);
@@ -5900,9 +6204,19 @@ window.NInferMarkdown = (() => {
       if (e.target.closest && e.target.closest('button, a, summary, .tok')) return;
       if (chat.selectedReply !== i) { chat.selectedReply = i; chatRenderInspector(); }
     });
+    // A long page ends far below its code block's own Preview key, so the reply's footer has one
+    // for its last page.
+    const pages = el.querySelectorAll('.md-code .md-preview');
+    const pageKey = el.querySelector('[data-act="preview"]');
+    if (pageKey && pages.length) pageKey.hidden = false;
     el.querySelectorAll('[data-act]').forEach(b => {
       b.onclick = () => {
-        if (b.dataset.act === 'copy') copyText(b, m.content || '', b.firstChild);
+        if (b.dataset.act === 'preview') {
+          const block = pages[pages.length - 1].closest('.md-code');
+          if (block.classList.contains('previewing')) chatPreviewAlign(block);
+          else chatPreviewRun(block);
+        }
+        else if (b.dataset.act === 'copy') copyText(b, m.content || '', b.firstChild);
         else if (b.dataset.act === 'tokens') { m.tokenView = !m.tokenView; chatRender(i); }
         else if (b.dataset.act === 'details') {
           chat.selectedReply = i;

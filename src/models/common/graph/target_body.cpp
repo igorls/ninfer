@@ -14,7 +14,8 @@ void select_readouts(DecodeGraphExecutable& executable, std::span<ContextBucketS
 
 } // namespace
 
-ProposalBody::ProposalBody(DeviceContext& device, const ProposalCapture& capture) {
+ProposalBody::ProposalBody(DeviceContext& device, const ProposalCapture& capture)
+    : has_lookup_(static_cast<bool>(capture.lookup)) {
     const auto cuda = device.execution_view();
     steps_.reserve(capture.steps.size());
     for (const auto& source : capture.steps) {
@@ -47,7 +48,11 @@ void ProposalBody::record(CudaExecutionView cuda, ParallelExecution* parallel,
         const auto forward = [&] {
             record_readouts(cuda, step.sites, capture.steps[i].forward.body);
         };
-        if (gate_steps)
+        if (gate_steps && i == 0 && has_lookup_) {
+            if (parallel) throw std::logic_error("lookup proposal requires a local graph");
+            gates_.capture_step(stream, nullptr,
+                                [&] { first_neural_step_.capture(stream, forward); });
+        } else if (gate_steps)
             gates_.capture_step(stream, parallel, forward);
         else
             forward();
@@ -60,6 +65,10 @@ void ProposalBody::record(CudaExecutionView cuda, ParallelExecution* parallel,
     if (join_) {
         join_->record(capture.handoff_stream);
         join_->wait(stream);
+    }
+    if (capture.lookup) {
+        if (!gate_steps) throw std::logic_error("lookup replay requires gated proposal steps");
+        lookup_.capture(stream, capture.lookup);
     }
     if (capture.before_readback) capture.before_readback();
     if (capture.readback) draft_readback_.capture(stream, capture.readback);
@@ -83,11 +92,19 @@ const CommunicationGraphWork* ProposalBody::select(DecodeGraphExecutable& execut
                                                    const ProposalReplay& replay,
                                                    std::uint32_t active_steps) {
     const CommunicationGraphWork* work = nullptr;
+    if (replay.lookup) {
+        if (!has_lookup_) throw std::logic_error("lookup proposal was not captured");
+        active_steps = 1;
+    }
+    if (has_lookup_) {
+        first_neural_step_.set_enabled(executable, !replay.lookup);
+        lookup_.set_enabled(executable, replay.lookup);
+    }
     if (!gates_.empty())
         work = &gates_.set_depth(executable, active_steps);
     else if (active_steps != steps_.size())
         throw std::logic_error("proposal replay differs from its captured step count");
-    for (std::size_t i = 0; i < active_steps; ++i) {
+    for (std::size_t i = 0; !replay.lookup && i < active_steps; ++i) {
         auto& step = steps_[i];
         for (std::size_t s = 0; s < step.sites.size(); ++s) {
             const auto offset = step.bucket_offsets[s];

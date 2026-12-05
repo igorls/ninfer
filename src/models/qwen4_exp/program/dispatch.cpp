@@ -245,7 +245,8 @@ void RankProgramImpl::finish_result() {
         row.drafts    = f.verify ? f.verify->extents[b] : 0;
         if (top1) row.target_top1_probability = top1[b];
         for (std::uint32_t step = 0; step < row.drafts; ++step)
-            row.draft_confidences.push_back(confidence[step * f.physical.rows + b]);
+            row.draft_confidences.push_back(f.target_replay.proposal.lookup ? 1.0F :
+                                             confidence[step * f.physical.rows + b]);
         if (sampled && !f.packed) {
             const auto count = counts ? counts[b] : 1;
             if (count < 1 || static_cast<std::uint32_t>(count) > row.drafts + 1)
@@ -390,7 +391,15 @@ std::optional<runtime::ExecutionEvent<ExecutionTypes>> RankProgramImpl::poll() {
 // and the Host PLE pipeline overlap that stream, so the coordinator keeps polling them.
 void RankProgramImpl::wait_for_device() const {
     if (host_ple || resources.experts) return;
-    if (compute)
+    if (compute && compute->phase == ComputePhase::Decision && compute->verify &&
+        !compute->decision_requested) {
+        // A constrained verifier can prepare its masks as soon as the proposals arrive.
+        // The captured event precedes the target layers. Keep the worker's configured
+        // stream wait policy while those layers continue on the compute stream.
+        const auto stream = resources.ple_transfer().stream();
+        draft_copied.wait(stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    } else if (compute)
         device.synchronize();
     else if (context)
         CUDA_CHECK(cudaStreamSynchronize(device.transfer_stream()));

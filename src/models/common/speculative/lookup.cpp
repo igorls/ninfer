@@ -20,11 +20,26 @@ constexpr float kLookupDecay      = 0.9f;
 constexpr float kModelDecay       = 0.9f;
 constexpr float kPriorModelAccept = 2.0f;
 
+std::size_t bucket_capacity(std::size_t tokens) {
+    return std::max(kMinimumBuckets, std::bit_ceil(2 * tokens));
+}
+
 } // namespace
 
-SuffixLookup::SuffixLookup(std::uint32_t min_match) : min_match_(min_match) {
+std::size_t SuffixLookup::capacity_bytes(std::uint32_t max_tokens) {
+    return std::size_t(max_tokens) * (sizeof(TokenId) + sizeof(std::uint32_t)) +
+           bucket_capacity(max_tokens) * sizeof(std::uint32_t);
+}
+
+SuffixLookup::SuffixLookup(std::uint32_t min_match, std::uint32_t reserve_tokens)
+    : min_match_(min_match) {
     if (!min_match || min_match > kLookupMinMatchMaximum)
         throw std::invalid_argument("lookup minimum match is outside its supported range");
+    if (reserve_tokens) {
+        tokens_.reserve(reserve_tokens);
+        previous_.reserve(reserve_tokens);
+        head_.reserve(bucket_capacity(reserve_tokens));
+    }
 }
 
 std::uint32_t SuffixLookup::bucket(std::size_t end) const noexcept {
@@ -59,8 +74,12 @@ void SuffixLookup::append(std::span<const TokenId> tokens) {
     if (tokens.size() >= std::numeric_limits<std::uint32_t>::max() - first)
         throw std::length_error("lookup sequence exceeds its index range");
     tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
+    index_appended(first);
+}
+
+void SuffixLookup::index_appended(std::size_t first) {
     previous_.resize(tokens_.size());
-    const auto wanted = std::max(kMinimumBuckets, std::bit_ceil(2 * tokens_.size()));
+    const auto wanted = bucket_capacity(tokens_.size());
     if (head_.size() < wanted) {
         rebuild_table(std::max(wanted, 2 * head_.size()));
         return;
@@ -73,9 +92,11 @@ void SuffixLookup::sync(const context::TokenView& committed) {
     if (size < tokens_.size()) clear();
     if (size == tokens_.size()) return;
     const auto first = tokens_.size();
-    std::vector<TokenId> gained(size - first);
-    committed.copy(first, gained);
-    append(gained);
+    if (size >= std::numeric_limits<std::uint32_t>::max())
+        throw std::length_error("lookup sequence exceeds its index range");
+    tokens_.resize(size);
+    committed.copy(first, std::span(tokens_).subspan(first));
+    index_appended(first);
 }
 
 void SuffixLookup::clear() noexcept {

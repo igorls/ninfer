@@ -5,9 +5,49 @@
 #include "ninfer/ops/sequence.h"
 #include "ninfer/ops/indexing.h"
 
+#include "ninfer/ops/linear_indexed_gather.h"
+#include "models/qwen4_exp/shortlist.h"
+#include "core/transfer.h"
+
 #include <algorithm>
 
 namespace ninfer::models::qwen4_exp::detail {
+void RankProgramImpl::initialize_shortlist() {
+    const auto& region = resources.buffers().shortlist_ids;
+    if (!region) return;
+    auto host       = host_tensor(*region);
+    auto device_ids = device_tensor(*region);
+    auto* ids       = static_cast<TokenId*>(host.data);
+    for (int lane = 0; lane < host.ne[1]; ++lane) {
+        auto* row = ids + lane * shortlist::rows;
+        shortlist::fill_fixed(std::span<TokenId, shortlist::fixed>(row, shortlist::fixed),
+                              parameters.profile->public_tokens);
+        std::fill(row + shortlist::fixed, row + shortlist::rows, -1);
+    }
+    copy_bytes_async({device_ids.data, host.bytes(), cuda.device()},
+                     {host.data, host.bytes(), Device::cpu(), true}, cuda);
+    CUDA_CHECK(cudaStreamSynchronize(cuda.stream()));
+}
+
+void RankProgramImpl::stage_shortlist(const MtpWork& work) {
+    const auto& region = resources.buffers().shortlist_ids;
+    if (!region) return;
+    if (work.shortlist_tails.size() != work.rows.size())
+        throw std::invalid_argument("Qwen4Exp MTP shortlist requires a tail per active row");
+    auto* host   = static_cast<TokenId*>(host_tensor(*region).data);
+    auto* target = static_cast<TokenId*>(device_tensor(*region).data);
+    for (std::size_t b = 0; b < work.rows.size(); ++b) {
+        const auto& tail = work.shortlist_tails[b];
+        if (tail.size() > shortlist::capacity)
+            throw std::invalid_argument("Qwen4Exp MTP shortlist exceeds capacity");
+        const auto offset = b * shortlist::rows + shortlist::fixed;
+        std::copy(tail.begin(), tail.end(), host + offset);
+        std::fill(host + offset + tail.size(), host + offset + shortlist::capacity, -1);
+        constexpr auto bytes = shortlist::capacity * sizeof(TokenId);
+        copy_bytes_async({target + offset, bytes, cuda.device()},
+                         {host + offset, bytes, Device::cpu(), true}, cuda);
+    }
+}
 
 execution::BatchView RankProgramImpl::mtp_inputs(const MtpBatchLayout& layout,
                                                  std::span<const WorkRow> rows,
@@ -119,6 +159,25 @@ void RankProgramImpl::draft_forward(std::uint32_t step, std::int32_t batch, std:
         run.feed_forward();
         run.finish({sample, next});
     }
+    auto ids         = draft_output_ids(step, batch);
+    auto confidences = device_tensor(*buffers.draft_confidences).slice(1, step, 1).view({batch});
+    if (parameters.mtp->runtime_shortlist) {
+        constexpr int kRows = shortlist::rows;
+        auto scope          = resources.workspace.scope();
+        auto gathered       = resources.workspace.alloc(DType::FP32, {kRows, batch});
+        auto top_ids        = resources.workspace.alloc(DType::I32, {16, batch});
+        auto top_scores     = resources.workspace.alloc(DType::FP32, {16, batch});
+        auto candidate_ids  = device_tensor(*buffers.shortlist_ids).slice(1, 0, batch);
+        ops::linear_indexed_gather(sample, parameters.mtp->head.weight, candidate_ids, gathered,
+                                   resources.workspace, cuda);
+        ops::linear_indexed_gather_topk(gathered, candidate_ids, top_ids, top_scores,
+                                        resources.workspace, cuda);
+        auto valid = device_tensor(frame.draft_steps[step].valid_columns).slice(0, 0, batch);
+        ops::linear_indexed_gather_confidence(gathered, candidate_ids, top_ids, top_scores, &valid,
+                                              ids, confidences, cuda);
+        if (route_trace) route_trace->download_proposal(step, batch, cuda.stream());
+        return;
+    }
     const bool indexed_proposal = parameters.mtp->proposal_token_ids.has_value();
     const auto logit_rows =
         dimension(indexed_proposal ? parameters.mtp->proposal_rows
@@ -126,8 +185,6 @@ void RankProgramImpl::draft_forward(std::uint32_t step, std::int32_t batch, std:
     auto logits = packed_tensor(*buffers.logits, {logit_rows, batch});
     execution::project_head(sample, parameters.mtp->head, logits, resources.workspace, cuda);
     if (route_trace) route_trace->download_proposal(step, batch, cuda.stream());
-    auto ids         = draft_output_ids(step, batch);
-    auto confidences = device_tensor(*buffers.draft_confidences).slice(1, step, 1).view({batch});
     if (indexed_proposal) {
         Vocabulary{0, parameters.mtp->proposal_rows, resources.workspace, cuda}.propose_greedy(
             logits.view({logits.ne[0], 1, batch}),
@@ -151,6 +208,33 @@ Tensor RankProgramImpl::draft_output_ids(std::uint32_t step, std::int32_t batch)
         .slice(1, step, 1)
         .slice(0, 0, batch)
         .view({batch});
+}
+
+void RankProgramImpl::stage_lookup(const MtpWork& work) {
+    const auto stride = shape.max_concurrency;
+    auto* ids         = static_cast<TokenId*>(resources.compute_aux().data);
+    std::fill_n(ids, stride * shape.draft_tokens, parameters.profile->config.text.ple.eos);
+    std::size_t at = 0;
+    for (std::size_t b = 0; b < work.rows.size(); ++b)
+        for (std::uint32_t step = 0; step < work.draft_extents[b]; ++step)
+            ids[step * stride + b] = work.lookup_drafts.at(at++);
+}
+
+void RankProgramImpl::replay_lookup(std::int32_t batch, std::int32_t depth) {
+    const auto& frame = *resources.buffers().mtp;
+    const auto ids    = device_tensor(frame.drafts).slice(1, 0, depth);
+    copy_bytes_async({ids.data, ids.bytes(), cuda.device()},
+                     resources.compute_aux().subspan(0, ids.bytes()), cuda);
+    // The first input is the committed anchor, so its MTP KV and recurrent tail are
+    // reusable regardless of which continuation the target licenses. Later pairs use
+    // the verified target conditioning in the ordinary commit repair.
+    auto layout = resources.mtp_batch(frame.draft_steps.front(), 1, batch, shape.max_context);
+    const auto channels = dimension(parameters.profile->config.text.residual_width());
+    auto previous       = packed_tensor(frame.base_conditioning, {channels, batch});
+    auto tail           = mtp_working_tail(0, batch);
+    execution::mtp_history(parameters.profile->config.text, parameters.profile->local.qsa,
+                           *parameters.mtp, {previous, TokenPartition(batch)}, layout, tail, tail,
+                           resources.mtp->layer(0), {}, resources.workspace, cuda);
 }
 
 void RankProgramImpl::install_decode(std::int32_t batch) {
@@ -422,6 +506,10 @@ void RankProgramImpl::prepare_mtp() {
                                     {inputs.data(), f.rows.size()});
         if (!f.ple) return;
     }
+    if (work.lookup_drafts.empty())
+        stage_shortlist(work);
+    else
+        stage_lookup(work);
     f.verify.emplace();
     auto& round   = *f.verify;
     round.width   = width;
@@ -432,8 +520,10 @@ void RankProgramImpl::prepare_mtp() {
     const auto row_tensor = [&](const TensorRegion& region) {
         return device_tensor(region).slice(0, 0, batch);
     };
-    auto drafts      = draft_proposals(batch);
-    const auto steps = work.speculative->mtp_steps;
+    auto drafts = draft_proposals(batch);
+    // A lookup round only consumes the anchor's MTP metadata. The target and its commit
+    // have their own layouts for all verified positions.
+    const auto steps = work.lookup_drafts.empty() ? work.speculative->mtp_steps : 1U;
     std::vector<std::uint32_t> visible;
     if (f.graph_route)
         f.draft_buckets.reserve(steps);
@@ -452,8 +542,9 @@ void RankProgramImpl::prepare_mtp() {
         else
             visible.push_back(call.max_visible_tokens);
     }
-    for (std::uint32_t step = steps; step < frame.draft_steps.size(); ++step)
-        (void)mtp_inputs(frame.draft_steps[step], {}, 1, {}, false);
+    if (work.lookup_drafts.empty())
+        for (std::uint32_t step = steps; step < frame.draft_steps.size(); ++step)
+            (void)mtp_inputs(frame.draft_steps[step], {}, 1, {}, false);
     if (f.graph_route && !host_ple) {
         prepare_main();
         return;

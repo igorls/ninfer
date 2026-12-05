@@ -2,7 +2,11 @@
 
 #include "ninfer/types.h"
 
+#include <vector>
+
 namespace ninfer::models::qwen4_exp {
+
+inline constexpr std::uint32_t kLookupNeuralDepth = 2;
 
 struct ExecutionShape {
     std::uint32_t max_context, max_concurrency, prefill_chunk, draft_tokens;
@@ -13,6 +17,13 @@ struct ExecutionShape {
     bool gpu_timing    = false;
     SpeculativeLengthPolicy length_policy = SpeculativeLengthPolicy::Adaptive;
     LinearStateDType linear_state_dtype   = LinearStateDType::Float32;
+    std::uint32_t lookup_min_match        = 0;
+
+    [[nodiscard]] std::vector<std::uint32_t> mtp_verify_widths() const {
+        if (lookup_min_match && draft_tokens > kLookupNeuralDepth)
+            return {kLookupNeuralDepth + 1, draft_tokens + 1};
+        return {};
+    }
 
     bool operator==(const ExecutionShape&) const = default;
 };

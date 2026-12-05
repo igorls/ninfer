@@ -202,6 +202,10 @@ MTP 改为绑定 `proposal/head`，target 验收和 ordinary decode 继续使用
 沿用全局 token ID 和候选汇合，不需要 token remap。
 
 这是附加的 draft 表示；关闭 optimized head 时不加载其对象。
+
+Qwen4-35B-A3B 的共享 BF16 head 为 `[248320,2048]`。没有独立 proposal 权重时，单卡
+`optimized` 模式直接从该矩阵索引 32,768 行，并复用磁盘上的 v3 产物。
+已绑定独立 proposal head 的产物优先使用其声明的行域。
 启动选项和执行流程见[执行与状态](qwen4_exp-execution.md#5-mtp-的生成与采用)。
 
 ## 4. 合并矩阵与持久布局

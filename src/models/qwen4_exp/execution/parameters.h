@@ -74,6 +74,7 @@ struct MtpParameters {
     Tensor embedding_norm, hidden_norm;
     std::optional<Tensor> proposal_token_ids;
     std::uint32_t proposal_rows = 0;
+    bool runtime_shortlist      = false;
     BlockParameters layer;
     FinalHcParameters final_hc;
     MtpHistoryParameters history;

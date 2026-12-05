@@ -41,7 +41,8 @@ struct LookupChoice {
 class SuffixLookup {
 public:
     // min_match in [1, kLookupMinMatchMaximum]: the shortest suffix agreement that proposes.
-    explicit SuffixLookup(std::uint32_t min_match);
+    explicit SuffixLookup(std::uint32_t min_match, std::uint32_t reserve_tokens = 0);
+    [[nodiscard]] static std::size_t capacity_bytes(std::uint32_t max_tokens);
 
     [[nodiscard]] std::uint32_t min_match() const noexcept { return min_match_; }
 
@@ -64,6 +65,7 @@ private:
     [[nodiscard]] std::uint32_t bucket(std::size_t end) const noexcept;
     void insert(std::size_t end) noexcept;
     void rebuild_table(std::size_t buckets);
+    void index_appended(std::size_t first);
 
     std::uint32_t min_match_;
     std::vector<TokenId> tokens_;

@@ -343,6 +343,17 @@ void validation(Fixture& f, CpuExecutor& executor) {
     weights.gate_up        = f.gu.view;
     weights.gate_up.parent = nullptr;
     rejects(call);
+    check(ops::routed_swiglu_cpu_supports(f.profile), "registered CPU NVFP4 profile missing");
+    auto unsupported             = f.profile;
+    unsupported.ffn.hidden       = 2048;
+    unsupported.ffn.intermediate = 512;
+    unsupported.experts          = 256;
+    unsupported.top_k            = 8;
+    check(!ops::routed_swiglu_cpu_supports(unsupported), "unregistered CPU NVFP4 profile offered");
+    rejects([&] {
+        (void)ops::routed_swiglu_workspace_capacity_bytes(unsupported, ops::ExpertSubsetKind::All,
+                                                          1, 1);
+    });
     auto bad       = f.profile;
     bad.ffn.hidden = 2561;
     rejects([&] {

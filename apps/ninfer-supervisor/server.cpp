@@ -53,6 +53,7 @@ const char* param_kind_name(ParamKind kind) noexcept {
     switch (kind) {
     case ParamKind::Int: return "int";
     case ParamKind::Text:
+    case ParamKind::Decimal:
     case ParamKind::Capacity:
     case ParamKind::Duration:
     case ParamKind::IntOrNone: return "text";
@@ -78,10 +79,8 @@ nlohmann::json DashboardServer::config_json() const {
         nlohmann::json choices = nlohmann::json::array();
         for (const auto& choice : spec.choices) {
             if (choice.empty()) { continue; }
-            if (spec.key == "spec" && !identity.empty() &&
-                ((choice == "dflash2" && identity != "qwen3.8-27b" &&
-                  identity != "qwen3.8-27b-orcarouter") ||
-                 (choice == "dflash" && identity != "qwen3.6-35b-a3b"))) { continue; }
+            if (spec.key == "spec" && !model_accepts_spec_backend(choice, identity, positions.architecture))
+                continue;
             choices.push_back(std::string(choice));
         }
         schema.push_back({{"key", std::string(spec.key)},
@@ -105,11 +104,13 @@ nlohmann::json DashboardServer::config_json() const {
     return {
         {"config_path", cfg_.source_path},
         {"model_identity", identity},
+        {"mtp_max_drafts", positions.architecture == "Qwen4ExpForCausalLM" ? 7 : 5},
+        {"lookup_draft_backend", lookup_draft_backend(identity, positions.architecture)},
         // The page recomputes the context ceiling as the YaRN choice changes.
         {"context_limits",
          {{"native", positions.text},
           {"draft", positions.draft},
-          {"yarn_supported", positions.text != 0 && identity != "qwen3.8-flash-next"}}},
+          {"yarn_supported", positions.text != 0 && model_accepts_yarn(identity, positions.architecture)}}},
         {"writable", !cfg_.source_path.empty()},
         {"manages_engine", manages_engine_process(cfg_)},
         {"engine",

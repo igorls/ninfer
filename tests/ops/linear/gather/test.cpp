@@ -142,8 +142,20 @@ int run_epilogue(const std::vector<std::int32_t>& ids, const std::vector<float>&
     Tensor top_ids(top_ids_buf.span(), DType::I32, {16, tokens});
     Tensor top_scores(top_scores_buf.span(), DType::FP32, {16, tokens});
     MemoryArena workspace(scratch.span());
+    const auto device = cuda_environment().context.device();
+    DeviceBuffer winners(device, tokens * sizeof(std::int32_t)),
+        probabilities(device, tokens * sizeof(float));
+    DeviceBuffer mask(device, tokens * sizeof(std::int32_t));
+    std::vector<std::int32_t> valid(tokens, 1);
+    if (graph && tokens > 1) valid.back() = 0;
+    mask.copy_from_host(valid.data(), mask.size());
+    Tensor winner(winners.span(), DType::I32, {tokens});
+    Tensor confidence(probabilities.span(), DType::FP32, {tokens});
+    Tensor active(mask.span(), DType::I32, {tokens});
     const auto launch = [&](CudaExecutionView exec) {
         ops::linear_indexed_gather_topk(logits, id_tensor, top_ids, top_scores, workspace, exec);
+        ops::linear_indexed_gather_confidence(logits, id_tensor, top_ids, top_scores, &active,
+                                              winner, confidence, exec);
     };
     if (graph) {
         cudaStream_t stream = nullptr;
@@ -166,6 +178,8 @@ int run_epilogue(const std::vector<std::int32_t>& ids, const std::vector<float>&
         launch(cuda_environment().default_execution);
         cuda_synchronize();
     }
+    const auto proposal    = from_device<std::int32_t>(winner.data, tokens);
+    const auto probability = from_device<float>(confidence.data, tokens);
     const auto got_ids = from_device<std::int32_t>(top_ids.data, static_cast<std::size_t>(16) * tokens);
     const auto got_scores = from_device<float>(top_scores.data, static_cast<std::size_t>(16) * tokens);
     int failures = 0;
@@ -181,6 +195,19 @@ int run_epilogue(const std::vector<std::int32_t>& ids, const std::vector<float>&
         std::sort(order.begin(), order.end(), [](const auto& lhs, const auto& rhs) {
             return lhs.first > rhs.first || (lhs.first == rhs.first && lhs.second < rhs.second);
         });
+        double expected = 0.0;
+        auto selected   = 0;
+        if (!order.empty() && valid[token]) {
+            selected           = order.front().second;
+            double denominator = 0.0;
+            for (const auto& item : order)
+                denominator += std::exp(double(item.first) - order.front().first);
+            expected = 1.0 / denominator;
+        }
+        if (proposal[token] != selected || !(std::abs(probability[token] - expected) <= 2e-6)) {
+            std::cerr << label << " confidence mismatch at lane " << token << '\n';
+            ++failures;
+        }
         for (int rank = 0; rank < 16; ++rank) {
             const std::size_t out = static_cast<std::size_t>(rank) + static_cast<std::size_t>(token) * 16;
             const std::int32_t expect_id =
@@ -285,6 +312,14 @@ int main() {
         }
         failures += run_epilogue(wide_ids, wide_scores, 2, true, "epilogue C=600", false);
         failures += run_epilogue(wide_ids, wide_scores, 2, true, "epilogue graph", true);
+        std::vector<std::int32_t> real_ids(32768 * 3, -1);
+        std::vector<float> real_scores(real_ids.size());
+        for (int row = 0; row < 32768; ++row) {
+            real_ids[row]             = 32767 - row;
+            real_ids[2 * 32768 + row] = row;
+        }
+        failures +=
+            run_epilogue(real_ids, real_scores, 3, false, "32K per-lane ties and padding", true);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " linear_indexed_gather bf16\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

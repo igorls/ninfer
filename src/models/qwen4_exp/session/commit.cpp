@@ -279,13 +279,19 @@ CommitResult Session::commit(PendingBatch&& batch,
         auto& row            = result.rows[b];
         if (batch.decode_ && p.definition->options().mtp()) {
             const auto& output = tx.result->rows[b];
-            auto* feedback     = p.shape.length_policy == SpeculativeLengthPolicy::Adaptive
-                                     ? &s.speculative_state
-                                     : nullptr;
+            auto* feedback =
+                p.shape.length_policy == SpeculativeLengthPolicy::Adaptive && !tx.used_lookup
+                    ? &s.speculative_state
+                    : nullptr;
             speculative::record_speculative_commit(
                 s.speculative, feedback, decision, tx.could_speculate[b], output.drafts,
                 output.drafts, output.accepted_drafts, output.draft_confidences,
                 output.target_top1_probability);
+            if (tx.used_lookup && output.drafts && !decision.cancelled && !decision.failed) {
+                ++s.speculative.lookup_rounds;
+                s.speculative.lookup_drafted_tokens += output.drafts;
+                s.speculative.lookup_accepted_tokens += output.accepted_drafts;
+            }
         }
         row.speculative = s.speculative;
 

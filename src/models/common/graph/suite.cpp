@@ -60,7 +60,7 @@ void DecodeGraphSuite::prepare(const BatchExecutionPlan& batch,
         for (const auto& route : entries) {
             const bool verify     = route.width > 1;
             const bool fused      = verify && topology_ != ProposalTopology::SplitProposal;
-            const bool full_width = !route.mtp_steps || route.mtp_steps == entries.back().mtp_steps;
+            const bool full_width = !route.mtp_steps || route.mtp_steps + 1 == route.width;
             if (fused && !full_width) continue;
 
             const auto new_target =

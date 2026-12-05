@@ -481,7 +481,7 @@ Flat. Depth is a fill step, not a shadow: Ground, then Surface for cards, sheets
 - **Dialog** (`box-shadow: 0 0 0 1px var(--s-line-strong), 0 18px 50px var(--dialog-shadow)`, with `--dialog-shadow` at 50% black by Night and 18% by Day) over the Backdrop.
 
 ### Named Rules
-**The Fill Step Rule.** Depth is Ground, Surface, Soft. A new layer gets a fill step and a hairline, never a drop shadow; the confirmation dialog is the single exception.
+**The Fill Step Rule.** Depth is Ground, Surface, Soft. A new layer gets a fill step and a hairline, never a drop shadow; the confirmation dialog, and an expanded page preview that borrows its Backdrop and shadow, are the exceptions.
 
 ## Shapes
 
@@ -519,6 +519,7 @@ Sheet tabs and choices (Diagnose sections, Thinking, API examples and response v
 - **Sheet:** Surface, 1px Line, 12px corners, 16px 22px 22px padding; a 22px Display title over a hairline with the page name in Gray at the right.
 - **Wells:** Soft, 1px Line, 8px corners, Ink 2 mono text; logs, launch commands, responses, code blocks and message details.
 - **Code highlighting:** in chat code blocks keywords are Ink at 650, strings Gray, comments Gray italic, numbers Ink; no hue.
+- **Page preview:** a code block holding a page carries `Preview` before `Copy`, in the same Gray 600 10.5px key; while it previews, the key reads `Code` in Ink with `Reload` and `Expand` beside it. A reply's footer repeats `Preview` before `Copy` for its last page, and a code block's head stays at the top of the log while the block scrolls under it. The page replaces the code inside the well on a white frame as tall as the log less 90px (240px to 760px), moved to the top of the log and resizable from its corner, with a Gray 11.5px note under it naming the files it used and the addresses it did not load. A script error leads that note in Ink; the page's last `alert()` text ends it. Expanded, the head grows to 34px with 12.5px keys. `Expand` lifts the well to 14px from the window edges over the Backdrop with the dialog's shadow; Esc or `Collapse` returns it.
 - **Math:** chat formulas are MathML in the browser's math font, in Ink at 108% of the text; display formulas are centred and scroll sideways when wider than the message.
 
 ### Scratchpad

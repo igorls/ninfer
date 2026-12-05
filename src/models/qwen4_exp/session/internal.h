@@ -1,5 +1,8 @@
 #pragma once
 
+#include "models/qwen4_exp/shortlist.h"
+#include "models/common/speculative/lookup.h"
+
 #include "models/qwen4_exp/session/session.h"
 #include "models/common/speculative/round_plan.h"
 #include "models/qwen4_exp/state/continuation.h"
@@ -88,6 +91,8 @@ struct Sequence {
     std::uint64_t binding_generation = 0;
     std::shared_ptr<const RequestPlan> request;
     context::RequestLedger ledger;
+    shortlist::History proposal_history;
+    std::optional<speculative::SuffixLookup> lookup;
     context::PrefixBuilder prefix;
     Continuation continuation;
     Image write_destination;
@@ -231,6 +236,7 @@ struct ComputeTransaction {
     std::vector<std::uint8_t> could_speculate;
     std::optional<speculative::CostQuery> cost_query;
     bool record_online_cost = true;
+    bool used_lookup = false;
     std::optional<ComputeResult> result;
     ExecutionSample observed_result;
     std::vector<runtime::CommitDecision> decisions;

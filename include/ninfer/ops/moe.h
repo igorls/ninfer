@@ -245,6 +245,9 @@ void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
                    ExpertSubset subset, const ScaledSwiGLUTerm& shared, MoeEpilogue epilogue,
                    Tensor& destination, MemoryArena& workspace, CudaExecutionView execution);
 
+// True when CPU dispatch implements the represented geometry, weights and policies.
+[[nodiscard]] bool routed_swiglu_cpu_supports(const RoutedSwiGLUProfile& profile) noexcept;
+
 // CPU contribution of the same routed formula. x is BF16 [H,T], destination is FP32 [H,T];
 // all tensors are contiguous CPU views with element alignment. Encoded bank planes have
 // 16-byte alignment. Route coefficients are finite; masks contain only 0/1. None writes zero

@@ -254,18 +254,47 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
             }
         }
         grant_windows(p.directory, growth, limits);
+        std::vector<speculative::LookupDrafts> candidates;
+        if (p.shape.lookup_min_match && !selection.budgets.empty() &&
+            std::ranges::any_of(limits, &speculative::RoundMember::granted_limit)) {
+            bool all_matched = true;
+            candidates.resize(members.size());
+            for (std::size_t b = 0; b < members.size(); ++b) {
+                auto& s          = p.sequence(members[b]);
+                const auto depth = limits[b].granted_limit;
+                if (!depth) continue;
+                if (!s.lookup) s.lookup.emplace(p.shape.lookup_min_match, p.shape.max_context);
+                s.lookup->sync(s.ledger.view());
+                auto& candidate     = candidates[b];
+                candidate.count     = depth;
+                const auto proposed = std::span(candidate.tokens).first(depth);
+                if (!s.lookup->propose(proposed) || std::ranges::any_of(proposed, [&](TokenId id) {
+                        return static_cast<std::uint32_t>(id) >=
+                               p.definition->resources().text.public_token_count;
+                    })) {
+                    all_matched = false;
+                    break;
+                }
+            }
+            tx.used_lookup = all_matched;
+            if (!all_matched)
+                for (auto& limit : limits)
+                    limit.granted_limit = std::min(limit.granted_limit, kLookupNeuralDepth);
+        }
         for (std::size_t b = 0; b < adaptive.size(); ++b) adaptive[b].member = limits[b];
         const auto n     = static_cast<std::uint32_t>(members.size());
         const auto shape = p.plan.batches->decode(n, n);
         const auto path  = p.plan.decode_path;
-        tx.round = selection.select(p.shape.length_policy, shape, path, p.plan.decode_routes.get(),
-                                    p.cost_model, limits, adaptive, p.shape.max_context);
+        // The neural cost model includes the learned drafter. A history hit has no such cost.
+        const auto policy = tx.used_lookup ? SpeculativeLengthPolicy::Fixed : p.shape.length_policy;
+        tx.round = selection.select(policy, shape, path, p.plan.decode_routes.get(), p.cost_model,
+                                    limits, adaptive, p.shape.max_context);
         if (!tx.round) return {};
         if (p.definition->options().mtp()) {
             tx.could_speculate.reserve(limits.size());
             for (const auto& row : limits) tx.could_speculate.push_back(row.granted_limit > 0);
         }
-        if (measure_cost)
+        if (measure_cost && !tx.used_lookup)
             tx.cost_query = speculative::CostQuery::from_plan(options.speculative, *tx.round,
                                                               frontiers, p.shape.max_context);
         tx.record_online_cost = selection.record_online_cost;
@@ -287,8 +316,20 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                 : nullptr;
         if (tx.round->route().mtp_steps) {
             tx.kind = Kind::Mtp;
-            work.operation =
-                MtpWork{tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
+            MtpWork mtp{tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
+            if (tx.used_lookup) {
+                for (std::size_t b = 0; b < members.size(); ++b)
+                    mtp.lookup_drafts.insert(mtp.lookup_drafts.end(), candidates[b].tokens.begin(),
+                                             candidates[b].tokens.begin() + extents[b]);
+            } else if (p.definition->weights().mtp->runtime_shortlist) {
+                for (auto member : members) {
+                    auto& s = p.sequence(member);
+                    s.proposal_history.update(s.ledger,
+                                              p.definition->resources().text.public_token_count);
+                    mtp.shortlist_tails.push_back(s.proposal_history.ids);
+                }
+            }
+            work.operation = std::move(mtp);
         } else {
             ForwardWork ordinary{ForwardKind::Ordinary, SampleKind::NextToken, tx.rows};
             ordinary.shape       = shape;

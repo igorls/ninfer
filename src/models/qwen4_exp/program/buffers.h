@@ -58,7 +58,7 @@ struct BufferLayout {
     TensorRegion ple_records;
     std::optional<GdnReplayRecordLayout> gdn_records;
     std::optional<MtpBufferLayout> mtp;
-    std::optional<TensorRegion> logits;
+    std::optional<TensorRegion> shortlist_ids, logits;
     std::optional<TensorRegion> ple_embedding, vocabulary_local, vocabulary_gathered;
     std::optional<TensorRegion> sampled_ids, output_counts;
     std::optional<TensorRegion> top1_probabilities, draft_confidences;
@@ -76,5 +76,6 @@ void select_buffer_rows(BufferLayout&, const BufferLayout& backing, std::uint32_
 [[nodiscard]] BufferLayout plan_buffers(LayoutBuilder&, const Config&, const EngineOptions&,
                                         std::uint32_t chunk, std::uint32_t public_tokens,
                                         const GdnConfig&, std::uint32_t local_vocabulary,
-                                        std::uint32_t ranks, bool device_ple);
+                                        std::uint32_t ranks, bool device_ple,
+                                        bool runtime_shortlist);
 } // namespace ninfer::models::qwen4_exp

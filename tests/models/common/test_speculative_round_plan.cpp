@@ -133,7 +133,7 @@ void invalid_rounds() {
     rejects([&] { (void)freeze(route, {3, 2, 0}); });
     rejects([&] { (void)freeze(route, {2, 1, 0}); });
     rejects([&] { (void)freeze({{4, 1}, 4, 3, 0, 0}, {3, 1, 0}); });
-    rejects([&] { (void)freeze({shape, 3, 2, 0, 0}, {2, 1, 0}); });
+    rejects([&] { (void)freeze({shape, 2, 2, 0, 0}, {2, 1, 0}); });
     rejects([&] { (void)freeze(RoundRoute::eager(shape, Backend::Mtp, 3, 3), {3, 1, 0}); });
     rejects([&] { RoundRoute{{3, 2}, 3, 0, 7, {}}.validate(Backend::DFlash, 7); });
     auto bad     = members;
@@ -188,6 +188,22 @@ void narrow_block_routes() {
                     }
                 }
             }
+        }
+    }
+}
+
+void narrow_mtp_routes() {
+    const BatchExecutionPlan batches(make_batch_execution_spec(4, 1, true));
+    const std::array widths{3U, 8U};
+    const DecodeGraphRoutes routes(batches, Backend::Mtp, 7, widths);
+    for (const auto shape : batches.graph_shapes()) {
+        for (unsigned depth = 0; depth <= 7; ++depth) {
+            const auto route = routes.select_route(shape, Backend::Mtp, depth);
+            route.validate(Backend::Mtp, 7);
+            const auto width = depth == 0 ? 1U : depth <= 2 ? 3U : 8U;
+            require(route.width == width && route.mtp_steps == depth &&
+                        route.covers(Backend::Mtp, depth),
+                    "MTP route lost its exact proposal depth or smallest target width");
         }
     }
 }
@@ -267,6 +283,7 @@ int main() {
         check_routes(Backend::None, 0);
         invalid_rounds();
         narrow_block_routes();
+        narrow_mtp_routes();
         optional_growth();
         std::cout << "PASS deterministic speculative routes, owner geometry and optional growth\n";
     } catch (const std::exception& error) {

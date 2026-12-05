@@ -547,6 +547,13 @@ build/tests/ninfer_qwen3_5_loading_real_test --artifact out/qwen3_6_35b_a3b.ninf
   --vision --speculative mtp --host-experts
 ```
 
+For the Qwen4-35B-A3B runtime shortlist, `ninfer_qwen4_exp_shortlist_test` checks fixed
+token bounds, framing IDs, duplicate suppression and incremental request history.
+`ninfer_linear_indexed_gather_test` checks gathered logits and masked per-lane proposal
+confidence against independent numerical references, including CUDA graph replay.
+`ninfer_qwen4_exp_reclaim_real_test` checks physical release quotes for shared checkpoint
+subsets and aliases with an actual artifact.
+
 Qwen4Exp loading/resources can be checked independently of the public Engine route:
 
 ```bash

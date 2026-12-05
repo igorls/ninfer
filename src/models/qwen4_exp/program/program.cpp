@@ -43,6 +43,7 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
                             static_cast<std::int32_t>(p.profile->config.text.moe.top_k),
                             static_cast<std::int32_t>(p.profile->config.text.moe.experts));
     }
+    initialize_shortlist();
 }
 
 RankProgramImpl::~RankProgramImpl() {

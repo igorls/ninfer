@@ -7,6 +7,7 @@
 
 #include "ops/linear/kernels/fp8/fp8_template_launch.cuh"
 #include "core/weight.h"
+#include "core/target.h"
 
 #include "core/device.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/kernels/output.cuh"
@@ -15,6 +16,7 @@
 #include "ops/linear/kernels/fp8/fp8_a16_simt.cuh"
 
 #include <stdexcept>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 
@@ -129,6 +131,18 @@ void fp8_gdn_conv_window(const Tensor& x, const Weight& weight, const Tensor& co
     Fp8GdnWindowOutput<ValueRows, Width, Publish> output{make_gdn_conv_output<Geometry, Width, true>(
         conv_weight, conv_states, valid_columns, query, key, value, z, publish)};
     Tensor flat(x.data, x.device, DType::BF16, {InputRows, x.ne[1] * x.ne[2]});
+    if constexpr (NINFER_TARGET_RTX5090 && InputRows == 2048 && (Width == 3 || Width == 4)) {
+        if (x.ne[2] == 1) {
+            using Direct =
+                Fp8A16SimtSchedule<8, 1, 8, Width, 4, Fp8SimtActivationAccess::TokenPacked,
+                                   Fp8CodeCache::Default, 2, Fp8SimtBlockOrder::RowsContiguous, 2>;
+            using Tile = std::conditional_t<Width == 3, Direct, Schedule>;
+            launch_fp8_a16_simt<Fp8ScheduleInstance<Tile, InputRows, Width, true>>(
+                fp8_a16_operands<Scale>(flat, weight), output, Fp8GdnWindowEpilogue<Width>{},
+                stream);
+            return;
+        }
+    }
     launch_fp8_a16_simt<Fp8ScheduleInstance<Schedule, InputRows>>(
         fp8_a16_operands<Scale>(flat, weight), output, Fp8GdnWindowEpilogue<Width>{}, stream);
 }

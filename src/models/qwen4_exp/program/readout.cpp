@@ -83,7 +83,7 @@ void RankProgramImpl::collect_trace() {
     auto& f = *compute;
     if (!route_trace || !f.tokens) return;
     std::vector<execution::RouteTraceColumn> columns;
-    if (f.verify) {
+    if (f.verify && !f.target_replay.proposal.lookup) {
         const auto steps = *std::max_element(f.verify->extents.begin(), f.verify->extents.end());
         for (std::uint32_t step = 0; step < steps; ++step) {
             columns.clear();

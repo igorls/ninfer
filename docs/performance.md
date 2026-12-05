@@ -41,14 +41,38 @@ The Qwen3.6-27B NVFP4 MTP3 phase table comes from a corpus C=1 point whose full 
 not published here. These Qwen3.8-27B measurements use FP8 E4M3 row-256 KV; the Qwen3.6 measurements
 use INT8 group-64 KV. Each model page records its build and run conditions.
 
-The fork's [RTX PRO 6000 workstation records](performance/rtx-pro-6000.md) keep its pre-v3
-DFlash2, OrcaRouter and NVFP4 prefill-schedule measurements with their own conditions.
+The fork's [RTX PRO 6000 workstation records](performance/rtx-pro-6000.md) cover the
+[Qwen4-35B-A3B runtime shortlist](performance/rtx-pro-6000.md#qwen4-35b-a3b-runtime-mtp-shortlist),
+[prompt-copy verification and full application timings](performance/rtx-pro-6000.md#qwen4-35b-a3b-prompt-copy-verification),
+and earlier DFlash2, OrcaRouter and NVFP4 prefill-schedule measurements.
 The fork's Inkling-2-Mini and Qwen3.8-27B measurements on the RTX PRO 6000 (Colab G4) for the
 [upstream sync through `22c225b60`](#upstream-sync-22c225b60-and-inkling-2-mini-on-colab-g4-2026-11-30)
 are at the end of this page.
 
 Qwen3.8-Flash-Next is supported, but has no published result page in this campaign.
 The Qwen3.8-27B measurements above describe a different architecture and artifact.
+
+### Qwen4-35B-A3B on Windows RTX 5090
+
+The RTX 5090 operator tested the pushed `b05f47682` build on Windows WDDM 621.40 with
+CUDA 13.3.33. The 35B-A3B NVFP4 artifact used resident GPU experts, Disk PLE, FP8 KV, FP32
+linear state, one 131,072-token slot, 2 GiB of device context, 1 GiB of Host cache and a 3 GiB
+desktop reserve. Each mode served the same 125,462-token coding prompt and a cached follow-up.
+Both responses completed with the expected boundary values on both turns.
+
+| One conversation per mode | Ordinary | Full-head MTP K2 |
+|---|---:|---:|
+| Dedicated / shared GPU memory (GiB) | 23.85 / 1.11 | 24.51 / 1.11 |
+| Cold first text (s) / cached first text (ms) | 9.28 / 94 | 9.33 / 93 |
+| Cold prefill (tok/s) | 13,533 | 13,488 |
+| Cold / cached-turn decode (tok/s) | 223.2 / 226.3 | 311.5 / 329.4 |
+
+A separate boundary check reached 130,993 total tokens with 4.34 GiB free. Both answers hit
+their 248-token output cap. Target-only LF quick perplexity was 4.770877 over 261,161 tokens
+at a 4,096/2,048 window/stride. The earlier result was 4.774239. Three streams improved, while
+code rose from 1.669771 to 1.673614. The NVFP4 and FP8 block-scaled MoE oracles passed at
+hidden widths 2,048 and 2,560. This build predates the
+[PRO 6000 runtime shortlist measurements](performance/rtx-pro-6000.md#qwen4-35b-a3b-runtime-mtp-shortlist).
 Flash Next's current execution scope is documented [here](maintainer/qwen4_exp-model.md).
 
 ## Reading the results
@@ -469,6 +493,36 @@ Read from the consistent rounds:
 - At 2,048-8,192-token prompts with chunk 8192, the retuned table is within ±0.13% of base.
 - The `[13312,2560]` alternative shows no consistent further gain and was not adopted.
 
+The `[64,2048]` control projection of Qwen4-35B-A3B kept upstream's width-dependent split (8, 4,
+2 or 1 partial sums by launch width) until 2026-12-05. On an RTX PRO 6000, with the H2048 MoE and
+16Q/2KV sparse-GQA corrections already applied, `prefill chunk invariance` still differed between
+any two chunk widths in different split classes: 3,587 of 3,599 scores and up to 4.86 nats for
+1,024 against 4,096. Chunk 3,072 against 4,096, both in the two-way class, differed only inside
+its final 528-token chunk. The projection now uses the eight-way split from 128 columns at every
+width, sliced to the cooperative capacity; one column and windows below 128 columns keep their
+routes. On the RTX PRO 6000 the `[64,2048]` column case fails upstream's table at 22
+comparisons (g and beta at each compared width from 128 through 4,096 columns, against an
+8,193-column reference) and passes the constant split. With the three corrections the real NVFP4
+artifact's `prefill chunk invariance` (BF16 KV, 4,096-token context, one lane) is exact at
+2,048, 1,536, 1,024, 768 and 640 against 4,096, 0 of 3,599 scores each, and on a second call at
+every width.
+Served with FP8 and with K8V4 KV, a four-document rerank keeps every score forward, repeated
+and reversed at 32,768, 65,536 and 131,072 within each format.
+A final chunk under 256 tokens stays outside the contract: chunk 384, whose final chunk has 144
+tokens, differed there by up to 0.43 nats with the same split in the control, so another
+operation's route for short launches is the cause and it is not identified.
+
+At 2,048-token chunks the two timing distributions overlapped. The cold 125,398-token request of the MoE
+record below took a median 6.532 s on the three corrections (6.430-6.605 s, five fresh
+processes; native prompt time 6,458 ms) against 6.457 s without this one (6.382-6.751 s;
+6,391 ms): +1.16% with overlapping ranges, from two sets run one after the other rather than
+interleaved. Required peak workspace (231,816,704 bytes), total device allocation and the runtime
+reservation are identical. Launches wider than 2,048 columns, where the split was two or one,
+are not timed. The preset keeps 2,048-token chunks: at 1,024 the corrected stack took a median
+7.689 s (7.668-7.761 s, three fresh processes; 7,633 ms native), +17.72%, with a peak workspace
+of 115,911,168 bytes. All of this is the `2026.12.04-qwen4.31` release build with the corrections applied, on
+the RTX PRO 6000; an RTX 5090 has not run this change.
+
 **Decode and memory.** An earlier `pp+tg128` run of the fix-only build left decode unchanged,
 for example 135.87 against 135.84 tok/s. The retuned table does not touch the decode routes.
 Peak Engine workspace at chunk 1024 drops from 135.2 to 122.7 MiB. At chunk 8192 it is 981.8 MiB
@@ -569,6 +623,27 @@ checks but stores ten FP32 contributions per token instead of one routed sum,
 an extra 360 MiB at T=4096. This is the contribution-buffer difference, not a
 measurement of total Program workspace, peak VRAM or end-to-end speed. Those
 resource and timing comparisons remain open.
+
+The H2048 policies of Qwen4-35B-A3B follow the same rule. Their first tuning selected
+atomic accumulation from 2,048 tokens and a single-plane shared activation from 1,024.
+On the real NVFP4 artifact `prefill chunk invariance` then failed against the 4096
+control (3,589 of 3,599 scores, up to 6.30 nats, RTX PRO 6000), and that control was
+not repeatable between processes. Both selections are withdrawn: the routed sum uses
+the fixed expert-rank order and the shared activation keeps its residual plane at
+every width. On the RTX PRO 6000 the H2048 NVFP4 block-scaled case fails the
+previous policy with 27 errors (12 row-parity differences between a 400-token and
+a 1,024-token or wider launch, 15 repeated-launch differences from 3,583 tokens)
+and passes the corrected one with none; the H2560 NVFP4 and H2048 FP8 cases pass.
+The correction costs prefill at 2,048-token chunks: a cold 125,398-token request
+on the 131,072-token FP8-KV serving preset (eight lanes, 12 GiB context pool; five
+interleaved fresh processes per arm) takes a median 6.457 s against
+5.986 s, +7.86% with disjoint ranges (5.962-6.220 s before, 6.382-6.751 s after;
+native prompt time 5,927 to 6,391 ms). Required peak workspace rises by 3.55 MiB
+(228,098,048 to 231,816,704 bytes); total allocated device memory is unchanged.
+The baseline is the previous policy with the sparse-GQA correction, both on the
+`2026.12.04-qwen4.31` release build. An RTX 5090 reproduces the 27 errors of the previous
+policy with the same split; the corrected policy and its cost are not measured
+there. Prefill at 1,024-token chunks is recorded with the control projection above.
 
 Wide HC prefill retains four Down partitions and the paired normalization
 reduction across window sizes. QSA prefill uses the instance's maximum-context
