@@ -32,6 +32,8 @@ struct RequestMix {
     // requests add up here and do not in the mean above.
     double decode_tok_s_total          = 0;
     double prefill_tok_s_total         = 0;
+    // The interval the two totals above cover: the engine's last throughput report.
+    double throughput_window_s         = 0;
     int running_requests               = 0;
     std::uint64_t reuse_full_reset     = 0;
     std::uint64_t reuse_append         = 0;

@@ -330,6 +330,7 @@ void Collector::poll_request_log(Collected& out) {
         if (!samples.empty() && now_ms() - samples.back().t_ms <= kThroughputStaleMs) {
             out.requests.decode_tok_s_total  = samples.back().decode_tok_s;
             out.requests.prefill_tok_s_total = samples.back().prefill_tok_s;
+            out.requests.throughput_window_s = samples.back().interval_s;
             out.requests.running_requests    = samples.back().running;
         }
         // Aged here as well as on every poll, so the list never shows a client that left while
@@ -497,6 +498,7 @@ void Collector::fold_live_line_locked(std::string_view line) {
         s.t_ms          = j.value("timestamp_unix_ms", std::int64_t{0});
         s.decode_tok_s  = tp.value("decode", 0.0);
         s.prefill_tok_s = tp.value("prefill", 0.0);
+        s.interval_s    = j.value("interval_seconds", 0.0);
         if (j.contains("scheduler") && j.at("scheduler").is_object()) {
             s.running = j.at("scheduler").value("running", 0);
         }

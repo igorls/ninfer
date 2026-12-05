@@ -1103,8 +1103,8 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
 
 <div class="live-band" aria-label="Live engine readings">
   <span class="band-item"><span class="band-label">Memory</span><b id="band-mem">—</b><span class="band-bar"><span id="band-mem-bar"></span></span><span id="band-free" class="band-sub">—</span></span>
-  <span class="band-item"><span class="band-label">Generating</span><b id="band-gen">—</b></span>
-  <span class="band-item"><span class="band-label">Reading</span><b id="band-read">—</b></span>
+  <span class="band-item" title="Output tokens per second in the engine's last throughput report, all running requests together. A reply's own average is in Chat's Reply inspector."><span class="band-label">Generating</span><b id="band-gen">—</b><span id="band-window" class="band-sub"></span></span>
+  <span class="band-item" title="Prompt tokens per second in the engine's last throughput report, all running requests together."><span class="band-label">Reading</span><b id="band-read">—</b></span>
   <span class="band-item"><span class="band-label">Running</span><b id="band-run">—</b></span>
   <a class="prompt band-return" href="#overview">Monitor</a>
 </div>
@@ -4282,6 +4282,9 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     countTo($('thr-decode'), haveThr ? thrTotal : NaN, perSecond);
     countTo($('thr-prefill'), readTotal, perSecond);
     countTo($('band-gen'), haveThr ? thrTotal : NaN, perSecond);
+    // The engine's report interval, so the reading says which window it covers.
+    const win = reqs.throughput_window_s;
+    $('band-window').textContent = haveThr && win > 0 ? `last ${+win.toFixed(win < 10 ? 1 : 0)} s` : '';
     countTo($('band-read'), readTotal, perSecond);
     renderClients(reqs);
     const running = reqs.running_requests || 0;
@@ -5906,7 +5909,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     const items = [];
     const add = (val, unit, title, cls) => items.push(`<span${title ? ` title="${esc(title)}"` : ''}><span class="vital-v${cls ? ' ' + cls : ''}">${esc(val)}</span>${unit ? ' ' + esc(unit) : ''}</span>`);
     const t = st.timings || {}, u = st.usage || {};
-    if (Number.isFinite(t.predicted_per_second) && t.predicted_n > 1) add(rate(t.predicted_per_second), 'tok/s', 'Generation rate', 'green');
+    if (Number.isFinite(t.predicted_per_second) && t.predicted_n > 1) add(rate(t.predicted_per_second), 'tok/s average', "This reply's output tokens per second since its first token", 'green');
     if (Number.isFinite(st.ttft)) {
       const pRead = Number.isFinite(t.prompt_ms) ? ` · engine prompt read ${duration(t.prompt_ms)}` : '';
       add(duration(st.ttft), st.whole ? 'whole answer' : 'to first token', (st.whole ? 'Browser wall time to complete answer' : 'Browser wall time to first token') + pRead);
@@ -5937,7 +5940,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     }
     const t = st.timings || {}, u = st.usage || {};
     if (Number.isFinite(t.prompt_ms)) add('Prompt read', duration(t.prompt_ms), 'Engine time from admission to the first output token');
-    if (Number.isFinite(t.predicted_per_second) && t.predicted_n > 1) add('Generating', rate(t.predicted_per_second) + ' tok/s');
+    if (Number.isFinite(t.predicted_per_second) && t.predicted_n > 1) add('Average speed', rate(t.predicted_per_second) + ' tok/s', "This reply's output tokens per second since its first token, as the engine reports it. The bar at the top shows the engine's last few seconds instead.");
     const out = u.completion_tokens != null ? u.completion_tokens : t.predicted_n;
     if (out != null) {
       const reasoning = (u.completion_tokens_details || {}).reasoning_tokens;
@@ -6066,7 +6069,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     metaEl.textContent = `${isLatest ? 'Latest · ' : ''}Turn ${pos} of ${replies.length} · ${chatTime(m.time)}`;
     const parts = [];
     if (CHAT_LIVE.has(m.state)) {
-      const liveRate = m.state === 'generating' && Number.isFinite(st.liveRate) ? ` · <span class="vital-v green">${esc(rate(st.liveRate))}</span> tok/s` : '';
+      const liveRate = m.state === 'generating' && Number.isFinite(st.liveRate) ? ` · <span class="vital-v green">${esc(rate(st.liveRate))}</span> tok/s average` : '';
       parts.push(`<p class="cdu-small"><span class="green">${esc(CHAT_STATES[m.state] || 'Working…')}</span>${liveRate}</p>`);
     } else if (m.error) {
       parts.push(`<p class="cdu-small red">${esc(m.error)}</p>`);
@@ -6090,7 +6093,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
       label = `Thinking · ${chatSeconds(Date.now() - (st.thinkStart || m.time))}${n ? ` · ${Number(n).toLocaleString()} tokens` : ''}`;
     }
     v.state.textContent = label;
-    v.rate.textContent = m.state === 'generating' && Number.isFinite(st.liveRate) ? rate(st.liveRate) + ' tok/s' : '';
+    v.rate.textContent = m.state === 'generating' && Number.isFinite(st.liveRate) ? rate(st.liveRate) + ' tok/s average' : '';
     // A closed reasoning box shows the line the model is on while it thinks.
     let peek = '';
     if (m.state === 'thinking' && !v.det.open) {

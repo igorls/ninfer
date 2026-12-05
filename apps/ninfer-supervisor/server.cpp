@@ -577,6 +577,7 @@ nlohmann::json DashboardServer::state_json() {
                            {"decode_tok_s_mean", snap.requests.decode_tok_s_mean},
                            {"decode_tok_s_total", snap.requests.decode_tok_s_total},
                            {"prefill_tok_s_total", snap.requests.prefill_tok_s_total},
+                           {"throughput_window_s", snap.requests.throughput_window_s},
                            {"running_requests", snap.requests.running_requests},
                            {"clients_window_minutes", snap.requests.clients_window_minutes},
                            {"client_engine_starts", snap.requests.client_engine_starts},
