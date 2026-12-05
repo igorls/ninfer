@@ -165,7 +165,9 @@ network, so the page cannot reach the dashboard, its storage, the Supervisor or 
 cannot submit forms, open windows or navigate the dashboard. Style sheets and scripts the page links
 by a relative name come from the reply's other code blocks (matched by the file name in the block's
 first-line comment or the text just before it, otherwise in order); the line under the preview names
-them and any network address it did not load. A page that keeps values in `localStorage` or
+them and the hosts the page could not load from: the ones its tags, style sheets, import maps and
+module imports name, and any other the policy refuses while the page runs. A page whose library
+comes from the network still does not run; that line names the host it needed. A page that keeps values in `localStorage` or
 `sessionStorage` gets a store of its own that lasts until the preview closes or reloads. The same
 line shows the first error that stopped the page's script and the text of its last `alert()`.
 **Reload** runs the page again, **Expand** fills the window (**Esc** or **Collapse** returns, also
