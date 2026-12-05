@@ -521,7 +521,23 @@ reservation are identical. Launches wider than 2,048 columns, where the split wa
 are not timed. The preset keeps 2,048-token chunks: at 1,024 the corrected stack took a median
 7.689 s (7.668-7.761 s, three fresh processes; 7,633 ms native), +17.72%, with a peak workspace
 of 115,911,168 bytes. All of this is the `2026.12.04-qwen4.31` release build with the corrections applied, on
-the RTX PRO 6000; an RTX 5090 has not run this change.
+the RTX PRO 6000.
+
+With the same three corrections and a 2,048-token chunk, the normal Release build and the
+experimental binary with replacement objects ran the same 125,398-token request first in each
+of three fresh processes per build. Pair order alternated on the same RTX PRO 6000. Median time
+to the complete answer was 6.758 s for the Release build (6.756-6.796 s) and 6.700 s for the
+experimental binary (6.528-6.895 s). The Release median was 0.87% higher. Median native prompt
+times were 6,696 and 6,637 ms. The same experimental binary had measured 6,458 ms in the earlier
+session. The 2.8% change between sessions exceeds the 1.16% difference in the consecutive
+timing sets above. Each server returned both values and answered the cached follow-up.
+
+On an RTX 5090 (170 SMs, MSVC and CUDA 13.3) the column case fails upstream's table at the same
+22 comparisons and passes the constant split, including at 4,096 and 4,097 columns, where the
+cooperative launch is sliced at another column than on the RTX PRO 6000. With the three
+corrections the Engine case is exact there at the same five chunk widths, 0 of 3,599 scores each,
+at the test's default placement and KV format. The uncorrected Engine case was not run on that
+device, and no timing or workspace is measured there.
 
 **Decode and memory.** An earlier `pp+tg128` run of the fix-only build left decode unchanged,
 for example 135.87 against 135.84 tok/s. The retuned table does not touch the decode routes.
@@ -642,8 +658,9 @@ native prompt time 5,927 to 6,391 ms). Required peak workspace rises by 3.55 MiB
 (228,098,048 to 231,816,704 bytes); total allocated device memory is unchanged.
 The baseline is the previous policy with the sparse-GQA correction, both on the
 `2026.12.04-qwen4.31` release build. An RTX 5090 reproduces the 27 errors of the previous
-policy with the same split; the corrected policy and its cost are not measured
-there. Prefill at 1,024-token chunks is recorded with the control projection above.
+policy with the same split and passes the corrected one with none, as do its
+H2560 NVFP4 and H2048 FP8 cases; the cost is not measured there. Prefill at
+1,024-token chunks is recorded with the control projection above.
 
 Wide HC prefill retains four Down partitions and the paired normalization
 reduction across window sizes. QSA prefill uses the instance's maximum-context
