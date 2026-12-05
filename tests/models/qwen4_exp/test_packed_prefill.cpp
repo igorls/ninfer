@@ -180,10 +180,20 @@ public:
         } else {
             work_ = std::move(work);
             result_.rows.clear();
+            const auto* forward = std::get_if<q4::ForwardWork>(&work_.operation);
+            hidden_layers       = forward && forward->readout ? forward->readout->hidden_layers
+                                                              : std::vector<std::int32_t>{};
             for (const auto& row : q4::work_rows(work_)) {
                 auto& output     = result_.rows.emplace_back();
                 output.processed = row.ids.size();
                 if (row.sample) output.tokens = {static_cast<TokenId>(10 + result_.rows.size())};
+                if (hidden_layers.empty()) continue;
+                output.prompt_hidden_size = hidden_width;
+                for (std::uint32_t t = 0; t < output.processed; ++t)
+                    for (std::uint32_t k = 0; k < hidden_layers.size(); ++k)
+                        for (std::uint32_t j = 0; j < hidden_width; ++j)
+                            output.prompt_hidden_rows.push_back(
+                                hidden_word(row.main_frontier + t, k, j));
             }
             events_.emplace_back(rt::ResultReady<q4::ExecutionTypes>{
                 ticket, result_, {q4::ExecutionTypes::describe_work(work_), {}, {}}});
@@ -230,7 +240,15 @@ public:
 
     void observe_in_flight(std::vector<ExecutionProgress>&) const override {}
 
+    // The rows a capturing Program would return: one word per position, tap slot and column.
+    static constexpr std::uint32_t hidden_width = 3;
+    static std::uint16_t hidden_word(std::uint32_t position, std::uint32_t slot,
+                                     std::uint32_t column) {
+        return static_cast<std::uint16_t>(position * 64 + slot * 8 + column);
+    }
+
     std::vector<q4::CommitRow> committed;
+    std::vector<std::int32_t> hidden_layers;
 
 private:
     void retire(rt::ExecutionTicket ticket) {
@@ -410,6 +428,109 @@ void discovered_prefix_gate_follows_inserted_points(
     require(session.abort(member).status == rt::ConsumeStatus::Consumed,
             "the discovered-prefix request did not release");
 }
+// Fork: a hidden-state request prefills alone and without reuse, each window's Work names the
+// taps, and the Session returns the windows' rows as one token-major sequence.
+void hidden_capture_accumulates_windows(
+    const std::shared_ptr<const q4::ModelDefinition>& definition) {
+    constexpr std::uint32_t prompt_tokens = 30;
+    const std::vector<std::int32_t> taps{kHiddenStateTapEmbedding, 0};
+    const auto spec = contract();
+    q4::SessionPlan plan{spec.shape, spec.batches};
+    plan.context = {.ranks                 = {{0, 1 << 20, 0}},
+                    .state                 = {32, {{0, {{0, 256, 256}}}}},
+                    .pools                 = {{.pool_id       = 0,
+                                               .logical_pages = 64,
+                                               .histories     = 32,
+                                               .page_capacity = 2,
+                                               .table_rows    = batch,
+                                               .parts         = {{0, {512, 256}}}}},
+                    .metadata_budget_bytes = 4 << 20};
+    Executor executor(spec);
+    q4::Session session(q4::prepare_session(definition, std::move(plan)), executor);
+    const auto prompt = [&] {
+        models::qwen::PreparedPromptData data;
+        data.token_ids.resize(prompt_tokens);
+        std::iota(data.token_ids.begin(), data.token_ids.end(), 40);
+        data.token_types.resize(prompt_tokens);
+        data.positions.resize(3 * prompt_tokens);
+        for (std::uint32_t axis = 0; axis < 3; ++axis)
+            std::iota(data.positions.begin() + axis * prompt_tokens,
+                      data.positions.begin() + (axis + 1) * prompt_tokens, 0);
+        return models::qwen::FrontendTestAccess::from_data(std::move(data));
+    };
+    const auto refused = [&](std::vector<std::int32_t> layers, bool capture = true) {
+        try {
+            (void)session.plan_request(prompt(), {.requested_output_tokens      = 4,
+                                                  .capture_prompt_hidden_states = capture,
+                                                  .hidden_states_layers = std::move(layers)});
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    // The fixture has one block: the final output cannot share a frame with a residual tap.
+    require(session.prompt_hidden_layer_count() == 1 && refused({0, kHiddenStateTapFinalNorm}) &&
+                refused({1}) && refused({-3}) && refused({0}, false) &&
+                refused(std::vector<std::int32_t>(kMaximumHiddenStateTapLayers + 1, 0)),
+            "an unsupported hidden-state layer list was planned");
+    const auto plan_capture = [&](bool reuse) {
+        return session.plan_request(prompt(), {.requested_output_tokens      = 4,
+                                               .allow_prefix_reuse           = reuse,
+                                               .capture_prompt_hidden_states = true,
+                                               .hidden_states_layers         = taps});
+    };
+    // Every prompt token is read, so even a caller that allows reuse skips no prefix.
+    const auto reusing = plan_capture(true);
+    for (std::uint32_t frontier = 1; frontier <= prompt_tokens; ++frontier)
+        require(!reusing.prefix_key(frontier), "a hidden-state request offered a reusable prefix");
+    const auto base = plan_capture(false);
+    const auto source = session.inspect_source(base, {});
+    require(source && session.start_binding(base, {0}, *source, nullptr,
+                                            q4::ExecutionUnitKind::Prefill, chunk),
+            "could not reserve the hidden-state binding");
+    auto bound = next<q4::ContextProgress>(session);
+    require(bound.published && bound.sequence, "hidden-state binding was not published");
+    const auto member = *bound.sequence;
+    require(session.prefill_candidate(member).exclusive,
+            "a hidden-state request may share its prefill");
+
+    const q4::ExecutionUnit window{member, q4::ExecutionUnitKind::Prefill, chunk};
+    const auto expected = [&](std::uint32_t tokens) {
+        std::vector<std::uint16_t> rows;
+        for (std::uint32_t t = 0; t < tokens; ++t)
+            for (std::uint32_t k = 0; k < taps.size(); ++k)
+                for (std::uint32_t j = 0; j < Executor::hidden_width; ++j)
+                    rows.push_back(Executor::hidden_word(t, k, j));
+        return rows;
+    };
+    for (const std::uint32_t frontier : {chunk, 2 * chunk}) {
+        require(bool(session.reserve_units({&window, 1})) &&
+                    session.start_prefill(member).has_value(),
+                "could not start a hidden-state window");
+        const auto step = next<q4::PrefillProgress>(session);
+        require(!step.pending && step.rows.size() == 1 && !step.rows[0].complete &&
+                    step.rows[0].processed_prompt_tokens == chunk,
+                "a hidden-state window sampled before the prompt end");
+        require(executor.hidden_layers == taps &&
+                    std::ranges::equal(session.prompt_hidden_rows(0), expected(frontier)),
+                "a hidden-state window lost its taps or rows");
+    }
+    require(bool(session.reserve_units({&window, 1})) && session.start_prefill(member).has_value(),
+            "could not start the sampling hidden-state window");
+    auto progress = next<q4::PrefillProgress>(session);
+    require(progress.pending && progress.rows.size() == 1 && progress.rows[0].complete,
+            "the last hidden-state window did not sample");
+    const std::array decisions{rt::CommitDecision{.accepted_tokens = 1}};
+    (void)session.commit(std::move(*progress.pending), decisions);
+    (void)next<rt::ExecutionComplete>(session);
+    const auto ids = session.prompt_token_ids(0);
+    require(session.prompt_hidden_size(0) == Executor::hidden_width && ids.size() == prompt_tokens &&
+                ids.front() == 40 && ids.back() == 40 + prompt_tokens - 1 &&
+                session.prompt_token_types(0).size() == prompt_tokens &&
+                session.take_prompt_hidden_rows(0) == expected(prompt_tokens) &&
+                session.prompt_hidden_rows(0).empty(),
+            "the hidden-state request did not return every prompt token once");
+    require(session.abort(member).status == rt::ConsumeStatus::Consumed,
+            "the hidden-state request did not release");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -420,6 +541,7 @@ int main(int argc, char** argv) {
         const auto definition = q4::read_definition(reader);
         mixed_session(definition);
         discovered_prefix_gate_follows_inserted_points(definition);
+        hidden_capture_accumulates_windows(definition);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

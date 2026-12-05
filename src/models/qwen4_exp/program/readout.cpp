@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/program/internal.h"
+#include "core/transfer.h"
 
 #include <algorithm>
 #include <iterator>
@@ -31,6 +32,26 @@ void RankProgramImpl::enqueue_round_readout() {
     }
 }
 
+void RankProgramImpl::bind_hidden_taps() {
+    auto& f = *compute;
+    f.hidden_capture.clear();
+    f.hidden_taps.clear();
+    const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+    if (!forward || !forward->readout || forward->readout->hidden_layers.empty()) return;
+    if (forward->kind != ForwardKind::Prefill || f.packed || f.rows.size() != 1)
+        throw std::logic_error("Qwen4Exp hidden taps require one unpacked prefill window");
+    const auto& layers = forward->readout->hidden_layers;
+    const auto& text   = parameters.profile->config.text;
+    const bool final   = final_hidden_tap(layers);
+    const auto window  = std::size_t(f.tokens) * (final ? text.hidden : text.residual_width());
+    f.hidden_capture.resize(layers.size() * window);
+    if (final) return;
+    for (std::size_t k = 0; k < layers.size(); ++k)
+        f.hidden_taps.push_back({layers[k], MemorySpan{f.hidden_capture.data() + k * window,
+                                                       window * sizeof(std::uint16_t),
+                                                       Device::cpu()}});
+}
+
 void RankProgramImpl::enqueue_prompt_readout() {
     auto& f = *compute;
     f.prompt_indices.clear();
@@ -48,6 +69,12 @@ void RankProgramImpl::enqueue_prompt_readout() {
             f.sample.slice(1, static_cast<int>(*requested.feature_position - begin), 1)
                 .view({hidden}), cuda);
         f.feature_pending = true;
+    }
+    if (final_hidden_tap(requested.hidden_layers)) {
+        // Residual taps were read as each block finished; the normalized output exists now.
+        const auto rows = f.sample.slice(1, 0, static_cast<int>(f.tokens));
+        copy_bytes({f.hidden_capture.data(), rows.bytes(), Device::cpu()},
+                   {rows.data, rows.bytes(), cuda.device()}, cuda);
     }
     for (std::size_t i = 0; i < requested.options.prompt_positions.size(); ++i) {
         const auto position = requested.options.prompt_positions[i];
@@ -77,6 +104,19 @@ void RankProgramImpl::collect_readout(std::size_t b, RowResult& output) {
         output.prompt_logprobs.push_back(resources.readout->collect_prompt(index,
             requested.next_ids.at(index), requested.options));
     if (f.feature_pending) output.reasoning_features = resources.readout->collect_feature();
+    if (const auto layers = requested.hidden_layers.size(); layers && f.tokens) {
+        const auto width          = f.hidden_capture.size() / (layers * f.tokens);
+        output.prompt_hidden_size = static_cast<std::uint32_t>(width);
+        if (layers == 1) {
+            output.prompt_hidden_rows = std::move(compute->hidden_capture);
+        } else {
+            output.prompt_hidden_rows.resize(f.hidden_capture.size());
+            for (std::size_t k = 0; k < layers; ++k)
+                for (std::size_t t = 0; t < f.tokens; ++t)
+                    std::copy_n(f.hidden_capture.data() + (k * f.tokens + t) * width, width,
+                                output.prompt_hidden_rows.data() + (t * layers + k) * width);
+        }
+    }
 }
 
 void RankProgramImpl::collect_trace() {

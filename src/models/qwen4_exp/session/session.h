@@ -394,6 +394,8 @@ public:
     [[nodiscard]] std::span<const TokenLogprobs> prompt_token_logprobs(std::uint32_t lane) const;
     [[nodiscard]] std::span<const float> reasoning_features(std::uint32_t lane) const;
     [[nodiscard]] std::uint32_t prompt_hidden_layer_count() const noexcept;
+    // Throws std::invalid_argument for taps this architecture cannot return in one frame.
+    void validate_prompt_hidden_layers(std::span<const std::int32_t> layers) const;
     [[nodiscard]] std::uint32_t prompt_hidden_size(std::uint32_t lane) const;
     [[nodiscard]] std::span<const std::uint16_t> prompt_hidden_rows(std::uint32_t lane) const;
     [[nodiscard]] std::vector<std::uint16_t> take_prompt_hidden_rows(std::uint32_t lane);

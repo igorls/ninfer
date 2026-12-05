@@ -2478,3 +2478,53 @@ target verification. Artifacts with their own optimized head keep their declared
 The gather, confidence and checkpoint-release checks ran on Windows with a 96 GB RTX PRO
 6000 and the 35B-A3B NVFP4 artifact. RTX 5090 and Linux qualification remains open for this
 addition. [Measurements](../performance/rtx-pro-6000.md#qwen4-35b-a3b-runtime-mtp-shortlist).
+
+### Fork Qwen4 prompt hidden states
+
+`POST /v1/hidden_states` now reads the Qwen4Exp package. A residual layer returns every
+hyper-connection stream of the Main residual (streams x hidden values per token); `-2` is the
+stream before block 0 and `-1` the mixed row the output head reads, which has its own width and
+is requested alone. A capturing request prefills alone on the sequential route and neither
+reuses nor publishes a prefix. [Serving](../serving.md#prompt-hidden-states-post-v1hidden_states)
+holds the contract and
+[Qwen4Exp execution](qwen4_exp-execution.md) the ownership.
+
+Source integration: the host Session test covers window accumulation and the refused shapes;
+two real-artifact cases cover text and image prompts. The causal hidden-readout case no longer
+assumes the Flash-Next hidden size, so it also runs on Qwen4-35B-A3B.
+
+Hardware qualification, Linux, 96 GB RTX PRO 6000 Blackwell Server Edition, Qwen4-35B-A3B
+NVFP4 artifact:
+
+- Real-artifact cases: one 1,280-token window and two 640-token windows return identical
+  words at `-2`, three blocks and `-1`; the `-1` rows equal the causal-scoring hidden rows
+  exactly. Ten neighbouring cases (chunk invariance, causal scoring and prefix independence,
+  logprobs, graph, batch, Vision, MTP, host round trip) pass.
+- Served, 39 checks on prompts of 40, 1,870 and 5,882 tokens and two image prompts: frame
+  geometry, payload order, bit-identical repeats, the four refusals, bit-identical captures
+  after a cached conversation and beside two chat requests, and an ordinary request still
+  reusing its own prefix after a capture.
+- Independent oracle: the BF16 checkpoint in Transformers (`Qwen4MoeForCausalLM` at commit
+  `08641c5b43af`), forward hooks on the embedding and every decoder layer, the frame's own
+  token ids. `-2` is bit-identical. Every tapped block matches its own reference layer better
+  than any other, stream by stream. Mean cosine falls with depth: 0.9992 after block 0, 0.995
+  after block 10, 0.963 to 0.981 after block 20, 0.915 to 0.960 after block 39, and 0.856 to
+  0.944 at `-1` (relative L2 0.04 to 0.35, and 0.31 to 0.47 at `-1`). Through the reference
+  head the two `-1` states choose the same token at 72.5 to 78.0 % of positions. A BF16 KV
+  cache moves the two long prompts by at most 0.3 points. Both sides predict the prompt's own next token equally often
+  (30.2 % reference, 30.8 % engine on the longest prompt). The taps are exact copies of the
+  activations the engine computes, so this is the distance between the NVFP4 artifact's
+  execution and a BF16-arithmetic reference, and it applies to generation as well; which
+  operand accounts for it was not separated. Image positions were not compared: the reference
+  run loads no vision tower.
+- Cost: eight residual layers of the 5,882-token prompt (771 MB) took 1.6 to 1.9 s of prefill
+  against 0.25 s for `-1` alone; of the 1,870-token prompt, 0.29 to 0.48 s against 0.07 s.
+
+The Qwen3.8-Flash-Next mixed artifact ran the real-artifact cases on the same device: both
+hidden-state cases (2,560 wide at `-1`, 10,240 per residual layer; identical words across the
+two window layouts, `-1` equal to the causal-scoring rows), causal hidden readout, chunk
+invariance, causal scoring and Vision reuse pass. It was neither served nor compared with a
+reference checkpoint.
+
+Open: a Windows GPU run, RTX 5090, the reference comparison at image positions, and a
+reference comparison for Flash-Next.

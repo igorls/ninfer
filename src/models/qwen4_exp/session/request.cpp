@@ -79,8 +79,13 @@ RequestBasePlan Session::plan_request(qwen::PreparedPrompt&& prompt,
     plan->sampling = options.sampling;
     plan->logprobs = options.logprobs;
     plan->reasoning_feature_position = options.reasoning_feature_position;
-    if (options.capture_prompt_hidden_states || !options.hidden_states_layers.empty())
-        throw std::invalid_argument("prompt hidden-state readout is not supported on Qwen4Exp");
+    if (options.capture_prompt_hidden_states) {
+        plan->hidden_layers = options.hidden_states_layers;
+        if (plan->hidden_layers.empty()) plan->hidden_layers = {kHiddenStateTapFinalNorm};
+        validate_prompt_hidden_layers(plan->hidden_layers);
+    } else if (!options.hidden_states_layers.empty()) {
+        throw std::invalid_argument("hidden_states_layers requires capture_prompt_hidden_states");
+    }
     for (auto id : plan->logprobs.candidates)
         if (id < 0 || std::uint32_t(id) >= p.definition->resources().text.public_token_count)
             throw std::invalid_argument("logprob candidate is outside vocabulary");
@@ -103,6 +108,8 @@ RequestBasePlan Session::plan_request(qwen::PreparedPrompt&& prompt,
         plan->maximum_reuse = plan->logprobs.prompt_positions.front();
     if (plan->reasoning_feature_position)
         plan->maximum_reuse = std::min(plan->maximum_reuse, *plan->reasoning_feature_position);
+    // Every prompt token is read, so no prefix may be skipped.
+    if (!plan->hidden_layers.empty()) plan->maximum_reuse = 0;
     plan->summary.publish_continuation &= options.allow_prefix_publication;
     plan->domain   = (static_cast<std::uint32_t>(p.shape.kv_storage) << 16U) |
                      (static_cast<std::uint32_t>(p.shape.linear_state_dtype) << 24U);

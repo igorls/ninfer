@@ -547,6 +547,16 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                     " is outside the model layer range [0, " + std::to_string(model_layers) + ")");
             }
         }
+        // A model whose taps differ in width states which ones one frame can carry.
+        std::visit(
+            [&](const auto& instance) {
+                if constexpr (requires {
+                                  instance->session->validate_prompt_hidden_layers(
+                                      hidden_states_layers);
+                              })
+                    instance->session->validate_prompt_hidden_layers(hidden_states_layers);
+            },
+            impl_->active);
         options.execution.allow_prefix_reuse       = false;
         options.execution.allow_prefix_publication = false;
     } else if (!hidden_states_layers.empty()) {

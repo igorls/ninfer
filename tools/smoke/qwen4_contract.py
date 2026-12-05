@@ -364,10 +364,10 @@ def cases() -> list[Case]:
             ("hidden_states",),
         ),
         Case(
-            "hidden-zero-and-last",
+            "hidden-embedding-and-block",
             "POST",
             "/v1/hidden_states",
-            {"model": MODEL, "messages": _messages(), "layers": [0, -1]},
+            {"model": MODEL, "messages": _messages(), "layers": [-2, 0]},
             200,
             ("hidden_states",),
         ),

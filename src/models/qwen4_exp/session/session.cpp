@@ -565,12 +565,56 @@ std::span<const float> Session::reasoning_features(std::uint32_t lane) const {
     const auto& s = impl_->sequences[lane];
     return s ? std::span<const float>(s->reasoning_features) : std::span<const float>{};
 }
-std::uint32_t Session::prompt_hidden_layer_count() const noexcept { return 0; }
-std::uint32_t Session::prompt_hidden_size(std::uint32_t) const { return 0; }
-std::span<const std::uint16_t> Session::prompt_hidden_rows(std::uint32_t) const { return {}; }
-std::vector<std::uint16_t> Session::take_prompt_hidden_rows(std::uint32_t) { return {}; }
-std::span<const std::uint8_t> Session::prompt_token_types(std::uint32_t) const { return {}; }
-std::span<const TokenId> Session::prompt_token_ids(std::uint32_t) const { return {}; }
+std::uint32_t Session::prompt_hidden_layer_count() const noexcept {
+    return static_cast<std::uint32_t>(impl_->definition->config().text.layers.size());
+}
+void Session::validate_prompt_hidden_layers(std::span<const std::int32_t> layers) const {
+    const auto& text = impl_->definition->config().text;
+    if (impl_->plan.context.ranks.size() != 1)
+        throw std::invalid_argument("prompt hidden-state readout requires single-device execution");
+    if (layers.size() > kMaximumHiddenStateTapLayers)
+        throw std::invalid_argument("hidden_states_layers exceeds kMaximumHiddenStateTapLayers");
+    for (const auto layer : layers) {
+        if (layer == kHiddenStateTapFinalNorm) {
+            if (layers.size() != 1)
+                throw std::invalid_argument(
+                    "hidden_states_layers entry -1 is the " + std::to_string(text.hidden) +
+                    "-wide normalized output and cannot be combined with residual-stream taps, "
+                    "which are " + std::to_string(text.residual_width()) +
+                    " wide on this architecture");
+        } else if (layer != kHiddenStateTapEmbedding &&
+                   (layer < 0 || static_cast<std::size_t>(layer) >= text.layers.size())) {
+            throw std::invalid_argument("hidden_states_layers entry is outside the model layer range");
+        }
+    }
+}
+std::uint32_t Session::prompt_hidden_size(std::uint32_t lane) const {
+    if (lane >= impl_->sequences.size()) throw std::out_of_range("readout lane is out of range");
+    const auto& s = impl_->sequences[lane];
+    return s ? s->prompt_hidden_size : 0;
+}
+std::span<const std::uint16_t> Session::prompt_hidden_rows(std::uint32_t lane) const {
+    if (lane >= impl_->sequences.size()) throw std::out_of_range("readout lane is out of range");
+    const auto& s = impl_->sequences[lane];
+    return s ? std::span<const std::uint16_t>(s->prompt_hidden_rows)
+             : std::span<const std::uint16_t>{};
+}
+std::vector<std::uint16_t> Session::take_prompt_hidden_rows(std::uint32_t lane) {
+    if (lane >= impl_->sequences.size()) throw std::out_of_range("readout lane is out of range");
+    auto& s = impl_->sequences[lane];
+    return s ? std::exchange(s->prompt_hidden_rows, {}) : std::vector<std::uint16_t>{};
+}
+std::span<const std::uint8_t> Session::prompt_token_types(std::uint32_t lane) const {
+    if (lane >= impl_->sequences.size()) throw std::out_of_range("readout lane is out of range");
+    const auto& s = impl_->sequences[lane];
+    return s ? std::span<const std::uint8_t>(s->request->prompt.token_types)
+             : std::span<const std::uint8_t>{};
+}
+std::span<const TokenId> Session::prompt_token_ids(std::uint32_t lane) const {
+    if (lane >= impl_->sequences.size()) throw std::out_of_range("readout lane is out of range");
+    const auto& s = impl_->sequences[lane];
+    return s ? std::span<const TokenId>(s->request->prompt.token_ids) : std::span<const TokenId>{};
+}
 std::optional<ExpertRouteGeometry> Session::expert_route_geometry() const noexcept {
     if (!impl_->plan.route_trace) return {};
     const auto layers = static_cast<std::uint16_t>(impl_->definition->config().text.layers.size());

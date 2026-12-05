@@ -80,6 +80,9 @@ struct ComputeFrame {
     CausalScores scores;
     std::vector<std::size_t> prompt_indices;
     bool feature_pending = false;
+    // Layer-major BF16 staging of one capturing prefill window, and its residual taps.
+    std::vector<std::uint16_t> hidden_capture;
+    std::vector<execution::HiddenTap> hidden_taps;
     std::uint32_t control_row    = 0;
     std::uint32_t control_offset = 0;
     std::optional<WorkRow> control_window;
@@ -127,6 +130,7 @@ public:
     void finish_result();
     void enqueue_round_readout();
     void enqueue_prompt_readout();
+    void bind_hidden_taps();
     void collect_readout(std::size_t row, RowResult&);
     void collect_trace();
     void score_next();
