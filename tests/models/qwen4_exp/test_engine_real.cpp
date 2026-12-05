@@ -27,8 +27,8 @@
 // Qwen4Exp (Qwen3.8-Flash-Next) execution through the public Engine on the real artifact:
 // option admission, CUDA Graph replay against eager execution, batched decode against
 // one-request decode, prefix reuse including a Host round trip of the complete continuation
-// state, catalog turnover, token logprobs, structured output, causal scoring and prefill-chunk
-// invariance.
+// state, catalog turnover, token logprobs, structured output, causal scoring, prefill-chunk
+// invariance and prompt hidden states.
 namespace {
 
 const char* g_artifact = nullptr;
@@ -936,7 +936,7 @@ bool causal_hidden_readout() {
         capture.capture_hidden_rows = true;
         const auto full             = engine.score_tokens(tokens, 1, capture);
         const auto plain            = engine.score_tokens(tokens, 1, {});
-        if (full.hidden_size != 2560 ||
+        if (!full.hidden_size ||
             full.hidden_rows.size() != (tokens.size() - 1) * full.hidden_size ||
             plain.hidden_size != 0 || !plain.hidden_rows.empty() ||
             full.target_logprobs != plain.target_logprobs) {
@@ -954,6 +954,150 @@ bool causal_hidden_readout() {
             return fail("hidden readout rows do not follow the scored-target offset");
         }
         return true;
+    });
+}
+
+// Prompt hidden states are exact copies of prefill activations. A residual tap is the stream
+// before block 0 or after a block; the final tap is the row the output head reads, which the
+// causal-scoring route publishes on its own path. Two 640-token windows must return the rows
+// of one 1,280-token window: both widths are ones prefill chunk invariance holds exact.
+bool prompt_hidden_states() {
+    static const std::vector<std::int32_t> taps{ninfer::kHiddenStateTapEmbedding, 0, 5, 11};
+    std::vector<ninfer::TokenId> tokens;
+    const auto capture = [&](ninfer::Engine& engine, std::vector<std::int32_t> layers) {
+        ninfer::RequestOptions request                 = greedy(1, false);
+        request.execution.capture_prompt_hidden_states = true;
+        request.execution.hidden_states_layers         = std::move(layers);
+        return engine.generate(engine.prepare_tokens(tokens), request);
+    };
+    const auto refused = [&](ninfer::Engine& engine, std::vector<std::int32_t> layers) {
+        try {
+            (void)capture(engine, std::move(layers));
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    const auto differing = [](const std::vector<std::uint16_t>& a,
+                              const std::vector<std::uint16_t>& b) {
+        std::size_t count = a.size() == b.size() ? 0 : std::max(a.size(), b.size());
+        for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) count += a[i] != b[i];
+        return count;
+    };
+    std::vector<std::uint16_t> final_rows, residual_rows;
+    std::size_t hidden = 0, width = 0;
+    auto options          = base_options();
+    options.prefill_chunk = 640;
+    if (!with_engine(options, [&](ninfer::Engine& engine) {
+            std::string text;
+            for (int i = 0; tokens.size() < 1280; ++i) {
+                text += "Entry " + std::to_string((i * 7919) % 10007) +
+                        ": the harbor ledger lists flour, two eggs and a pinch of salt. ";
+                if (i % 16 == 15) { tokens = engine.tokenize_text(text); }
+            }
+            tokens.resize(1280);
+            const auto plain    = engine.generate(engine.prepare_tokens(tokens), greedy(1, false));
+            const auto final    = capture(engine, {ninfer::kHiddenStateTapFinalNorm});
+            const auto residual = capture(engine, taps);
+            const auto swapped  = capture(engine, {11, 0});
+            const auto n        = tokens.size();
+            hidden              = final.prompt_hidden_size;
+            width               = residual.prompt_hidden_size;
+            if (!hidden || final.prompt_hidden_rows.size() != n * hidden || width <= hidden ||
+                width % hidden || residual.prompt_hidden_rows.size() != n * taps.size() * width ||
+                swapped.prompt_hidden_size != width ||
+                swapped.prompt_hidden_rows.size() != n * 2 * width) {
+                return fail("prompt hidden rows have the wrong geometry");
+            }
+            if (final.prompt_token_ids != tokens || residual.prompt_token_ids != tokens ||
+                residual.prompt_token_types != std::vector<std::uint8_t>(n, 0)) {
+                return fail("prompt hidden rows do not carry the prompt's tokens");
+            }
+            if (final.generated_token_ids != plain.generated_token_ids ||
+                residual.generated_token_ids != plain.generated_token_ids) {
+                return fail("hidden capture changes the sampled token");
+            }
+            const auto row = [&](const ninfer::GenerationResult& result, std::size_t layers,
+                                 std::size_t token, std::size_t slot) {
+                return result.prompt_hidden_rows.begin() +
+                       static_cast<std::ptrdiff_t>((token * layers + slot) * width);
+            };
+            const auto same = [&](auto a, auto b, std::size_t count) {
+                return std::equal(a, a + static_cast<std::ptrdiff_t>(count), b);
+            };
+            std::map<ninfer::TokenId, std::size_t> first_position;
+            for (std::size_t t = 0; t < n; ++t) {
+                const auto embedding = row(residual, taps.size(), t, 0);
+                for (std::size_t stream = 1; stream < width / hidden; ++stream) {
+                    if (!same(embedding, embedding + static_cast<std::ptrdiff_t>(stream * hidden),
+                              hidden)) {
+                        return fail("the stream before block 0 is not the repeated embedding");
+                    }
+                }
+                const auto [seen, inserted] = first_position.emplace(tokens[t], t);
+                if (!inserted &&
+                    !same(embedding, row(residual, taps.size(), seen->second, 0), width)) {
+                    return fail("one token id has two embedding rows");
+                }
+                for (std::size_t a = 0; a < taps.size(); ++a) {
+                    for (std::size_t b = a + 1; b < taps.size(); ++b) {
+                        if (same(row(residual, taps.size(), t, a), row(residual, taps.size(), t, b),
+                                 width)) {
+                            return fail("two different taps returned one row");
+                        }
+                    }
+                }
+                if (!same(row(swapped, 2, t, 0), row(residual, taps.size(), t, 3), width) ||
+                    !same(row(swapped, 2, t, 1), row(residual, taps.size(), t, 1), width)) {
+                    return fail("hidden rows do not follow the requested layer order");
+                }
+            }
+            for (const auto& [id, position] : first_position) {
+                if (position && id != tokens[0] &&
+                    same(row(residual, taps.size(), position, 0), row(residual, taps.size(), 0, 0),
+                         width)) {
+                    return fail("two token ids share one embedding row");
+                }
+            }
+            if (!refused(engine, {0, ninfer::kHiddenStateTapFinalNorm}) ||
+                !refused(engine, {1 << 20}) || !refused(engine, {0, 1, 2, 3, 4, 5, 6, 7, 8})) {
+                return fail("an unsupported hidden-state layer list was accepted");
+            }
+            final_rows    = final.prompt_hidden_rows;
+            residual_rows = residual.prompt_hidden_rows;
+            std::cout << "prompt hidden states: tokens=" << n << " hidden=" << hidden
+                      << " residual width=" << width << " distinct ids=" << first_position.size()
+                      << '\n';
+            return true;
+        })) {
+        return false;
+    }
+    options.prefill_chunk = 2048;
+    if (!with_engine(options, [&](ninfer::Engine& engine) {
+            const auto final    = differing(
+                capture(engine, {ninfer::kHiddenStateTapFinalNorm}).prompt_hidden_rows, final_rows);
+            const auto residual = differing(capture(engine, taps).prompt_hidden_rows, residual_rows);
+            std::cout << "one 1280-token window vs two 640-token windows: " << final << " of "
+                      << final_rows.size() << " final and " << residual << " of "
+                      << residual_rows.size() << " residual words differ\n";
+            return !final && !residual ? true
+                                       : fail("hidden rows depend on the prefill window");
+        })) {
+        return false;
+    }
+    options.purpose       = ninfer::EnginePurpose::CausalScoring;
+    options.prefill_chunk = 640;
+    return with_engine(options, [&](ninfer::Engine& engine) {
+        ninfer::CausalScoreReadout readout;
+        readout.capture_hidden_rows = true;
+        const auto scored           = engine.score_tokens(tokens, 1, readout);
+        if (scored.hidden_size != hidden ||
+            scored.hidden_rows.size() != (tokens.size() - 1) * hidden) {
+            return fail("causal hidden rows have the wrong geometry");
+        }
+        final_rows.resize(scored.hidden_rows.size());
+        const auto count = differing(scored.hidden_rows, final_rows);
+        std::cout << "final tap vs causal-scoring hidden rows: " << count << " of "
+                  << final_rows.size() << " words differ\n";
+        return !count ? true : fail("the final tap is not the row the output head reads");
     });
 }
 
@@ -1021,6 +1165,58 @@ bool video_color_sequence(ninfer::Engine& engine) {
     const auto memory = published_memory(engine);
     return memory.vision && memory.vision->output_active_bytes == 0 &&
            memory.workspace.required_peak_bytes <= memory.allocations.workspace_device_bytes;
+}
+
+// An image position's row before block 0 is the vision feature written there, so a red and a
+// blue fixture share every text row and no image row. Block 0 is causal: rows ahead of the
+// image cannot change with it.
+bool vision_hidden_states() {
+    auto options          = base_options();
+    options.enable_vision = true;
+    return with_engine(options, [&](ninfer::Engine& engine) {
+        const auto capture = [&](bool blue) {
+            auto input = user_prompt("Name the dominant color in this image.");
+            input.messages.front().parts.insert(input.messages.front().parts.begin(),
+                                                image_part(blue));
+            auto request                                   = greedy(1, false);
+            request.execution.capture_prompt_hidden_states = true;
+            request.execution.hidden_states_layers = {ninfer::kHiddenStateTapEmbedding, 0};
+            return engine.generate(engine.prepare(input), request);
+        };
+        const auto red = capture(false), blue = capture(true);
+        const auto n     = red.prompt_token_ids.size();
+        const auto width = static_cast<std::size_t>(red.prompt_hidden_size);
+        const auto& types = red.prompt_token_types;
+        const auto images = static_cast<std::size_t>(
+            std::count_if(types.begin(), types.end(), [](std::uint8_t type) { return type != 0; }));
+        if (!width || !images || images == n || types.size() != n ||
+            red.prompt_hidden_rows.size() != n * 2 * width ||
+            blue.prompt_hidden_rows.size() != red.prompt_hidden_rows.size() ||
+            blue.prompt_token_ids != red.prompt_token_ids || blue.prompt_token_types != types) {
+            return fail("image prompt hidden rows have the wrong geometry");
+        }
+        const auto same = [&](std::size_t token, std::size_t slot) {
+            const auto offset = static_cast<std::ptrdiff_t>((token * 2 + slot) * width);
+            return std::equal(red.prompt_hidden_rows.begin() + offset,
+                              red.prompt_hidden_rows.begin() + offset +
+                                  static_cast<std::ptrdiff_t>(width),
+                              blue.prompt_hidden_rows.begin() + offset);
+        };
+        bool before_image = true;
+        for (std::size_t t = 0; t < n; ++t) {
+            const bool image = types[t] != 0;
+            before_image     = before_image && !image;
+            if (same(t, 0) == image) {
+                return fail("rows before block 0 do not follow the image at image positions only");
+            }
+            if (before_image ? !same(t, 1) : image && same(t, 1)) {
+                return fail("block 0 rows do not follow the image causally");
+            }
+        }
+        std::cout << "vision hidden states: tokens=" << n << " image positions=" << images
+                  << " width=" << width << '\n';
+        return true;
+    });
 }
 
 bool vision_generation_and_reuse() {
@@ -1592,7 +1788,9 @@ int main() {
             {"causal prefix independence", causal_prefix_independence},
             {"prefill chunk invariance", prefill_chunk_invariance},
             {"causal hidden readout", causal_hidden_readout},
+            {"prompt hidden states", prompt_hidden_states},
             {"vision generation and reuse", vision_generation_and_reuse},
+            {"vision hidden states", vision_hidden_states},
             {"mtp generation and reuse", mtp_generation_and_reuse},
             {"mtp graphs and ragged batches", mtp_graphs_and_ragged_batches},
             {"mtp batch target parity", mtp_batch_target_parity},

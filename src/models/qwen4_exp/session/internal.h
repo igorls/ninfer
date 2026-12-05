@@ -43,6 +43,8 @@ struct RequestPlan {
     ResolvedSamplingParameters sampling;
     TokenLogprobOptions logprobs;
     std::optional<std::uint32_t> reasoning_feature_position;
+    // Requested hidden taps in output order; empty requests no capture.
+    std::vector<std::int32_t> hidden_layers;
     std::uint32_t maximum_reuse = std::numeric_limits<std::uint32_t>::max();
     bool reuse = true;
 
@@ -86,6 +88,9 @@ struct CaptureReservation {
 struct Sequence {
     std::vector<TokenLogprobs> round_logprobs, prompt_logprobs;
     std::vector<float> reasoning_features;
+    // Token-major BF16 [captured prompt tokens, hidden taps, prompt_hidden_size].
+    std::uint32_t prompt_hidden_size = 0;
+    std::vector<std::uint16_t> prompt_hidden_rows;
     std::uint64_t id = 0, epoch = 1;
     std::uint32_t lane               = 0;
     std::uint64_t binding_generation = 0;

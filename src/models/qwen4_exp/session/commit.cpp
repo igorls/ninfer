@@ -39,6 +39,20 @@ void SessionImpl::finish_result(ComputeResult result) {
         s.prompt_logprobs.insert(s.prompt_logprobs.end(), row.prompt_logprobs.begin(),
                                  row.prompt_logprobs.end());
         if (!row.reasoning_features.empty()) s.reasoning_features = row.reasoning_features;
+        if (prefill && !s.request->hidden_layers.empty() && row.processed) {
+            // A window that runs again after a discard starts at or before the captured
+            // frontier; its rows replace the ones it recomputes.
+            const auto stride = s.request->hidden_layers.size() * row.prompt_hidden_size;
+            const auto begin  = std::size_t(tx.rows[b].main_frontier) * stride;
+            if (!stride || row.prompt_hidden_rows.size() != row.processed * stride ||
+                (!s.prompt_hidden_rows.empty() && s.prompt_hidden_size != row.prompt_hidden_size) ||
+                begin > s.prompt_hidden_rows.size())
+                throw std::logic_error("Qwen4Exp prefill omitted licensed hidden rows");
+            s.prompt_hidden_size = row.prompt_hidden_size;
+            s.prompt_hidden_rows.resize(begin);
+            s.prompt_hidden_rows.insert(s.prompt_hidden_rows.end(), row.prompt_hidden_rows.begin(),
+                                        row.prompt_hidden_rows.end());
+        }
         if (prefill) {
             const auto& work = tx.rows[b];
             const auto end   = work.main_frontier + row.processed;

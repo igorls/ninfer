@@ -53,11 +53,12 @@ runtime::PrefillCandidateInfo Session::prefill_candidate(SequenceHandle handle) 
     const auto prompt  = s.request->summary.prompt_tokens;
     const auto end     = p.unit_end(s, ExecutionUnitKind::Prefill, 0);
     const bool capture = s.capture && s.captures[s.next_capture].frontier == begin;
-    // Fork readouts (prompt logprobs, reasoning feature, generated-token logprobs) run alone
+    // Fork readouts (prompt logprobs, reasoning feature, hidden taps, generated-token logprobs) run alone
     // through the unpacked prefill route that collects them.
     const bool readouts = s.request->logprobs.enabled ||
                           !s.request->logprobs.prompt_positions.empty() ||
-                          s.request->reasoning_feature_position.has_value();
+                          s.request->reasoning_feature_position.has_value() ||
+                          !s.request->hidden_layers.empty();
     const bool exclusive =
         readouts ||
         (s.request->vision && begin < end &&
@@ -137,9 +138,10 @@ Session::start_prefill(std::span<const SequenceHandle> members,
                 forward.prefetch = prefetch(p, s, end, s.request->summary.prompt_tokens);
             // Fork prompt readouts; readout-bearing requests are exclusive, so at most one.
             if (!s.request->logprobs.prompt_positions.empty() ||
-                s.request->reasoning_feature_position) {
-                auto& readout   = forward.readout.emplace();
-                readout.options = s.request->logprobs;
+                s.request->reasoning_feature_position || !s.request->hidden_layers.empty()) {
+                auto& readout         = forward.readout.emplace();
+                readout.hidden_layers = s.request->hidden_layers;
+                readout.options       = s.request->logprobs;
                 readout.options.prompt_positions.clear();
                 for (auto position : s.request->logprobs.prompt_positions) {
                     if (position < begin || position >= end) continue;

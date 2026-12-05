@@ -10,8 +10,20 @@
 #include "models/common/moe/schedule.h"
 #include "models/qwen4_exp/execution/route_trace.h"
 #include "models/common/parallel_execution.h"
+#include "core/memory.h"
+#include "ninfer/types.h"
+
+#include <span>
 
 namespace ninfer::models::qwen4_exp::execution {
+
+// One residual-stream readout of a sequence window: the stream before block 0
+// (kHiddenStateTapEmbedding) or after block `layer`. The Host destination holds the BF16
+// [hidden, streams, tokens] stream of the whole window.
+struct HiddenTap {
+    std::int32_t layer = 0;
+    MemorySpan destination;
+};
 
 struct TextExecution {
     MemoryArena& workspace;
@@ -23,6 +35,8 @@ struct TextExecution {
     ParallelExecution* parallel = nullptr;
     // A preceding producer may use the same communicator on its own stream.
     const CudaCompletionEvent* first_collective_ready = nullptr;
+    // Borrowed for the run; only an unpartitioned single-sequence window may carry taps.
+    std::span<const HiddenTap> hidden_taps = {};
 };
 
 // Activations stay live across the Host PLE handoff. All borrowed views follow the Program's
@@ -47,6 +61,7 @@ public:
 
 private:
     void mix(const HcParameters&);
+    void tap_residual(std::int32_t layer);
     [[nodiscard]] Tensor reduce_output();
     const Parameters& parameters_;
     TextExecution execution_;

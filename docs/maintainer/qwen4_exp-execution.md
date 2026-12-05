@@ -157,6 +157,23 @@ Offload 路径由公共 `models/common/moe` 按实际 M 选择策略：
 阈值由计算策略和启动 CPU 团队规模解析，prefill/decode/verify 名称不参与分派。
 容量、上传、lease、CPU/GPU 交接和分段图的公共合同见 [Expert cache](expert-weight-cache.md)。
 
+### 3.4 Prompt hidden 读出（fork）
+
+`/v1/hidden_states` 在顺序 Prefill 窗口上读取 Main 残差流。`TextRun` 借用一组
+`HiddenTap`：`stem` 在 `hc_expand_norm` 之后读取 block 0 之前的流
+（`kHiddenStateTapEmbedding`，每个 stream 都是输入 embedding 或 Vision 特征），
+`combine(i)` 之后读取 block i 的输出。PLE 层在自身开始时才加入 embedding，所以
+`combine(ple.layer - 1)` 之后的流仍是该 block 自己的输出。两者分别对应参考实现中按
+stream 重复的输入 embedding 与第 i 个 decoder layer 的输出，是 `[hidden, streams, T]`
+BF16 words 的原样复制，每 token 宽度为 `residual_width()`。`kHiddenStateTapFinalNorm` 由 RankProgram 在
+`finish` 之后从 `sample` 读取，即 output head 读取的行（`last_hidden_state`），宽度为
+`hidden`；一次请求只有一个行宽，因此它只能单独请求。
+
+目标是请求拥有的 pageable Host 行，复制同步等待 compute stream；该读出不占用启动时的
+pinned 或 Device 容量。带 tap 的请求独占执行，走非 packed 的顺序路径，不复用也不发布
+前缀。Replay 不读取：已提交窗口的行随 Sequence 保留，重新执行的窗口按其起始前沿覆盖
+旧行。只支持单 rank、未分区的序列窗口；Session 在接纳前拒绝其他形状。
+
 ## 4. PLE 准备、传输与消费
 
 ### 4.1 磁盘表和读取服务

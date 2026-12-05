@@ -506,8 +506,24 @@ both is an error, and sending neither reads the final normalized state.
 | `-1` | the output of the final normalization |
 | `-2` | the input embeddings, before the first block |
 
-The request reads the prompt cache without writing to it. `prompt tokens x layers` may not
-exceed 262,144.
+On the Qwen4 architecture (Qwen4-35B-A3B and Qwen3.8-Flash-Next) the residual stream is several
+parallel streams, so a residual tap returns all of them: `hidden_size` in the header is the
+stream count times the model's hidden size (4 x 2,048 = 8,192 for Qwen4-35B-A3B), and each
+token's row holds the streams one after another.
+
+| Layer on Qwen4 | Hidden state | Values per token |
+|---|---|---:|
+| `0` to `N-1` | the streams after that block: the output of that decoder layer in the reference implementation | streams x hidden size |
+| `-2` | the streams before the first block: every stream holds the input embedding, or the vision feature at an image position | streams x hidden size |
+| `-1` | the mixed and normalized output that the output head reads (`last_hidden_state`) | hidden size |
+
+One response has one `hidden_size`, so on Qwen4 `-1` cannot be combined with other layers; such
+a request is refused with status 400.
+
+The request runs its own prefill: it neither reuses a cached prefix nor writes one.
+`prompt tokens x layers` may not exceed 262,144. A Qwen4 residual layer is four times as wide
+as the final output, so the same token and layer count returns four times the bytes (16,384
+per token and layer on Qwen4-35B-A3B).
 
 The response is `application/octet-stream` in three parts:
 
@@ -522,7 +538,7 @@ The response is `application/octet-stream` in three parts:
 | `seq_len` | prompt tokens, after the chat template and image expansion |
 | `num_layers`, `layers` | how many layers, and which, in payload order |
 | `layer` | the block index when one non-negative `layer` was asked for, else `null` |
-| `hidden_size` | values per token per layer |
+| `hidden_size` | values per token per layer; on Qwen4 see the table above |
 | `dtype` | `"bf16"` |
 | `token_ids` | the prompt's token ids |
 | `token_types` | per token: `0` for text, `1` for an image position |

@@ -365,6 +365,7 @@ void RankProgramImpl::prepare_main() {
     }
     if (!f.sequence) gpu_timer.begin_target();
     const auto records = f.sequence ? Resources::MainRecords{} : resources.main_records(t, batch);
+    bind_hidden_taps();
     const execution::TextExecution execution{resources.workspace,
                                              *resources.states,
                                              *resources.main,
@@ -374,7 +375,8 @@ void RankProgramImpl::prepare_main() {
                                              records.ple,
                                              route_trace ? &*route_trace : nullptr,
                                              parallel ? &*parallel : nullptr,
-                                             parallel && !host_ple ? &ple_ready : nullptr};
+                                             parallel && !host_ple ? &ple_ready : nullptr,
+                                             f.hidden_taps};
     execution::StateUpdate update = execution::StepUpdate{};
     if (f.verify)
         update.emplace<execution::VerifyRecords>(resources.replay(t).records);

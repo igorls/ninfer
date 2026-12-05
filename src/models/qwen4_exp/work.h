@@ -18,6 +18,7 @@
 #include <memory>
 #include <map>
 #include <optional>
+#include <span>
 #include <variant>
 #include <vector>
 
@@ -57,7 +58,16 @@ struct PromptReadout {
     TokenLogprobOptions options;
     std::vector<TokenId> next_ids;
     std::optional<std::uint32_t> feature_position;
+    // Hidden taps in output order: a block index, kHiddenStateTapEmbedding for the residual
+    // stream before block 0, or kHiddenStateTapFinalNorm alone. Empty requests no capture.
+    std::vector<std::int32_t> hidden_layers;
 };
+
+// The final normalized output is one hidden row wide and is read alone; every other tap reads
+// the residual stream, which is hidden x streams wide.
+[[nodiscard]] inline bool final_hidden_tap(std::span<const std::int32_t> layers) noexcept {
+    return layers.size() == 1 && layers.front() == kHiddenStateTapFinalNorm;
+}
 
 struct PlePrefetch {
     runtime::ExecutionMember member;
@@ -123,6 +133,9 @@ struct RowResult {
     std::uint32_t dead_positions = 0;
     std::vector<TokenLogprobs> logprobs, prompt_logprobs;
     std::vector<float> reasoning_features;
+    // Token-major BF16 [processed, hidden taps, prompt_hidden_size] of a capturing prefill.
+    std::uint32_t prompt_hidden_size = 0;
+    std::vector<std::uint16_t> prompt_hidden_rows;
     std::vector<float> draft_confidences;
     std::optional<float> target_top1_probability;
 };

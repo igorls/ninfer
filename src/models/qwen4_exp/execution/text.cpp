@@ -27,8 +27,21 @@ TextRun::TextRun(const Parameters& p, TextExecution execution, BatchView batch, 
         throw std::invalid_argument("invalid Qwen4Exp sequence/step window");
     if (partition_.split() && !execution_.parallel)
         throw std::invalid_argument("Qwen4Exp sequence partition requires its parallel group");
+    if (!execution_.hidden_taps.empty() &&
+        (!std::holds_alternative<SequenceState>(update) || partition_.split()))
+        throw std::invalid_argument("Qwen4Exp hidden taps require one unpartitioned sequence");
     partition_.clear_padding(roots_.exchange_input, 1, cuda_);
     partition_.clear_padding(roots_.exchange_output, 1, cuda_);
+}
+
+void TextRun::tap_residual(std::int32_t layer) {
+    for (const auto& tap : execution_.hidden_taps) {
+        if (tap.layer != layer) continue;
+        // The next block overwrites the stream and the destination is pageable request
+        // storage, so this readout waits for its copy.
+        copy_bytes(tap.destination,
+                   {roots_.residual.data, roots_.residual.bytes(), cuda_.device()}, cuda_);
+    }
 }
 
 void TextRun::mix(const HcParameters& p) {
@@ -60,6 +73,7 @@ void TextRun::stem(std::optional<models::vision::EmbeddingView> visual) {
     ops::hc_expand_norm(roots_.input, p.layers.front().attention_hc.norm,
                         parameters_.profile->config.text.norm_epsilon, roots_.residual,
                         roots_.normalized, cuda_);
+    tap_residual(kHiddenStateTapEmbedding);
 }
 
 bool TextRun::advance_layer(std::uint32_t i) {
@@ -162,6 +176,8 @@ void TextRun::combine(std::uint32_t i) {
         ops::hc_combine_norm(roots_.residual, output, roots_.injection, norm, config.norm_epsilon,
                              roots_.residual, roots_.normalized, cuda_);
     }
+    // The PLE layer adds its embedding when it starts, so this is the block's own output.
+    tap_residual(static_cast<std::int32_t>(i));
 }
 
 void TextRun::consume_ple(const Tensor& embedding) {
