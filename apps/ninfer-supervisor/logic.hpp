@@ -197,6 +197,8 @@ struct ThroughputSample {
     std::int64_t t_ms     = 0;
     double decode_tok_s   = 0;
     double prefill_tok_s  = 0;
+    // The engine's report interval: the window both rates above are averaged over.
+    double interval_s     = 0;
     int running           = 0;
 };
 

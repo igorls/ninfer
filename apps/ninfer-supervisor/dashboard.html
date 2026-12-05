@@ -1103,8 +1103,8 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
 
 <div class="live-band" aria-label="Live engine readings">
   <span class="band-item"><span class="band-label">Memory</span><b id="band-mem">—</b><span class="band-bar"><span id="band-mem-bar"></span></span><span id="band-free" class="band-sub">—</span></span>
-  <span class="band-item"><span class="band-label">Generating</span><b id="band-gen">—</b></span>
-  <span class="band-item"><span class="band-label">Reading</span><b id="band-read">—</b></span>
+  <span class="band-item" title="Output tokens per second in the engine's last throughput report, all running requests together. A reply's own average is in Chat's Reply inspector."><span class="band-label">Generating</span><b id="band-gen">—</b><span id="band-window" class="band-sub"></span></span>
+  <span class="band-item" title="Prompt tokens per second in the engine's last throughput report, all running requests together."><span class="band-label">Reading</span><b id="band-read">—</b></span>
   <span class="band-item"><span class="band-label">Running</span><b id="band-run">—</b></span>
   <a class="prompt band-return" href="#overview">Monitor</a>
 </div>
@@ -2734,8 +2734,9 @@ window.NInferMarkdown = (() => {
     "worker-src data: blob:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'";
   // Runs first in the previewed page. An opaque origin has no storage, so pages that keep a score
   // in localStorage would stop at their first line: they get a store that lasts until the preview
-  // closes. Script errors and alert() text go to the dashboard, which shows them under the page,
-  // and so does an Escape the page did not use. The messages carry text only.
+  // closes. Script errors, alert() text and the addresses the policy refused go to the dashboard,
+  // which shows them under the page, and so does an Escape the page did not use. The messages
+  // carry text only.
   const PREVIEW_RUNTIME = `(function(){
 function tell(type,text){try{parent.postMessage({ninferPreview:1,type:type,text:String(text==null?'':text).slice(0,300)},'*')}catch(_){}}
 function store(){var m={};var s={getItem:function(k){k=String(k);return Object.prototype.hasOwnProperty.call(m,k)?m[k]:null},setItem:function(k,v){m[String(k)]=String(v)},removeItem:function(k){delete m[String(k)]},clear:function(){m={}},key:function(i){var k=Object.keys(m)[i];return k==null?null:k}};Object.defineProperty(s,'length',{get:function(){return Object.keys(m).length}});return s}
@@ -2743,6 +2744,8 @@ function store(){var m={};var s={getItem:function(k){k=String(k);return Object.p
 try{document.cookie}catch(_){try{Object.defineProperty(document,'cookie',{get:function(){return ''},set:function(){},configurable:true})}catch(_){}}
 window.addEventListener('error',function(e){if(e&&e.message)tell('error',e.message)});
 window.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;tell('error',r&&r.message?r.message:r)});
+var blocked=0;
+window.addEventListener('securitypolicyviolation',function(e){var u=e&&e.blockedURI;if(/^(?:https?|wss?):/i.test(u)&&blocked++<16)tell('blocked',u)});
 window.alert=function(t){tell('alert',t)};
 window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPrevented)tell('escape','')});
 })();`;
@@ -2794,16 +2797,30 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
   const localUrl = u => !!u && !/^(?:[a-z][\w+.-]*:|\/\/|#)/i.test(u.trim());
   const remoteUrl = u => /^(?:https?:)?\/\//i.test(String(u || '').trim());
   const urlFile = u => u.trim().split(/[?#]/)[0].split('/').pop().toLowerCase();
-  // Addresses the page would load from the network, which its policy blocks. Tag and address
-  // patterns are bounded, so text full of unclosed tags is still scanned in linear time.
+  // Addresses the page would load from the network, which its policy blocks: tag attributes,
+  // style sheet addresses, and the import maps and module imports of its inline scripts. Tag,
+  // address and script patterns are bounded and a script's text is passed over once, so text full
+  // of unclosed tags is still scanned in linear time.
   function remoteLoads(text) {
     const found = [], add = u => { u = String(u || '').trim(); if (remoteUrl(u) && !found.includes(u) && found.length < 8) found.push(u); };
     const tagRe = /<(script|link|img|iframe|audio|video|source|embed|object|input|track)\b[^>]{0,4096}>/gi;
+    const mapRe = /"((?:https?:)?\/\/[^"\s]{1,2048})"/g;
+    const importRe = /(?:\bimport|\bfrom)\s*\(?\s*["']((?:https?:)?\/\/[^"'\s]{1,2048})["']/g;
     let m;
     while ((m = tagRe.exec(text))) {
-      const a = tagAttrs(m[0]);
-      if (m[1].toLowerCase() === 'link' && !/stylesheet|preload|icon|manifest/i.test(a.rel || '')) continue;
+      const a = tagAttrs(m[0]), tag = m[1].toLowerCase();
+      if (tag === 'link' && !/stylesheet|preload|icon|manifest/i.test(a.rel || '')) continue;
       for (const k of ['src', 'href', 'data', 'poster']) if (a[k]) add(a[k]);
+      if (tag !== 'script' || a.src) continue;
+      // An inline script runs to its closing tag. An import map lists addresses as strings; a
+      // module names them in its import statements and import() calls.
+      const rest = text.slice(tagRe.lastIndex, tagRe.lastIndex + 262144), end = rest.search(/<\/script/i);
+      const body = end < 0 ? rest : rest.slice(0, end);
+      const re = /^importmap$/i.test((a.type || '').trim()) ? mapRe : importRe;
+      re.lastIndex = 0;
+      let s;
+      while ((s = re.exec(body))) add(s[1]);
+      tagRe.lastIndex += body.length;
     }
     const cssRe = /url\(\s*["']?([^"')\s]{1,2048})|@import\s+(?:url\(\s*)?["']([^"']{1,2048})/gi;
     while ((m = cssRe.exec(text))) add(m[1] || m[2]);
@@ -4282,6 +4299,9 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     countTo($('thr-decode'), haveThr ? thrTotal : NaN, perSecond);
     countTo($('thr-prefill'), readTotal, perSecond);
     countTo($('band-gen'), haveThr ? thrTotal : NaN, perSecond);
+    // The engine's report interval, so the reading says which window it covers.
+    const win = reqs.throughput_window_s;
+    $('band-window').textContent = haveThr && win > 0 ? `last ${+win.toFixed(win < 10 ? 1 : 0)} s` : '';
     countTo($('band-read'), readTotal, perSecond);
     renderClients(reqs);
     const running = reqs.running_requests || 0;
@@ -5808,9 +5828,9 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     const notes = [];
     if (doc.inlined.length) notes.push(`Uses ${doc.inlined.join(', ')} from this reply.`);
     if (doc.missing.length) notes.push(`Not found in this reply: ${doc.missing.join(', ')}.`);
+    // Hosts the page names in its text. The page reports the ones its policy refuses as it runs.
     const hosts = [...new Set(doc.blocked.map(chatHost))];
-    if (hosts.length) notes.push(`Not loaded, because previews use no network: ${hosts.join(', ')}.`);
-    block._pv = {notes, errors: [], said: ''};
+    block._pv = {notes, hosts, errors: [], said: ''};
     const frame = document.createElement('iframe');
     frame.className = 'md-preview-frame';
     frame.setAttribute('sandbox', 'allow-scripts');
@@ -5842,7 +5862,8 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
   function chatPreviewNote(block) {
     const note = block.querySelector('.md-preview-note'), pv = block._pv;
     if (!note || !pv) return;
-    const parts = pv.notes.map(t => document.createTextNode(t + ' '));
+    const notes = pv.hosts.length ? pv.notes.concat(`Not loaded, because previews use no network: ${pv.hosts.join(', ')}.`) : pv.notes;
+    const parts = notes.map(t => document.createTextNode(t + ' '));
     if (pv.errors.length) {
       const e = document.createElement('span');
       e.className = 'pv-error';
@@ -5862,6 +5883,11 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     if (d.type === 'escape') { if (block.classList.contains('preview-expanded')) chatPreviewExpand(block, false); return; }
     if (d.type === 'error') { if (block._pv.errors.length < 99) block._pv.errors.push(text); }
     else if (d.type === 'alert') block._pv.said = text;
+    else if (d.type === 'blocked') {
+      const host = chatHost(text);
+      if (!host || block._pv.hosts.includes(host) || block._pv.hosts.length >= 8) return;
+      block._pv.hosts.push(host);
+    }
     else return;
     chatPreviewNote(block);
   });
@@ -5906,7 +5932,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     const items = [];
     const add = (val, unit, title, cls) => items.push(`<span${title ? ` title="${esc(title)}"` : ''}><span class="vital-v${cls ? ' ' + cls : ''}">${esc(val)}</span>${unit ? ' ' + esc(unit) : ''}</span>`);
     const t = st.timings || {}, u = st.usage || {};
-    if (Number.isFinite(t.predicted_per_second) && t.predicted_n > 1) add(rate(t.predicted_per_second), 'tok/s', 'Generation rate', 'green');
+    if (Number.isFinite(t.predicted_per_second) && t.predicted_n > 1) add(rate(t.predicted_per_second), 'tok/s average', "This reply's output tokens per second since its first token", 'green');
     if (Number.isFinite(st.ttft)) {
       const pRead = Number.isFinite(t.prompt_ms) ? ` · engine prompt read ${duration(t.prompt_ms)}` : '';
       add(duration(st.ttft), st.whole ? 'whole answer' : 'to first token', (st.whole ? 'Browser wall time to complete answer' : 'Browser wall time to first token') + pRead);
@@ -5937,7 +5963,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     }
     const t = st.timings || {}, u = st.usage || {};
     if (Number.isFinite(t.prompt_ms)) add('Prompt read', duration(t.prompt_ms), 'Engine time from admission to the first output token');
-    if (Number.isFinite(t.predicted_per_second) && t.predicted_n > 1) add('Generating', rate(t.predicted_per_second) + ' tok/s');
+    if (Number.isFinite(t.predicted_per_second) && t.predicted_n > 1) add('Average speed', rate(t.predicted_per_second) + ' tok/s', "This reply's output tokens per second since its first token, as the engine reports it. The bar at the top shows the engine's last few seconds instead.");
     const out = u.completion_tokens != null ? u.completion_tokens : t.predicted_n;
     if (out != null) {
       const reasoning = (u.completion_tokens_details || {}).reasoning_tokens;
@@ -6066,7 +6092,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     metaEl.textContent = `${isLatest ? 'Latest · ' : ''}Turn ${pos} of ${replies.length} · ${chatTime(m.time)}`;
     const parts = [];
     if (CHAT_LIVE.has(m.state)) {
-      const liveRate = m.state === 'generating' && Number.isFinite(st.liveRate) ? ` · <span class="vital-v green">${esc(rate(st.liveRate))}</span> tok/s` : '';
+      const liveRate = m.state === 'generating' && Number.isFinite(st.liveRate) ? ` · <span class="vital-v green">${esc(rate(st.liveRate))}</span> tok/s average` : '';
       parts.push(`<p class="cdu-small"><span class="green">${esc(CHAT_STATES[m.state] || 'Working…')}</span>${liveRate}</p>`);
     } else if (m.error) {
       parts.push(`<p class="cdu-small red">${esc(m.error)}</p>`);
@@ -6090,7 +6116,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
       label = `Thinking · ${chatSeconds(Date.now() - (st.thinkStart || m.time))}${n ? ` · ${Number(n).toLocaleString()} tokens` : ''}`;
     }
     v.state.textContent = label;
-    v.rate.textContent = m.state === 'generating' && Number.isFinite(st.liveRate) ? rate(st.liveRate) + ' tok/s' : '';
+    v.rate.textContent = m.state === 'generating' && Number.isFinite(st.liveRate) ? rate(st.liveRate) + ' tok/s average' : '';
     // A closed reasoning box shows the line the model is on while it thinks.
     let peek = '';
     if (m.state === 'thinking' && !v.det.open) {

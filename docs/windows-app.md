@@ -123,7 +123,10 @@ same moment. In a wide window the gaps between the Monitor displays can be dragg
 the arrow keys, to give memory, rates or the calling apps more room; double-click or Enter restores
 the default split, and the split is kept in the browser. Readings travel briefly to each new value
 instead of jumping; with Windows animation effects turned off they change at once. Chat, Connect,
-API and Diagnose keep a one-line memory and rate band in view.
+API and Diagnose keep a one-line memory and rate band in view. Its rates come from the engine's
+latest throughput report and cover all running requests together over that report's interval
+(5 s by default, shown beside the figure); a reply's own average since its first token is in
+Chat's **Reply inspector**, so the two differ while the model's speed changes.
 
 **Chat**, **Connect**, **API** and **Diagnose** (findings, engine log, engine data, acceleration,
 expert use) each fill the page below the engine line. **Settings** is one page holding every setting, in
@@ -140,8 +143,8 @@ The display-mode button switches between **Auto**, which follows the Windows app
 
 **Chat** talks to the served model across a full-width two-pane workspace: the conversation on the
 left and a permanent **Reply inspector** + **Parameters** sidebar on the right (which collapses behind
-the **Parameters** button in narrow windows). Each reply shows a compact vitals strip with its generation
-rate, first-token or whole-response time, output token count, prompt-cache reuse, speculative-draft
+the **Parameters** button in narrow windows). Each reply shows a compact vitals strip with its average
+generation rate since its first token, first-token or whole-response time, output token count, prompt-cache reuse, speculative-draft
 acceptance, token confidence and any non-normal finish status, alongside **Inspect** (which selects
 that turn in the **Reply inspector** to show its full telemetry breakdown and the **Sent** line with
 the exact parameters the request set) and the reply's actions (**Copy**, **Token view**,
@@ -162,7 +165,9 @@ network, so the page cannot reach the dashboard, its storage, the Supervisor or 
 cannot submit forms, open windows or navigate the dashboard. Style sheets and scripts the page links
 by a relative name come from the reply's other code blocks (matched by the file name in the block's
 first-line comment or the text just before it, otherwise in order); the line under the preview names
-them and any network address it did not load. A page that keeps values in `localStorage` or
+them and the hosts the page could not load from: the ones its tags, style sheets, import maps and
+module imports name, and any other the policy refuses while the page runs. A page whose library
+comes from the network still does not run; that line names the host it needed. A page that keeps values in `localStorage` or
 `sessionStorage` gets a store of its own that lasts until the preview closes or reloads. The same
 line shows the first error that stopped the page's script and the text of its last `alert()`.
 **Reload** runs the page again, **Expand** fills the window (**Esc** or **Collapse** returns, also

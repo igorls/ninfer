@@ -186,6 +186,15 @@ assert.ok(!page.html.includes('src="game.js"') && page.html.includes('<script sr
 assert.deepStrictEqual(page.inlined, ['style.css', 'game.js']);
 assert.deepStrictEqual(page.missing, []);
 assert.deepStrictEqual(page.blocked, ['https://cdn.example/lib.js']);
+// A page that takes a library through an import map or a module import names its addresses in
+// script text, not in a tag attribute.
+const mods = MD.preview({lang: 'html', text: '<script type="importmap">{"imports": {"lib": "https://unpkg.example/lib.module.js", "lib/addons/": "https://unpkg.example/jsm/", "local": "./x.js"}}</script>' +
+    '<script type="module">import * as LIB from "lib";\nimport {a} from \'https://esm.example/a.js\';\nimport "//side.example/b.js";\n' +
+    'const c = await import("https://dyn.example/c.js");\nconst note = "see https://docs.example/ and <img src=\\"https://img.example/i.png\\">";</script>'}, []);
+assert.deepStrictEqual(mods.blocked, ['https://unpkg.example/lib.module.js', 'https://unpkg.example/jsm/', 'https://esm.example/a.js', '//side.example/b.js', 'https://dyn.example/c.js'],
+  'import map addresses and module imports are listed; other strings in a script are not');
+assert.deepStrictEqual(MD.preview({lang: 'html', text: '<script>let u = "https://a.example/x";</script><img src="https://after.example/i.png">'}, []).blocked, ['https://after.example/i.png'],
+  'tags after a script are still read');
 const byName = MD.preview({lang: 'html', text: '<script src="a.js"></script><script src="b.js"></script>'}, [{lang: 'js', name: 'b.js', text: 'B'}, {lang: 'js', name: 'a.js', text: 'A'}]);
 assert.ok(byName.html.endsWith('<script>A</script><script>B</script>'), 'scripts are matched by file name before order: ' + byName.html);
 const short = MD.preview({lang: 'html', text: '<script src="a.js"></script><script src="b.js"></script>'}, [{lang: 'js', name: '', text: 'X'}]);
@@ -225,6 +234,13 @@ assert.ok(page.html.indexOf(runtime) < page.html.indexOf('<html>'), 'the runtime
     'errors, alert text and an unused Escape reach the dashboard');
   assert.strictEqual(sent.length, 5, 'an Escape the page used and other keys are not reported');
   assert.strictEqual(sent[4][1].length, 300, 'a message is cut to 300 characters');
+  on.securitypolicyviolation({blockedURI: 'https://cdn.example/lib.js'});
+  on.securitypolicyviolation({blockedURI: 'inline'});
+  on.securitypolicyviolation({blockedURI: 'data'});
+  on.securitypolicyviolation({});
+  assert.deepStrictEqual(sent.slice(5), [['blocked', 'https://cdn.example/lib.js', 1, '*']], 'a network address the policy refused is reported; other violations are not');
+  for (let i = 0; i < 40; i++) on.securitypolicyviolation({blockedURI: 'wss://h' + i + '.example/'});
+  assert.strictEqual(sent.length, 21, 'at most 16 refused addresses are reported');
 }
 assert.strictEqual(MD.fileName('css', '', 'body{}', 'Create index.html, style.css and script.js.'), 'style.css', 'the name of the block\'s own kind is taken from the text before it');
 assert.strictEqual(MD.fileName('javascript', '', '// game.js\nlet a', ''), 'game.js', 'a first-line comment names its block');
@@ -237,6 +253,9 @@ const t0 = Date.now();
 MD.preview({lang: 'html', text: '<script src=a.js>'.repeat(20000)}, []);
 MD.preview({lang: 'html', text: '<link href=x.css '.repeat(20000)}, []);
 MD.preview({lang: 'html', text: '@import "'.repeat(20000) + 'url('.repeat(20000)}, []);
+MD.preview({lang: 'html', text: '<script>'.repeat(20000)}, []);
+MD.preview({lang: 'html', text: '<script type=module>' + 'import "//'.repeat(20000) + 'from' + ' '.repeat(20000) + 'import('.repeat(20000)}, []);
+MD.preview({lang: 'html', text: '<script type=importmap>' + '"//'.repeat(20000) + '"https://' + 'a'.repeat(100000)}, []);
 MD.fileName('js', 'js ' + 'a.'.repeat(20000), '// ' + 'a/'.repeat(20000), 'b-'.repeat(20000));
 html('$' + '{'.repeat(20000) + 'x' + '}'.repeat(20000) + '$');
 html('$5 '.repeat(20000));
