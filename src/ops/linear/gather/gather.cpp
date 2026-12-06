@@ -2,6 +2,7 @@
 #include "core/weight.h"
 #include "ninfer/ops/linear_indexed_gather.h"
 
+#include "ops/common/host/operands.h"
 #include "ops/linear/gather/gather_launch.h"
 #include "ops/linear/topk/linear_topk_launch.h"
 #include "ops/linear/topk/linear_topk_workspace.h"
@@ -24,6 +25,10 @@ bool overlaps(const void* lhs, std::size_t lhs_bytes, const void* rhs, std::size
     return lhs_begin < rhs_begin + rhs_bytes && rhs_begin < lhs_begin + lhs_bytes;
 }
 
+bool is_fp8_row_head(QType qtype) {
+    return qtype == QType::FP8_E4M3FN_ROW_BF16 || qtype == QType::FP8_E4M3FN_ROW_FP32;
+}
+
 void require_bf16_head(const Weight& head) {
     const bool ok = head.qtype == QType::BF16 && head.layout == QuantLayout::Contiguous &&
                     head.k == 2048 && head.n > 0 && head.ndim == 2 && head.shape[0] == head.n &&
@@ -40,8 +45,8 @@ std::size_t linear_indexed_gather_workspace_capacity_bytes(QType qtype, std::int
                                                            std::int32_t input_rows,
                                                            std::int32_t candidates,
                                                            std::int32_t tokens) {
-    if (qtype != QType::BF16 || head_rows <= 0 || input_rows != 2048 || candidates <= 0 ||
-        tokens <= 0) {
+    if ((qtype != QType::BF16 && !is_fp8_row_head(qtype)) || head_rows <= 0 || input_rows != 2048 ||
+        candidates <= 0 || tokens <= 0) {
         throw std::invalid_argument("linear_indexed_gather workspace: unsupported profile");
     }
     const auto work = static_cast<std::int64_t>(candidates) * static_cast<std::int64_t>(tokens);
@@ -58,7 +63,14 @@ void linear_indexed_gather(const Tensor& hidden, const Weight& head, const Tenso
         workspace.device() != execution.device()) {
         throw std::invalid_argument("linear_indexed_gather: operands must share the execution device");
     }
-    require_bf16_head(head);
+    const bool is_fp8 = is_fp8_row_head(head.qtype);
+    if (is_fp8) {
+        if (head.k != 2048 || head.n <= 0)
+            throw std::invalid_argument("linear_indexed_gather: invalid FP8 head geometry");
+        (void)common::validate_fp8_weight(head, "linear_indexed_gather");
+    } else {
+        require_bf16_head(head);
+    }
     const std::int32_t tokens     = hidden.ne[1];
     const std::int32_t candidates = candidate_ids.ne[0];
     const bool shared             = candidate_ids.ne[1] == 1;
@@ -78,17 +90,37 @@ void linear_indexed_gather(const Tensor& hidden, const Weight& head, const Tenso
         !aligned_to(logits.data, 16)) {
         throw std::invalid_argument("linear_indexed_gather: invalid logits");
     }
-    const std::size_t weight_bytes = static_cast<std::size_t>(head.n) * head.k * 2U;
     if (overlaps(logits.data, logits.bytes(), hidden.data, hidden.bytes()) ||
-        overlaps(logits.data, logits.bytes(), head.qdata, weight_bytes) ||
         overlaps(logits.data, logits.bytes(), candidate_ids.data, candidate_ids.bytes())) {
         throw std::invalid_argument("linear_indexed_gather: logits overlap an input");
     }
+    if (is_fp8) {
+        const std::size_t code_bytes = static_cast<std::size_t>(head.n) * head.k;
+        const std::size_t scale_bytes =
+            static_cast<std::size_t>(head.n) *
+            (head.qtype == QType::FP8_E4M3FN_ROW_FP32 ? sizeof(float) : sizeof(std::uint16_t));
+        if (overlaps(logits.data, logits.bytes(), head.qdata, code_bytes) ||
+            overlaps(logits.data, logits.bytes(), head.scales, scale_bytes)) {
+            throw std::invalid_argument("linear_indexed_gather: logits overlap an input");
+        }
+    } else {
+        const std::size_t weight_bytes = static_cast<std::size_t>(head.n) * head.k * 2U;
+        if (overlaps(logits.data, logits.bytes(), head.qdata, weight_bytes)) {
+            throw std::invalid_argument("linear_indexed_gather: logits overlap an input");
+        }
+    }
     (void)linear_indexed_gather_workspace_capacity_bytes(head.qtype, head.n, head.k, candidates,
                                                          tokens);
-    detail::linear_indexed_gather_bf16_launch(hidden.data, head.qdata, candidate_ids.data,
-                                              logits.data, head.n, head.k, candidates, tokens,
-                                              shared ? 0 : candidates, execution.stream());
+    if (is_fp8) {
+        detail::linear_indexed_gather_fp8_launch(
+            hidden.data, head.qdata, head.scales, head.qtype == QType::FP8_E4M3FN_ROW_FP32,
+            candidate_ids.data, logits.data, head.n, head.k, candidates, tokens,
+            shared ? 0 : candidates, execution.stream());
+    } else {
+        detail::linear_indexed_gather_bf16_launch(hidden.data, head.qdata, candidate_ids.data,
+                                                  logits.data, head.n, head.k, candidates, tokens,
+                                                  shared ? 0 : candidates, execution.stream());
+    }
 }
 
 std::size_t linear_indexed_gather_topk_workspace_capacity_bytes(std::int32_t candidates,

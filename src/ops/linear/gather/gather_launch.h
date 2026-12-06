@@ -11,6 +11,12 @@ void linear_indexed_gather_bf16_launch(const void* hidden, const void* weight, c
                                        std::int32_t candidates, std::int32_t tokens,
                                        std::int32_t id_token_stride, cudaStream_t stream);
 
+void linear_indexed_gather_fp8_launch(const void* hidden, const void* weight_codes,
+                                      const void* row_scales, bool fp32_scales, const void* ids,
+                                      void* logits, std::int32_t head_rows, std::int32_t k,
+                                      std::int32_t candidates, std::int32_t tokens,
+                                      std::int32_t id_token_stride, cudaStream_t stream);
+
 // One sorted 16-key group per 16 candidate rows. Missing rows are key zero, which sorts below
 // every finite score. The existing linear_topk merge reduces those groups.
 void linear_indexed_gather_partial_keys_launch(const float* logits, const std::int32_t* ids,

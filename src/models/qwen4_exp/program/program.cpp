@@ -35,8 +35,8 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
       mtp_rows(shape.max_concurrency), valid_rows(shape.max_concurrency),
       lane_shortlist(shape.max_concurrency) {
     if (const char* env = std::getenv("NINFER_L2_PERSIST");
-        env != nullptr && std::string_view(env) == "0")
-        l2_persistence_enabled = false;
+        env != nullptr && std::string_view(env) == "1")
+        l2_persistence_enabled = true;
     if (binding.group) parallel.emplace(binding);
     if (parameters.profile->local.size != (parallel ? parallel->size() : 1))
         throw std::logic_error("Qwen4Exp Program communication differs from its weight partition");

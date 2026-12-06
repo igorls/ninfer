@@ -46,7 +46,6 @@ __global__ __launch_bounds__(SmallDownSchedule<Rank, Columns>::kThreads,
     if (threadIdx.x < S::kProducerThreads) {
         if (threadIdx.x == 0) {
             pdl::wait_for_dependencies();
-            pdl::trigger_dependents();
 #pragma unroll
             for (int kt = 0; kt < Steps; ++kt) {
                 const int stage = kt % Stages;
@@ -70,6 +69,7 @@ __global__ __launch_bounds__(SmallDownSchedule<Rank, Columns>::kThreads,
         __syncwarp();
         if (lane == 0) common::cta_mbarrier_arrive(empty + stage);
     }
+    if (warp == 0 && lane == 0) pdl::trigger_dependents();
 #pragma unroll
     for (int mt = 0; mt < S::kMmaTokens; ++mt) {
         const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
@@ -166,24 +166,48 @@ __global__ __launch_bounds__(kUpGroup) void finish_small_down(
     const float* partial, const __nv_bfloat16* weights, const float* control, __nv_bfloat16* u,
     std::uint8_t* codes, float* scales, float* injection, int columns) {
     static_assert(Rank % kUpGroup == 0);
-    if (threadIdx.x == 0) pdl::trigger_dependents();
-    pdl::wait_for_dependencies();
     const int tid = threadIdx.x, token = blockIdx.y, group = blockIdx.x;
     const int row = group * kUpGroup + tid;
-    float sum     = 0;
+    if (tid == 0) pdl::trigger_dependents();
+    // Preload weights, segment scales, and (for Segmented) injection dots from earlier kernels
+    // before waiting for down_small's partial writes.
+    const float w_scale = __bfloat162float(__ldg(weights + row)) * .25F;
+    float ctrl[kDownPartitions];
+    if constexpr (Segmented) {
+        const float* ctrl_row = control + token * kDownPartitions;
 #pragma unroll
-    for (int part = 0; part < kDownPartitions; ++part) {
-        if constexpr (Segmented) {
-            constexpr int Rows   = SmallDownSchedule<Rank, PartialColumns>::kBlockRows;
-            constexpr int Tokens = PartialColumns;
-            const float value    = partial[((row / Rows) * kDownPartitions + part) * Tokens * Rows +
-                                        token * Rows + row % Rows];
-            sum                  = fmaf(value, control[token * kDownPartitions + part], sum);
-        } else {
+        for (int part = 0; part < kDownPartitions; ++part) ctrl[part] = __ldg(ctrl_row + part);
+        if constexpr (Injection) {
+            if (group == 0 && tid < kStreams) {
+                float dot = 0;
+#pragma unroll
+                for (int part = 0; part < kDownPartitions; ++part) {
+                    dot += __ldg(control + columns * kDownPartitions +
+                                 (token * kDownPartitions + part) * kStreams + tid);
+                }
+                injection[token * kStreams + tid] = 2.F * common::sigmoid(dot * .25F);
+            }
+        }
+    }
+    pdl::wait_for_dependencies();
+    float sum = 0;
+    if constexpr (Segmented) {
+        constexpr int Rows        = SmallDownSchedule<Rank, PartialColumns>::kBlockRows;
+        constexpr int Tokens      = PartialColumns;
+        constexpr int PartStride  = Tokens * Rows;
+        const float* partial_base = partial + (row / Rows) * kDownPartitions * PartStride +
+                                    token * Rows + (row % Rows);
+#pragma unroll
+        for (int part = 0; part < kDownPartitions; ++part) {
+            sum = fmaf(__ldg(partial_base + part * PartStride), ctrl[part], sum);
+        }
+    } else {
+#pragma unroll
+        for (int part = 0; part < kDownPartitions; ++part) {
             sum += partial[(std::int64_t(part) * columns + token) * (Rank + kStreams) + row];
         }
     }
-    const float value = common::silu(sum * __bfloat162float(weights[row]) * .25F);
+    const float value = common::silu(sum * w_scale);
     if constexpr (EncodeUp) {
         const float maximum = common::block_max_broadcast<kUpGroup>(fabsf(value));
         const float scale   = maximum > 0 ? maximum / 448.F : 0.F;
@@ -194,17 +218,13 @@ __global__ __launch_bounds__(kUpGroup) void finish_small_down(
     } else {
         u[token * Rank + row] = __float2bfloat16_rn(value);
     }
-    if constexpr (Injection) {
+    if constexpr (Injection && !Segmented) {
         if (group == 0 && tid < kStreams) {
             float dot = 0;
 #pragma unroll
             for (int part = 0; part < kDownPartitions; ++part) {
-                if constexpr (Segmented)
-                    dot += control[columns * kDownPartitions +
-                                   (token * kDownPartitions + part) * kStreams + tid];
-                else
-                    dot += partial[(std::int64_t(part) * columns + token) * (Rank + kStreams) +
-                                   Rank + tid];
+                dot += partial[(std::int64_t(part) * columns + token) * (Rank + kStreams) + Rank +
+                               tid];
             }
             injection[token * kStreams + tid] = 2.F * common::sigmoid(dot * .25F);
         }

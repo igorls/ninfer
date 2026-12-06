@@ -56,20 +56,116 @@ __device__ __forceinline__ float decode_row_scale(const Scale* scales, int row) 
         return scales[row];
 }
 
-// Single-kernel fused gated RMSNorm + FP8 [2048, 4096] output projection for M=1..8.
-// 256 CTAs x 256 threads (8 warps): saturates both 188-SM RTX PRO 6000 and 170-SM RTX 5090.
-// Eliminates the separate gated_rmsnorm kernel launch (-30 launches/step) and all [4096, M]
-// intermediate DRAM traffic while reading the 8.39 MB FP8 weight matrix exactly once.
+// Dedicated M=1 single-kernel fused gated RMSNorm + FP8 [2048, 4096] output projection:
+// 512 CTAs x 256 threads (4 rows/CTA x 2 K-split warps/row) fills all 188 PRO 6000 / 170 5090 SMs
+// without a tail-wave cliff, stages all 32 heads in 8 KiB SMEM with 1 barrier (down from 7),
+// and streams FP8 weights with 128-bit uint4 loads (4 loads/warp).
+template <Epilogue Gate, class Scale>
+__global__ __launch_bounds__(256, 4) void fused_gated_rmsnorm_fp8_m1_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ norm_weight,
+    const __nv_bfloat16* __restrict__ gate, float eps,
+    const std::uint8_t* __restrict__ weight_codes, const Scale* __restrict__ row_scales,
+    __nv_bfloat16* __restrict__ out) {
+    constexpr int kWarps        = 8;
+    constexpr int kRowsPerCta   = 4;
+    constexpr int kHeadsPerWarp = kGdnHeads / kWarps; // 4
+
+    __shared__ __align__(16) __nv_bfloat16 act_smem[kGdnK];
+    __shared__ float partial_sum[kRowsPerCta];
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const auto gain_vec = common::load_vec<uint2>(norm_weight + lane * 4);
+    const auto* w_gain  = reinterpret_cast<const __nv_bfloat16*>(&gain_vec);
+    float w_f32[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w_f32[i] = __bfloat162float(w_gain[i]);
+
+    // Phase 1: compute all 32 gated-RMSNorm heads in one pass (1 barrier total).
+#pragma unroll
+    for (int h_it = 0; h_it < kHeadsPerWarp; ++h_it) {
+        const int head = h_it * kWarps + warp;
+        const int feat = head * kGdnHeadDim + lane * 4;
+        const uint2 xp = common::load_ldg<uint2>(x + feat);
+        const uint2 zp = common::load_ldg<uint2>(gate + feat);
+        const auto* xv = reinterpret_cast<const __nv_bfloat16*>(&xp);
+        const auto* zv = reinterpret_cast<const __nv_bfloat16*>(&zp);
+
+        float xf[4];
+        float sq = 0.0F;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            xf[i] = __bfloat162float(xv[i]);
+            sq    = fmaf(xf[i], xf[i], sq);
+        }
+        const float inv = rsqrtf(common::warp_sum(sq) * (1.0F / 128.0F) + eps);
+        __nv_bfloat16 out_vals[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float g = __bfloat162float(zv[i]);
+            out_vals[i]   = __float2bfloat16_rn(apply_epilogue<Gate>(xf[i], inv, w_f32[i], g));
+        }
+        common::store_vec(act_smem + feat, *reinterpret_cast<const uint2*>(out_vals));
+    }
+    __syncthreads();
+
+    // Phase 2: 2 K-split warps per row stream 2048 FP8 codes each via 4 x 128-bit uint4 loads.
+    const int row_local = warp >> 1;
+    const int k_half    = warp & 1;
+    const int row       = static_cast<int>(blockIdx.x) * kRowsPerCta + row_local;
+    const auto* w_row   = weight_codes + std::int64_t(row) * kGdnK + k_half * (kGdnK / 2);
+    const auto* a_half  = act_smem + k_half * (kGdnK / 2);
+
+    float acc0 = 0.0F;
+    float acc1 = 0.0F;
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        const int k        = step * 512 + lane * 16;
+        const uint4 codes  = common::load_ldg<uint4>(w_row + k);
+        const uint4 a_lo   = *reinterpret_cast<const uint4*>(a_half + k);
+        const uint4 a_hi   = *reinterpret_cast<const uint4*>(a_half + k + 8);
+        const unsigned cw[4]{codes.x, codes.y, codes.z, codes.w};
+        const unsigned aw[8]{a_lo.x, a_lo.y, a_lo.z, a_lo.w, a_hi.x, a_hi.y, a_hi.z, a_hi.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned lo_w = common::fp8_e4m3x2_to_bf16x2_bits(cw[i] & 0xffffu);
+            const unsigned hi_w = common::fp8_e4m3x2_to_bf16x2_bits(cw[i] >> 16);
+            const float2 wf0    = common::bf16x2_bits_to_float2(lo_w);
+            const float2 wf1    = common::bf16x2_bits_to_float2(hi_w);
+            const float2 av0    = common::bf16x2_bits_to_float2(aw[i * 2]);
+            const float2 av1    = common::bf16x2_bits_to_float2(aw[i * 2 + 1]);
+            acc0                = fmaf(wf0.x, av0.x, acc0);
+            acc1                = fmaf(wf0.y, av0.y, acc1);
+            acc0                = fmaf(wf1.x, av1.x, acc0);
+            acc1                = fmaf(wf1.y, av1.y, acc1);
+        }
+    }
+    const float sum = common::warp_sum(acc0 + acc1);
+    if (k_half == 1 && lane == 0) partial_sum[row_local] = sum;
+    __syncthreads();
+    if (k_half == 0 && lane == 0) {
+        const float r_scale = decode_row_scale(row_scales, row);
+        out[row]            = __float2bfloat16_rn((sum + partial_sum[row_local]) * r_scale);
+    }
+}
+
+// Single-kernel fused gated RMSNorm + FP8 [2048, 4096] output projection for M=2..8.
+// Uses 128-bit uint4 FP8 weight loads and 1-group (M<=4, 1 barrier) / 2-group (M=8, 3 barriers)
+// SMEM staging.
 template <Epilogue Gate, class Scale, int Columns>
 __global__ __launch_bounds__(256, 2) void fused_gated_rmsnorm_fp8_decode_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ norm_weight,
     const __nv_bfloat16* __restrict__ gate, float eps,
     const std::uint8_t* __restrict__ weight_codes, const Scale* __restrict__ row_scales,
     __nv_bfloat16* __restrict__ out, int columns) {
-    constexpr int kWarps      = 8;
-    constexpr int kGroupHeads = 8;
-    constexpr int kGroupK     = kGroupHeads * kGdnHeadDim; // 1024
-    constexpr int kGroups     = kGdnHeads / kGroupHeads;   // 4
+    constexpr int kWarps        = 8;
+    constexpr int kGroups       = Columns <= 4 ? 1 : 2;
+    constexpr int kGroupHeads   = kGdnHeads / kGroups; // 32 (M<=4) or 16 (M=8)
+    constexpr int kGroupK       = kGroupHeads * kGdnHeadDim;
+    constexpr int kHeadsPerWarp = kGroupHeads / kWarps;
+    constexpr int kSteps        = kGroupK / 512;
 
     __shared__ __align__(16) __nv_bfloat16 act_smem[Columns][kGroupK];
 
@@ -91,68 +187,77 @@ __global__ __launch_bounds__(256, 2) void fused_gated_rmsnorm_fp8_decode_kernel(
 
 #pragma unroll
     for (int grp = 0; grp < kGroups; ++grp) {
-        const int head = grp * kGroupHeads + warp;
-        const int feat = head * kGdnHeadDim + lane * 4;
+#pragma unroll
+        for (int h_it = 0; h_it < kHeadsPerWarp; ++h_it) {
+            const int local_head = h_it * kWarps + warp;
+            const int head       = grp * kGroupHeads + local_head;
+            const int feat       = head * kGdnHeadDim + lane * 4;
+#pragma unroll
+            for (int t = 0; t < Columns; ++t) {
+                if (t < columns) {
+                    const std::int64_t base = std::int64_t(t) * kGdnK + feat;
+                    const uint2 xp          = common::load_ldg<uint2>(x + base);
+                    const uint2 zp          = common::load_ldg<uint2>(gate + base);
+                    const auto* xv          = reinterpret_cast<const __nv_bfloat16*>(&xp);
+                    const auto* zv          = reinterpret_cast<const __nv_bfloat16*>(&zp);
 
-        // Cooperative per-head gated RMSNorm: 8 warps compute 8 heads -> 1024 elements in SMEM.
+                    float xf[4];
+                    float sq = 0.0F;
 #pragma unroll
-        for (int t = 0; t < Columns; ++t) {
-            if (t < columns) {
-                const std::int64_t base = std::int64_t(t) * kGdnK + feat;
-                const uint2 xp          = common::load_ldg<uint2>(x + base);
-                const uint2 zp          = common::load_ldg<uint2>(gate + base);
-                const auto* xv          = reinterpret_cast<const __nv_bfloat16*>(&xp);
-                const auto* zv          = reinterpret_cast<const __nv_bfloat16*>(&zp);
-
-                float xf[4];
-                float sq = 0.0F;
+                    for (int i = 0; i < 4; ++i) {
+                        xf[i] = __bfloat162float(xv[i]);
+                        sq    = fmaf(xf[i], xf[i], sq);
+                    }
+                    const float inv = rsqrtf(common::warp_sum(sq) * (1.0F / 128.0F) + eps);
+                    __nv_bfloat16 out_vals[4];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    xf[i] = __bfloat162float(xv[i]);
-                    sq    = fmaf(xf[i], xf[i], sq);
+                    for (int i = 0; i < 4; ++i) {
+                        const float g = __bfloat162float(zv[i]);
+                        out_vals[i] =
+                            __float2bfloat16_rn(apply_epilogue<Gate>(xf[i], inv, w_f32[i], g));
+                    }
+                    common::store_vec(act_smem[t] + local_head * kGdnHeadDim + lane * 4,
+                                      *reinterpret_cast<const uint2*>(out_vals));
                 }
-                const float inv = rsqrtf(common::warp_sum(sq) * (1.0F / 128.0F) + eps);
-                __nv_bfloat16 out_vals[4];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float g = __bfloat162float(zv[i]);
-                    out_vals[i]   = __float2bfloat16_rn(apply_epilogue<Gate>(xf[i], inv, w_f32[i], g));
-                }
-                common::store_vec(act_smem[t] + warp * kGdnHeadDim + lane * 4,
-                                  *reinterpret_cast<const uint2*>(out_vals));
             }
         }
         __syncthreads();
 
-        // Each warp dots its own FP8 output row against all Columns SMEM activation vectors.
         const int k_base = grp * kGroupK;
 #pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            const int local_k = step * 256 + lane * 8;
-            const uint2 codes = common::load_ldg<uint2>(w_row + k_base + local_k);
-            const unsigned c_words[2]{codes.x, codes.y};
-            float2 wf[4];
+        for (int step = 0; step < kSteps; ++step) {
+            const int local_k = step * 512 + lane * 16;
+            const uint4 codes = common::load_ldg<uint4>(w_row + k_base + local_k);
+            const unsigned cw[4]{codes.x, codes.y, codes.z, codes.w};
+            float2 wf[8];
 #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const unsigned packed = (c_words[p >> 1] >> ((p & 1) * 16)) & 0xffffu;
-                const unsigned bf16x2 = common::fp8_e4m3x2_to_bf16x2_bits(packed);
-                wf[p]                 = common::bf16x2_bits_to_float2(bf16x2);
+            for (int i = 0; i < 4; ++i) {
+                const unsigned lo_w = common::fp8_e4m3x2_to_bf16x2_bits(cw[i] & 0xffffu);
+                const unsigned hi_w = common::fp8_e4m3x2_to_bf16x2_bits(cw[i] >> 16);
+                wf[i * 2]           = common::bf16x2_bits_to_float2(lo_w);
+                wf[i * 2 + 1]       = common::bf16x2_bits_to_float2(hi_w);
             }
 #pragma unroll
             for (int t = 0; t < Columns; ++t) {
                 if (t < columns) {
-                    const uint4 a_bits = *reinterpret_cast<const uint4*>(act_smem[t] + local_k);
-                    const unsigned a_words[4]{a_bits.x, a_bits.y, a_bits.z, a_bits.w};
+                    const uint4 a_lo = *reinterpret_cast<const uint4*>(act_smem[t] + local_k);
+                    const uint4 a_hi = *reinterpret_cast<const uint4*>(act_smem[t] + local_k + 8);
+                    const unsigned aw[8]{a_lo.x, a_lo.y, a_lo.z, a_lo.w,
+                                         a_hi.x, a_hi.y, a_hi.z, a_hi.w};
+                    float a = acc[t];
 #pragma unroll
-                    for (int p = 0; p < 4; ++p) {
-                        const float2 av = common::bf16x2_bits_to_float2(a_words[p]);
-                        acc[t]          = fmaf(wf[p].x, av.x, acc[t]);
-                        acc[t]          = fmaf(wf[p].y, av.y, acc[t]);
+                    for (int p = 0; p < 8; ++p) {
+                        const float2 av = common::bf16x2_bits_to_float2(aw[p]);
+                        a               = fmaf(wf[p].x, av.x, a);
+                        a               = fmaf(wf[p].y, av.y, a);
                     }
+                    acc[t] = a;
                 }
             }
         }
-        if (grp + 1 < kGroups) __syncthreads();
+        if constexpr (kGroups > 1) {
+            if (grp + 1 < kGroups) __syncthreads();
+        }
     }
 
 #pragma unroll
@@ -289,25 +394,41 @@ void launch_prequantized_a8(const Weight& weight, Tensor& out, detail::Fp8A8Work
     }
 }
 
+template <Epilogue Gate, class Scale, int Columns>
+void launch_fused_decode_cols(const Tensor& x, const Tensor& norm_weight, const Tensor& gate,
+                              float eps, const Weight& weight, Tensor& out, int tokens,
+                              cudaStream_t stream) {
+    fused_gated_rmsnorm_fp8_decode_kernel<Gate, Scale, Columns><<<kGdnN / 8, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data),
+        static_cast<const __nv_bfloat16*>(norm_weight.data),
+        static_cast<const __nv_bfloat16*>(gate.data), eps,
+        static_cast<const std::uint8_t*>(weight.qdata), static_cast<const Scale*>(weight.scales),
+        static_cast<__nv_bfloat16*>(out.data), tokens);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <Epilogue Gate, class Scale>
 void launch_fused_decode(const Tensor& x, const Tensor& norm_weight, const Tensor& gate, float eps,
                          const Weight& weight, Tensor& out, cudaStream_t stream) {
     const int tokens = x.ne[2];
-    const auto run   = [&]<int Columns>() {
-        fused_gated_rmsnorm_fp8_decode_kernel<Gate, Scale, Columns>
-            <<<kGdnN / 8, 256, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(x.data),
-                static_cast<const __nv_bfloat16*>(norm_weight.data),
-                static_cast<const __nv_bfloat16*>(gate.data), eps,
-                static_cast<const std::uint8_t*>(weight.qdata),
-                static_cast<const Scale*>(weight.scales),
-                static_cast<__nv_bfloat16*>(out.data), tokens);
+    if (tokens == 1) {
+        fused_gated_rmsnorm_fp8_m1_kernel<Gate, Scale><<<kGdnN / 4, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const __nv_bfloat16*>(norm_weight.data),
+            static_cast<const __nv_bfloat16*>(gate.data), eps,
+            static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const Scale*>(weight.scales), static_cast<__nv_bfloat16*>(out.data));
         CUDA_CHECK(cudaGetLastError());
-    };
-    if (tokens == 1) return run.template operator()<1>();
-    if (tokens == 2) return run.template operator()<2>();
-    if (tokens <= 4) return run.template operator()<4>();
-    run.template operator()<8>();
+        return;
+    }
+    if (tokens == 2)
+        return launch_fused_decode_cols<Gate, Scale, 2>(x, norm_weight, gate, eps, weight, out,
+                                                        tokens, stream);
+    if (tokens <= 4)
+        return launch_fused_decode_cols<Gate, Scale, 4>(x, norm_weight, gate, eps, weight, out,
+                                                        tokens, stream);
+    launch_fused_decode_cols<Gate, Scale, 8>(x, norm_weight, gate, eps, weight, out, tokens,
+                                             stream);
 }
 
 } // namespace

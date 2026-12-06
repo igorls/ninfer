@@ -222,7 +222,7 @@ public:
     std::optional<ContextFrame> context;
     std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
     std::vector<LaneShortlistState> lane_shortlist;
-    bool l2_persistence_enabled = true;
+    bool l2_persistence_enabled = false;
     bool drained = false;
 };
 

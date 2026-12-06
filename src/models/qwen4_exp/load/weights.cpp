@@ -145,26 +145,22 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const TextWeights& main,
     case ProposalHead::Optimized: {
         const auto& proposal = b.binder.reader().directory().component("text").proposal;
         if (!proposal) {
-            // Published BF16 artifacts use a runtime 32,768-id shortlist over the dense head.
-            // FP8 artifacts score the full 248,320-row vocabulary directly via fused linear_topk.
+            // Published BF16 and row-scaled FP8 artifacts score a runtime 32,768-id shortlist
+            // directly over the dense 2048-wide head; verification still uses the full vocabulary.
             if (c.vocabulary != 248320 || c.hidden != 2048)
                 throw artifact::ArtifactError(
                     "Qwen4Exp runtime shortlist requires the 2048-wide dense head");
             const auto head_format =
                 b.binder.reader().geometry(b.at(main.head).reference.binding.parts.front().object).format;
-            if (head_format == QType::BF16) {
+            if (head_format == QType::BF16 || head_format == QType::FP8_E4M3FN_ROW_BF16 ||
+                head_format == QType::FP8_E4M3FN_ROW_FP32) {
                 out.runtime_shortlist = true;
                 out.proposal_rows     = shortlist::rows;
-                out.head              = b.parameter("mtp/output_head", {c.vocabulary, c.hidden},
-                                                    {"mtp/final_hidden"}, QType::BF16);
-            } else if (head_format == QType::FP8_E4M3FN_ROW_BF16) {
-                out.runtime_shortlist = false;
-                out.proposal_rows     = c.vocabulary;
                 out.head              = b.parameter("mtp/output_head", {c.vocabulary, c.hidden},
                                                     {"mtp/final_hidden"});
             } else {
                 throw artifact::ArtifactError(
-                    "Qwen4Exp optimized proposal requires a BF16 or FP8_E4M3FN_ROW_BF16 dense head");
+                    "Qwen4Exp optimized proposal requires a BF16 or row-scaled FP8 dense head");
             }
             break;
         }
