@@ -106,6 +106,12 @@ $$
 Fold 可分块流式计算该式。Readout 与 fold state 均按表示后的输入逼近数学递推，以独立数值参考
 验证，并检查连续多轮采用后的轨迹。投影、因果卷积及激活也按各自的数学合同验收。
 
+RTX 5090 的 GDN fold 不使用上述闭式的衰减后缀积，而是逐列重放 records，并采用与单 token 更新
+相同的 FP32 运算 `fma(alpha, S, delta * k)`。因此在 FP32 recurrent state 下，采用 $m$ 列后的
+$S_m$ 与对同一 $S_0$ 依次做 $m$ 次单 token 更新的结果逐位相同，speculative 轮次与普通 decode
+发布同一 State；`gdn_fold/decode_equivalence` 守护这一性质。BF16 state 下 decode 每 token 舍入
+一次，二者不要求逐位相同。DGX Spark 的 GDN fold 与 KDA fold 仍按闭式计算，尚未提供该保证。
+
 卷积 history 按 BF16 words 精确取 `tail_3(source.conv || conv_record[0:m])`。Verify 的无效输出
 列写入 BF16 `+0`，transition record 的无效后缀和源 State 保持原样；卷积 record 只定义有效前缀。
 零长度 verify 不读 State selector 或字段，零采用 fold 不访问 State 或 records。Fold 仅读取采用
