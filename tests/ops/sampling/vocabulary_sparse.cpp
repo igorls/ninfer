@@ -3,6 +3,7 @@
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
 #include "../../../tools/support/sparse_vocabulary_fixture.h"
+#include <array>
 #include <numeric>
 #include <cstring>
 
@@ -69,8 +70,10 @@ std::pair<std::vector<int>, std::vector<int>> reference(const F& f) {
                     for (std::size_t j = 0; j < p.size(); ++j)
                         if (all[j].id == draft) pd = p[j];
                     const double qd = proposal(f, b, col, draft);
-                    accept          = uniform(cfg.seed, f.positions[b] + col + 1,
-                                              ops::kSamplePurposeSpeculativeAccept) < std::min(1., pd / qd);
+                    accept          = pd > 0. && qd > 0. &&
+                                      (pd >= qd ||
+                                       uniform(cfg.seed, f.positions[b] + col + 1,
+                                               ops::kSamplePurposeSpeculativeAccept) < pd / qd);
                 }
             }
             if (accept) {
@@ -212,9 +215,77 @@ int run(int d, int b, int mode, int accepted, F::Pattern pattern, bool graph, in
     expect_reject(f.id_view(), f.q_view(), alias, counts);
     return failures;
 }
+
+int run_zero_support() {
+    auto e        = cuda_environment().context.execution_view();
+    constexpr int d = 3, b = 4;
+    F f(e.device(), d, b, /*ranks=*/2, /*mode=*/1, /*accepted=*/d, F::Pattern::Regular);
+    f.refresh(0, false);
+
+    // Row 0: pd == 0 && qd == 0 (out-of-support draft with zeroed proposal_q) -> must reject.
+    // Row 1: pd == 0 && qd > 0  (masked / out-of-support draft with positive q) -> must reject.
+    // Row 2: pd > 0  && qd == 0 (in-support draft with zeroed proposal_q) -> must reject.
+    // Row 3: pd == 0 && qd == 0 with NaN and negative proposal_q entries -> must reject and
+    //        never leak INT_MAX from inactive support lanes into residual redraw.
+    const std::array<int, b> zero_support_drafts{
+        200001,
+        200002,
+        f.targets[2 * (d + 1)][0].id,
+        200003,
+    };
+    for (int row = 0; row < b; ++row) {
+        f.configs[row].temperature = 0.75F;
+        f.drafts[row * d]          = zero_support_drafts[row];
+        const int at               = (row * d) * 16;
+        std::fill_n(f.ids.begin() + at, 16, INT_MAX);
+        std::fill_n(f.q.begin() + at, 16, 0.0F);
+        if (row == 1) {
+            f.ids[at + 0] = zero_support_drafts[row];
+            f.q[at + 0]   = 1.0F;
+        } else if (row == 3) {
+            f.ids[at + 0] = zero_support_drafts[row];
+            f.q[at + 0]   = std::numeric_limits<float>::quiet_NaN();
+            f.ids[at + 1] = f.targets[row * (d + 1)][0].id;
+            f.q[at + 1]   = -1.0F;
+        }
+    }
+    f.draft_buffer.copy_from_host(f.drafts.data(), f.drafts.size() * 4);
+    f.id_buffer.copy_from_host(f.ids.data(), f.ids.size() * 4);
+    f.q_buffer.copy_from_host(f.q.data(), f.q.size() * 4);
+    f.config_buffer.copy_from_host(f.configs.data(), f.configs.size() * sizeof(f.configs[0]));
+
+    GuardedDeviceBuffer ob((d + 1) * b * 4), cb(b * 4);
+    Tensor out(ob.span(), DType::I32, {d + 1, b}), counts(cb.span(), DType::I32, {b});
+    ob.fill(0xff);
+    cb.fill(0xff);
+    cuda_synchronize();
+    ops::accept_vocabulary_candidates_sparse(
+        f.keys(), static_cast<const ops::SamplingConfig*>(f.config_buffer.data()), f.draft_view(),
+        f.id_view(), f.q_view(), f.extent_view(), f.position_view(), out, counts, {}, e);
+    cuda_synchronize(e.stream());
+
+    auto [expected, expected_counts] = reference(f);
+    const auto actual_out            = from_device<int>(ob.data(), expected.size());
+    const auto actual_counts         = from_device<int>(cb.data(), b);
+    int failures                     = 0;
+    failures += verify_exact("zero-support licensed tokens", actual_out, expected);
+    failures += verify_exact("zero-support counts", actual_counts, expected_counts);
+    for (int row = 0; row < b; ++row) {
+        if (actual_counts[row] != 1) ++failures;
+        const int chosen = actual_out[row * (d + 1)];
+        const auto& all  = f.targets[row * (d + 1)];
+        const bool in_support =
+            std::any_of(all.begin(), all.end(), [&](const auto& c) { return c.id == chosen; });
+        if (!in_support) ++failures;
+    }
+    failures += ob.verify_guards("zero-support licensed") + cb.verify_guards("zero-support counts");
+    return failures;
+}
 } // namespace
 
 void add_vocabulary_sparse_cases(OpSuite& suite) {
+    suite.add("vocabulary_sparse/zero_support", run_zero_support,
+              {{"suite", "vocabulary_sparse"}});
     suite.add("vocabulary_sparse/dense_q",
               [] { return run(15, 8, 2, 7, F::Pattern::DenseQ, true); },
               {{"suite", "vocabulary_sparse"}});
