@@ -301,10 +301,14 @@ CommitResult Session::commit(PendingBatch&& batch,
                 s.speculative, feedback, decision, tx.could_speculate[b], output.drafts,
                 output.drafts, output.accepted_drafts, output.draft_confidences,
                 output.target_top1_probability);
-            if (tx.used_lookup && output.drafts && !decision.cancelled && !decision.failed) {
+            const std::uint32_t row_lookup =
+                tx.used_lookup
+                    ? output.drafts
+                    : (b < tx.row_lookup_lengths.size() ? tx.row_lookup_lengths[b] : 0U);
+            if (row_lookup && output.drafts && !decision.cancelled && !decision.failed) {
                 ++s.speculative.lookup_rounds;
-                s.speculative.lookup_drafted_tokens += output.drafts;
-                s.speculative.lookup_accepted_tokens += output.accepted_drafts;
+                s.speculative.lookup_drafted_tokens += std::min(row_lookup, output.drafts);
+                s.speculative.lookup_accepted_tokens += std::min(row_lookup, output.accepted_drafts);
             }
         }
         row.speculative = s.speculative;

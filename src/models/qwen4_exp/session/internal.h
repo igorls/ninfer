@@ -245,7 +245,8 @@ struct ComputeTransaction {
     std::vector<std::uint8_t> could_speculate;
     std::optional<speculative::CostQuery> cost_query;
     bool record_online_cost = true;
-    bool used_lookup = false;
+    bool used_lookup        = false;
+    std::vector<std::uint32_t> row_lookup_lengths;
     std::optional<ComputeResult> result;
     ExecutionSample observed_result;
     std::vector<runtime::CommitDecision> decisions;

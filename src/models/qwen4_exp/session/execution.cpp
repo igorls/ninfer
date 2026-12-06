@@ -352,8 +352,10 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                     std::ranges::any_of(candidates, [](const auto& c) { return c.count > 0; })) {
                     const auto k = p.shape.draft_tokens;
                     mtp.lookup_drafts.assign(members.size() * k, -1);
+                    tx.row_lookup_lengths.assign(members.size(), 0);
                     for (std::size_t b = 0; b < members.size(); ++b) {
                         const auto hit = std::min(candidates[b].count, extents[b]);
+                        tx.row_lookup_lengths[b] = hit;
                         std::copy_n(candidates[b].tokens.begin(), hit,
                                     mtp.lookup_drafts.begin() + b * k);
                     }
