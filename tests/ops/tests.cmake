@@ -150,3 +150,4 @@ target_link_libraries(ninfer_sliding_window_attention_test PRIVATE ninfer_op_sui
 include("${CMAKE_CURRENT_LIST_DIR}/quant/tests.cmake")
 
 include("${CMAKE_CURRENT_LIST_DIR}/draft_helpers/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/dflash2/tests.cmake")
