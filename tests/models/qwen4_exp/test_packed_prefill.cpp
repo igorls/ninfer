@@ -175,6 +175,7 @@ public:
         const rt::ExecutionTicket ticket{epoch(), ++command_,
                                          frames_.accept(std::move(reservation))};
         if (std::holds_alternative<q4::ContextWork>(work.operation)) {
+            last_context_actions = work.actions;
             events_.emplace_back(rt::ResultReady<q4::ExecutionTypes>{ticket, q4::ContextResult{}});
             retire(ticket);
         } else {
@@ -249,6 +250,7 @@ public:
 
     std::vector<q4::CommitRow> committed;
     std::vector<std::int32_t> hidden_layers;
+    q4::ContextActions last_context_actions;
 
 private:
     void retire(rt::ExecutionTicket ticket) {
@@ -531,6 +533,158 @@ void hidden_capture_accumulates_windows(
     require(session.abort(member).status == rt::ConsumeStatus::Consumed,
             "the hidden-state request did not release");
 }
+
+void dflash2_kv_copied_on_fork_and_device_capture(
+    const std::shared_ptr<const q4::ModelDefinition>& definition) {
+    constexpr std::size_t state_bytes = 256;
+    constexpr LayoutRegion dflash2_region{128, 64, 64};
+
+    const auto state_copies = [](const q4::ContextActions& actions) {
+        std::vector<models::context::RecordCopy> out;
+        if (const auto it = actions.find(0); it != actions.end())
+            for (const auto& op : it->second.operations)
+                if (const auto* copy = std::get_if<models::context::RecordCopy>(&op);
+                    copy && copy->image_count != 0)
+                    out.push_back(*copy);
+        return out;
+    };
+
+    const auto make_prompt = [](std::uint32_t count) {
+        models::qwen::PreparedPromptData data;
+        data.token_ids.assign(count, 42);
+        data.token_types.resize(count);
+        data.positions.resize(3 * count);
+        for (std::uint32_t axis = 0; axis < 3; ++axis)
+            std::iota(data.positions.begin() + axis * count,
+                      data.positions.begin() + (axis + 1) * count, 0);
+        return models::qwen::FrontendTestAccess::from_data(std::move(data));
+    };
+
+    const auto run_case = [&](std::optional<LayoutRegion> region, bool with_host) {
+        const auto spec = contract();
+        q4::SessionPlan plan{spec.shape, spec.batches};
+        plan.dflash2_kv = region;
+        plan.context    = {.ranks = {{0, 1 << 20, with_host ? (1ULL << 20) : 0ULL}},
+                           .state = {32, {{0, {{0, state_bytes, state_bytes}}}}},
+                           .pools = {{.pool_id       = 0,
+                                      .logical_pages = 64,
+                                      .histories     = 32,
+                                      .page_capacity = 2,
+                                      .table_rows    = batch,
+                                      .parts         = {{0, {512, 256}}}}},
+                           .metadata_budget_bytes = 16 << 20};
+        Executor executor(spec);
+        q4::Session session(q4::prepare_session(definition, std::move(plan)), executor);
+
+        // 1. Root binding clears state and emits no state copy.
+        const auto base0 = session.plan_request(
+            make_prompt(8), {.requested_output_tokens = 4, .allow_prefix_reuse = true});
+        const auto src0 = session.inspect_source(base0, {});
+        require(src0 && session.start_binding(base0, {0}, *src0, nullptr,
+                                              q4::ExecutionUnitKind::Prefill, 8),
+                "could not bind root sequence for dflash2_kv test");
+        auto bound0 = next<q4::ContextProgress>(session);
+        require(bound0.published && bound0.sequence, "root sequence binding was not published");
+        require(state_copies(executor.last_context_actions).empty(),
+                "root binding unexpectedly copied state");
+        const auto seq0 = *bound0.sequence;
+
+        // 2. Device-only Capture must copy dflash2_kv from source to write_destination.
+        const q4::ExecutionUnit unit0{seq0, q4::ExecutionUnitKind::Prefill, 8};
+        require(bool(session.reserve_units({&unit0, 1})), "could not reserve prefill unit");
+        const auto cap0 = session.prepare_capture(seq0, {}, rt::CaptureStorage::Device);
+        require(cap0 && cap0->reserved, "could not reserve device capture");
+        require(session.start_prefill(seq0).has_value(), "could not start prefill before capture");
+        const auto pf0 = next<q4::PrefillProgress>(session);
+        require(pf0.rows[0].capture_ready && !pf0.pending, "prefill did not stop at capture");
+        require(session.start_capture(seq0) == rt::ContextStart::Started,
+                "could not start device capture");
+        const auto cap0_done = next<q4::ContextProgress>(session);
+        require(cap0_done.published && !cap0_done.captured_checkpoints.empty(),
+                "device capture did not publish checkpoint");
+        const auto cap0_copies = state_copies(executor.last_context_actions);
+        if (region) {
+            require(cap0_copies.size() == 1 &&
+                        cap0_copies[0].source.memory == models::context::ContextMemory::Device &&
+                        cap0_copies[0].destination.memory ==
+                            models::context::ContextMemory::Device &&
+                        cap0_copies[0].source.bytes == region->bytes &&
+                        cap0_copies[0].destination.bytes == region->bytes &&
+                        static_cast<std::size_t>(cap0_copies[0].source.offset) % state_bytes ==
+                            region->offset &&
+                        static_cast<std::size_t>(cap0_copies[0].destination.offset) % state_bytes ==
+                            region->offset &&
+                        cap0_copies[0].source.offset != cap0_copies[0].destination.offset,
+                    "device capture did not schedule exact dflash2_kv D2D copy");
+        } else {
+            require(cap0_copies.empty(), "non-dflash2 device capture unexpectedly copied state");
+        }
+
+        // 3. Fork binding from the device checkpoint must copy dflash2_kv from source to destination.
+        const auto cp0   = cap0_done.captured_checkpoints.front();
+        const auto base1 = session.plan_request(
+            make_prompt(12), {.requested_output_tokens = 4, .allow_prefix_reuse = true});
+        const auto src1 = session.inspect_source(base1, cp0, /*consume=*/false);
+        require(src1 && session.start_binding(base1, {1}, *src1, nullptr,
+                                              q4::ExecutionUnitKind::Prefill, 4),
+                "could not start fork binding");
+        const auto bound1 = next<q4::ContextProgress>(session);
+        require(bound1.published && bound1.sequence && bound1.operations.state_forks == 1,
+                "fork binding did not publish a state fork");
+        const auto fork_copies = state_copies(executor.last_context_actions);
+        if (region) {
+            require(fork_copies.size() == 1 &&
+                        fork_copies[0].source.memory == models::context::ContextMemory::Device &&
+                        fork_copies[0].destination.memory ==
+                            models::context::ContextMemory::Device &&
+                        fork_copies[0].source.bytes == region->bytes &&
+                        fork_copies[0].destination.bytes == region->bytes &&
+                        static_cast<std::size_t>(fork_copies[0].source.offset) % state_bytes ==
+                            region->offset &&
+                        static_cast<std::size_t>(fork_copies[0].destination.offset) % state_bytes ==
+                            region->offset &&
+                        fork_copies[0].source.offset != fork_copies[0].destination.offset,
+                    "fork binding did not schedule exact dflash2_kv D2D copy");
+        } else {
+            require(fork_copies.empty(), "non-dflash2 fork binding unexpectedly copied state");
+        }
+        const auto seq1 = *bound1.sequence;
+
+        // 4. Host-backed Capture copies the full image D2H and must NOT emit an extra D2D copy.
+        if (with_host) {
+            const q4::ExecutionUnit unit1{seq1, q4::ExecutionUnitKind::Prefill, 4};
+            require(bool(session.reserve_units({&unit1, 1})),
+                    "could not reserve forked prefill unit");
+            const auto cap1 = session.prepare_capture(seq1, {}, rt::CaptureStorage::Host);
+            require(cap1 && cap1->reserved, "could not reserve host capture");
+            require(session.start_prefill(seq1).has_value(),
+                    "could not start forked prefill before host capture");
+            const auto pf1 = next<q4::PrefillProgress>(session);
+            require(pf1.rows[0].capture_ready && !pf1.pending,
+                    "forked prefill did not stop at host capture");
+            require(session.start_capture(seq1) == rt::ContextStart::Started,
+                    "could not start host capture");
+            const auto cap1_done = next<q4::ContextProgress>(session);
+            require(cap1_done.published && !cap1_done.captured_checkpoints.empty(),
+                    "host capture did not publish checkpoint");
+            const auto host_copies = state_copies(executor.last_context_actions);
+            require(host_copies.size() == 1 &&
+                        host_copies[0].source.memory == models::context::ContextMemory::Device &&
+                        host_copies[0].destination.memory ==
+                            models::context::ContextMemory::Host &&
+                        host_copies[0].source.bytes == state_bytes &&
+                        host_copies[0].destination.bytes == state_bytes,
+                    "host capture did not perform sole full-image D2H copy");
+        }
+
+        require(session.abort(seq1).status == rt::ConsumeStatus::Consumed &&
+                    session.abort(seq0).status == rt::ConsumeStatus::Consumed,
+                "could not release dflash2_kv test sequences");
+    };
+
+    run_case(dflash2_region, true);
+    run_case(std::nullopt, false);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -542,6 +696,7 @@ int main(int argc, char** argv) {
         mixed_session(definition);
         discovered_prefix_gate_follows_inserted_points(definition);
         hidden_capture_accumulates_windows(definition);
+        dflash2_kv_copied_on_fork_and_device_capture(definition);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

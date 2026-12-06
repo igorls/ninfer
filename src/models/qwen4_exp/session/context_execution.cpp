@@ -100,6 +100,10 @@ void SessionImpl::prepare_binding_resources(context::ContextReservation& reserve
     migration.own_state(*destination);
     if (bind.state_action == StateBindingAction::Root) {
         migration.clear_state();
+    } else if (bind.state_action == StateBindingAction::Fork) {
+        if (plan.dflash2_kv)
+            migration.add_state_group(bind.source_image, plan.dflash2_kv->offset,
+                                      plan.dflash2_kv->bytes);
     } else if (bind.state_action == StateBindingAction::Restore) {
         auto transfer = states.reserve_host_to_device(bind.source_image, *destination,
                                                       std::move(state_records));
