@@ -190,6 +190,26 @@ struct OutputEffects {
 };
 
 template <class StateT>
+__device__ __forceinline__ float4 load_state_float4_streaming(const StateT* source) {
+    static_assert(std::is_same_v<StateT, float> || std::is_same_v<StateT, __nv_bfloat16>);
+    if constexpr (std::is_same_v<StateT, float>) {
+        float4 value;
+        asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                     : "=f"(value.x), "=f"(value.y), "=f"(value.z), "=f"(value.w)
+                     : "l"(source));
+        return value;
+    } else {
+        uint2 packed;
+        asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(packed.x), "=r"(packed.y)
+                     : "l"(source));
+        const float2 low  = common::bf16x2_bits_to_float2(packed.x);
+        const float2 high = common::bf16x2_bits_to_float2(packed.y);
+        return make_float4(low.x, low.y, high.x, high.y);
+    }
+}
+
+template <class StateT>
 __device__ __forceinline__ void load_state_tile(float (&state)[kDvPerWarp][kQkPerLane],
                                                 const StateT* base,
                                                 const RecurrentCoordinates& coord) {
@@ -197,6 +217,21 @@ __device__ __forceinline__ void load_state_tile(float (&state)[kDvPerWarp][kQkPe
     for (int r = 0; r < kDvPerWarp; ++r) {
         load_qk_lane(state[r], base + static_cast<std::int64_t>(coord.dv_base + r) * kStateDim,
                      coord.dqk_base);
+    }
+}
+
+template <class StateT>
+__device__ __forceinline__ void load_state_tile_streaming(float (&state)[kDvPerWarp][kQkPerLane],
+                                                          const StateT* base,
+                                                          const RecurrentCoordinates& coord) {
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+        const float4 v = load_state_float4_streaming(
+            base + static_cast<std::int64_t>(coord.dv_base + r) * kStateDim + coord.dqk_base);
+        state[r][0] = v.x;
+        state[r][1] = v.y;
+        state[r][2] = v.z;
+        state[r][3] = v.w;
     }
 }
 

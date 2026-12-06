@@ -15,6 +15,7 @@ enum class ConvKernel {
     Q8Window,
     Q8Aggregate,
     Fp8Fused,
+    Fp8FusedA8,
     Nvfp4Decode,
     Nvfp4Window,
     Q8TmaBatch,

@@ -221,7 +221,7 @@ int run_suite(QType qtype, ops::GatedRmsNormGate gtype, ops::LinearPolicy policy
         cuda_synchronize(exec.stream());
 
         auto got = from_device_bf16(d_out.data(), ref.size());
-        const bool uses_a8 = (policy == ops::LinearPolicy::AllowA8 && m > 3);
+        const bool uses_a8 = (policy == ops::LinearPolicy::AllowA8 && m > 8);
         // Repo-standard FP8 A8 criterion (matches kFp8GdnInputProjA8Tolerance).
         const ReductionCriterion crit =
             uses_a8 ? ReductionCriterion{0.04, 1.0 / 256.0, 0.06}

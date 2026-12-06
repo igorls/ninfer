@@ -1394,6 +1394,8 @@ int run_fp8(QType format, std::int32_t kHidden) {
     failures += run_fp8_case(parent, 4, ops::LinearPolicy::A16Only, 5);
     failures += run_fp8_case(parent, 6, ops::LinearPolicy::A16Only, 7);
     failures += run_fp8_case(parent, 7, ops::LinearPolicy::A16Only, 8);
+    failures += run_fp8_case(parent, 8, ops::LinearPolicy::A16Only, 9);
+    failures += run_fp8_case(parent, 8, ops::LinearPolicy::AllowA8, 9);
     failures += run_fp8_case(parent, 9, ops::LinearPolicy::AllowA8, 10);
     failures += run_fp8_case(parent, 10, ops::LinearPolicy::AllowA8, 11);
     failures += run_fp8_case(parent, 10, ops::LinearPolicy::A16Only, 11);
@@ -1439,6 +1441,8 @@ int run_fp8(QType format, std::int32_t kHidden) {
             });
     };
     failures += run_batched(4, 2, {4, 2}, 937U);
+    failures += run_batched(8, 5, {8, 6, 4, 2, 1}, 947U);
+    failures += run_batched(8, 8, {8, 7, 5, 4, 3, 2, 1, 8}, 943U);
     failures += run_batched(16, 8, {16, 13, 11, 7, 5, 3, 2, 1}, 941U);
     const ops::ProjectionWeights fp8_a8 =
         ops::SingleProjectionWeight{parent.view(), ops::LinearPolicy::AllowA8};

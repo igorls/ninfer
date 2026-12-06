@@ -31,6 +31,34 @@ void add_two_output_cases(Suite& suite) {
         calls.push_back({.t = 0, .policy = Policy::AllowA8, .workspace_intervals = true});
         add_profile(suite, profile, std::move(calls));
     }
+    {
+        Profile profile{2048,
+                        {{QType::FP8_E4M3FN_ROW_FP32, 640, 487U}},
+                        {512, 128},
+                        {{0, 512, 128}, {512, 128, 128}},
+                        a16};
+        std::vector<Invocation> calls{{.t = 0, .validate_operands = true}};
+        for (int t : {1, 2, 4, 8, 16, 17, 32, 33, 48, 49, 64, 65, 96, 128, 129, 256, 257})
+            calls.push_back({.t           = t,
+                             .policy      = t > 64 ? Policy::AllowA8 : Policy::A16Only,
+                             .input_seed  = 491U,
+                             .sample_rows = 31,
+                             .full_rows   = t == 1 || t == 64});
+        for (int t : {49, 64})
+            calls.push_back({.t           = t,
+                             .policy      = Policy::AllowA8,
+                             .input_seed  = 491U,
+                             .sample_rows = 31});
+        for (int t : {1, 8, 64, 129})
+            calls.push_back({.t            = t,
+                             .policy       = t > 64 ? Policy::AllowA8 : Policy::A16Only,
+                             .graph        = true,
+                             .input_seed   = 491U,
+                             .changed_seed = 499U,
+                             .sample_rows  = 31});
+        calls.push_back({.t = 0, .policy = Policy::AllowA8, .workspace_intervals = true});
+        add_profile(suite, profile, std::move(calls));
+    }
 #endif
 #if NINFER_TARGET_SPARK
     {
