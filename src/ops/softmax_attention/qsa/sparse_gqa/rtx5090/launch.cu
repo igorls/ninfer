@@ -3,6 +3,7 @@
 #include "ops/common/host/launch.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/prefill.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/compact.cuh"
+#include "ops/softmax_attention/qsa/sparse_gqa/grouped.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/merge.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/compact_schedule.h"
 
@@ -60,6 +61,18 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
     if constexpr (SinglePacket) {
         if (plan.instance == SparseGqaInstance::FullPrefix) {
             submit.template operator()<64, 4, true>();
+        } else if constexpr (Storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 &&
+                             QueryHeads == 16 && KvHeads == 2) {
+            if (plan.instance == SparseGqaInstance::Grouped) {
+                constexpr auto kernel =
+                    sparse_gqa_union_grouped_kernel<VectorCache, QueryHeads, KvHeads, Ragged>;
+                constexpr int bytes = sizeof(SparseGqaUnionStorage);
+                const int shared    = common::prepare_shared<bytes, kernel, true>();
+                const int groups    = (queries + kUnionGroupedQueries - 1) / kUnionGroupedQueries;
+                kernel<<<grid(groups), 256, shared, execution.stream()>>>(a, queries);
+            } else {
+                submit.template operator()<16, 1, false>();
+            }
         } else if constexpr (Storage == KvCacheStorage::BFloat16) {
             if constexpr (KvHeads == 4) {
                 if (plan.key_rows == 32)
