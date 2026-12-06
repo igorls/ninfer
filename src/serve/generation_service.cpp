@@ -527,6 +527,112 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     return prepared;
 }
 
+ninfer::PreparedPrompt GenerationService::prepare_prompt(const GenerationRequest& request,
+                                                         std::function<bool()> is_cancelled,
+                                                         ContextCacheHints context_cache) const {
+    is_cancelled = preparation_cancellation(std::move(is_cancelled));
+    const Clock::time_point deadline =
+        Clock::now() + std::chrono::milliseconds(options_.launch.engine.pending_timeout_ms);
+    try {
+        ninfer::PromptInput input = acquire_prompt_input(request, deadline, is_cancelled);
+        std::vector<PromptCacheMarker> protocol_markers = std::move(input.context_cache.markers);
+        const bool protocol_allows_engine_automatic =
+            input.context_cache.allow_engine_automatic_shared_prefixes;
+        input.context_cache = std::move(context_cache);
+        input.context_cache.markers.insert(input.context_cache.markers.end(),
+                                           std::make_move_iterator(protocol_markers.begin()),
+                                           std::make_move_iterator(protocol_markers.end()));
+        input.context_cache.allow_engine_automatic_shared_prefixes =
+            input.context_cache.allow_engine_automatic_shared_prefixes &&
+            protocol_allows_engine_automatic;
+        check_preparation_control(deadline, is_cancelled);
+        const PreparationControl control{
+            .deadline     = deadline,
+            .cancellation = CancellationView(is_cancelled),
+        };
+        return engine_->prepare(std::move(input), control);
+    } catch (const ApiException&) { throw; } catch (const ninfer::RequestError& exception) {
+        throw_request_error(exception, request.constraint_param);
+    } catch (const std::invalid_argument& exception) {
+        throw_invalid_input(exception, "invalid_prompt");
+    }
+}
+
+PreparedRequest GenerationService::submit_prepared_prompt(
+    const GenerationRequest& request, ninfer::PreparedPrompt prompt,
+    GenerationConsumerMode consumer_mode, ninfer::GenerationObservationOptions observation,
+    std::function<bool()> is_cancelled) const {
+    is_cancelled = preparation_cancellation(std::move(is_cancelled));
+    PreparedRequest prepared;
+    prepared.constraint_param = request.constraint_param;
+    for (const auto& tool : request.tools) prepared.tool_schema_params.push_back(tool.schema_param);
+    const PromptOptionInputs semantics =
+        resolve_prompt_semantics(request, options_, engine_->prompt_capabilities());
+    ninfer::RequestOptions request_options = to_request_options(
+        request, options_, semantics, options_.launch.engine.context_cache.enabled);
+    if (request.logprobs) {
+        ninfer::TokenLogprobOptions& logprobs = request_options.execution.logprobs;
+        logprobs.enabled                      = true;
+        logprobs.top                          = static_cast<std::uint32_t>(request.top_logprobs);
+        logprobs.prompt_positions             = request.logprob_prompt_positions;
+        prepared.logprob_prompt_positions     = request.logprob_prompt_positions;
+        logprobs.candidates.reserve(request.logprob_candidates.size());
+        for (const LogprobCandidate& candidate : request.logprob_candidates) {
+            if (candidate.token_id) {
+                if (*candidate.token_id < 0 ||
+                    *candidate.token_id > std::numeric_limits<ninfer::TokenId>::max()) {
+                    const std::invalid_argument error("logprob candidate token id is out of range");
+                    throw_invalid_input(error, "invalid_logprob_candidate");
+                }
+                logprobs.candidates.push_back(static_cast<ninfer::TokenId>(*candidate.token_id));
+                continue;
+            }
+            const std::vector<ninfer::TokenId> tokens = engine_->tokenize_text(candidate.text);
+            if (tokens.size() != 1) {
+                const std::invalid_argument error("logprob candidate \"" + candidate.text +
+                                                  "\" encodes to " + std::to_string(tokens.size()) +
+                                                  " tokens; each candidate must be one token");
+                throw_invalid_input(error, "invalid_logprob_candidate");
+            }
+            logprobs.candidates.push_back(tokens.front());
+        }
+    }
+    prepared.thinking_budget     = request_options.execution.thinking.budget;
+    prepared.reasoning_effort    = semantics.reasoning_effort;
+    prepared.preserve_thinking   = semantics.preserve_thinking ? semantics.preserve_thinking
+                                                               : semantics.defaults.preserve_thinking;
+    prepared.lifetime = acquire_request_lifetime(DeadlinePolicy::ClientPendingTimeout);
+    try {
+        check_preparation_control(prepared.lifetime->deadline, is_cancelled);
+        prepared.enable_thinking = prompt.summary().thinking_enabled;
+        if (!prepared.enable_thinking) { prepared.thinking_budget.reset(); }
+        prepared.prompt_tokens           = static_cast<int>(prompt.summary().prompt_tokens);
+        prepared.preparation             = prompt.preparation_stats();
+        prepared.service_prepare_seconds = std::max(
+            0.0, std::chrono::duration<double>(Clock::now() - prepared.lifetime->started).count() -
+                     prepared.preparation.seconds);
+        if (observation.first_token) {
+            observation.first_token = [callback = std::move(observation.first_token),
+                                       seconds  = prepared.service_prepare_seconds](
+                                          ninfer::GenerationFirstTokenObservation first) {
+                first.prepare_seconds += seconds;
+                callback(first);
+            };
+        }
+        prepared.generation = engine_->submit(std::move(prompt), std::move(request_options),
+                                              consumer_mode == GenerationConsumerMode::Streaming
+                                                  ? ninfer::OutputConsumerMode::Streaming
+                                                  : ninfer::OutputConsumerMode::Aggregate,
+                                              std::move(observation), prepared.lifetime->deadline);
+        prepared.sampling   = prepared.generation.resolved_sampling();
+    } catch (const ApiException&) { throw; } catch (const ninfer::RequestError& exception) {
+        throw_request_error(exception, request.constraint_param, prepared.tool_schema_params);
+    } catch (const std::invalid_argument& exception) {
+        throw_invalid_input(exception, "invalid_prompt");
+    }
+    return prepared;
+}
+
 ninfer::PromptInput GenerationService::acquire_prompt_input(
     const GenerationRequest& request, Clock::time_point deadline,
     const std::function<bool()>& is_cancelled) const {

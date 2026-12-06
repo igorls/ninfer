@@ -91,6 +91,14 @@ struct CoreKind<std::unique_ptr<runtime::CausalScoreCore<Instance>>> {
     static constexpr bool scoring    = true;
 };
 
+template <class Frontend>
+constexpr bool kSupportsContinuationTokenAppend =
+    requires(const Frontend& frontend,
+             const std::remove_cvref_t<decltype(frontend.prepare_tokens({}))>& base,
+             std::span<const TokenId> suffix, bool clear_cache) {
+        frontend.append_continuation_tokens(base, suffix, clear_cache);
+    };
+
 } // namespace
 
 class PreparedPrompt::Impl {
@@ -110,6 +118,13 @@ public:
         : summary(prompt.summary()), prepare(prompt.preparation_stats()),
           sampling(frontend.sampling_for(prompt)), domain(frontend.identity()),
           value(std::make_unique<ModelPayload<Prompt>>(std::move(prompt))) {}
+
+    template <class Prompt>
+    const Prompt& view() const {
+        const auto* selected = dynamic_cast<const ModelPayload<Prompt>*>(value.get());
+        if (!selected) throw std::logic_error("prepared prompt has a different model input type");
+        return selected->value;
+    }
 
     template <class Prompt>
     Prompt take() {
@@ -384,6 +399,52 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
         impl_->active);
     if (prepared->summary.prompt_tokens > impl_->options.max_context)
         throw std::logic_error("target Frontend admitted prompt tokens beyond capacity");
+    return PreparedPrompt(std::move(prepared));
+}
+
+bool Engine::supports_continuation_token_append() const noexcept {
+    if (impl_ == nullptr) { return false; }
+    return std::visit(
+        [](const auto& instance) noexcept {
+            using Frontend = std::remove_cvref_t<decltype(instance->frontend)>;
+            return kSupportsContinuationTokenAppend<Frontend>;
+        },
+        impl_->active);
+}
+
+PreparedPrompt Engine::append_continuation_tokens(const PreparedPrompt& base,
+                                                  std::span<const TokenId> suffix,
+                                                  bool clear_cache_opportunities) const {
+    nvtx::ScopedRange prepare_range(nvtx::Name::FrontendPrepare, nvtx::Category::Runtime,
+                                    static_cast<std::uint64_t>(suffix.size()));
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (!base) { throw std::logic_error("PreparedPrompt is empty"); }
+    if (base.impl_->domain != impl_->frontend_domain) {
+        throw std::logic_error("PreparedPrompt belongs to a different Engine");
+    }
+    const std::size_t total_tokens =
+        static_cast<std::size_t>(base.impl_->summary.prompt_tokens) + suffix.size();
+    if (total_tokens > impl_->options.max_context) {
+        throw RequestError(
+            RequestErrorKind::ContextLengthExceeded,
+            runtime::context_length_error_message(total_tokens, impl_->options.max_context));
+    }
+    auto prepared = std::visit(
+        [&](const auto& instance) -> std::unique_ptr<PreparedPrompt::Impl> {
+            using Frontend = std::remove_cvref_t<decltype(instance->frontend)>;
+            using Prompt   = std::remove_cvref_t<decltype(instance->frontend.prepare_tokens({}))>;
+            if constexpr (kSupportsContinuationTokenAppend<Frontend>) {
+                auto value = instance->frontend.append_continuation_tokens(
+                    base.impl_->view<Prompt>(), suffix, clear_cache_opportunities);
+                return std::make_unique<PreparedPrompt::Impl>(instance->frontend, std::move(value));
+            } else {
+                throw std::logic_error(
+                    "target Frontend does not support continuation token append");
+            }
+        },
+        impl_->active);
+    if (prepared->summary.prompt_tokens > impl_->options.max_context)
+        throw std::logic_error("target Frontend admitted a prompt beyond Engine capacity");
     return PreparedPrompt(std::move(prepared));
 }
 

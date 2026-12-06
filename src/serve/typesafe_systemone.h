@@ -43,10 +43,14 @@ constexpr std::size_t kMaximumImageOccurrences    = 1024;
 
 struct SystemOneImage {
     std::string reference;
-    // The image as a base64 data URI, its JPEG EXIF orientation cleared: TypeSafe drops image
-    // metadata, so the model sees the stored pixel grid.
-    std::string data_uri;
+    std::string media_type; // e.g. "image/png" or "image/jpeg"
+    // Decoded image bytes with JPEG EXIF orientation cleared: TypeSafe drops image metadata, so
+    // the model sees the stored pixel grid. Shared across internal branches without base64 churn.
+    std::shared_ptr<const std::vector<std::uint8_t>> raw_bytes;
     std::size_t bytes = 0; // decoded size
+
+    // Lazily formats a base64 data URI for external Chat Completions JSON rendering and tests.
+    [[nodiscard]] std::string data_uri() const;
 };
 
 // Prompt content in reading order: text, and images by index into SystemOneRequest::images.
@@ -218,11 +222,41 @@ struct SystemOneRequest {
 
 struct SystemOneTurn {
     enum class Role : std::uint8_t { System, User, Assistant };
+    // Optional in-turn prefix cache boundary inside `content.parts()[part]`, placed right after
+    // `text_bytes` bytes (or after the image part when `parts()[part].image` is set). Lowering
+    // splits that text part into two adjacent text parts with zero separator, keeping rendered
+    // bytes and tokens 100% identical while publishing a MessagePartBoundary checkpoint.
+    struct PrefixBreakpoint {
+        std::size_t part       = 0;
+        std::size_t text_bytes = 0;
+    };
+
     Role role = Role::User;
     SystemOneContent content;
     bool cache_breakpoint = false; // an explicit prompt-cache boundary after this turn
+    std::optional<PrefixBreakpoint> prefix_breakpoint;
 };
 using SystemOneMessages = std::vector<SystemOneTurn>;
+
+struct SystemOneBranchOptions {
+    std::uint32_t max_tokens = 1;
+    bool logprobs            = true;
+    std::vector<ninfer::TokenId> candidates;
+    bool publish              = false;
+    bool allow_packed_prefill = true;
+    bool enable_thinking      = false;
+    std::optional<std::uint32_t> thinking_budget;
+    ninfer::PromptContinuationMode continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+    std::optional<ninfer::OutputConstraint> constraint;
+    std::string constraint_param;
+};
+
+// Lowers System One turns and decoded image bytes directly into a protocol-neutral
+// GenerationRequest, bypassing OpenAI JSON serialisation/parsing and base64 round-trips.
+[[nodiscard]] GenerationRequest
+build_systemone_generation_request(const SystemOneMessages& messages,
+                                   const std::vector<SystemOneImage>& images,
+                                   const SystemOneBranchOptions& options);
 
 // The Chat Completions messages a prompt runs as. Content without images stays a string, so a
 // text-only prompt keeps its bytes; images become `image_url` parts with the asset's data URI.

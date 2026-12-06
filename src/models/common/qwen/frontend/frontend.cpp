@@ -532,6 +532,68 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
     return PreparedPrompt(std::move(prepared));
 }
 
+PreparedPrompt Frontend::append_continuation_tokens(const PreparedPrompt& base,
+                                                    std::span<const TokenId> suffix,
+                                                    bool clear_cache_opportunities) const {
+    if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
+    if (base.data_ == nullptr || base.data_->token_ids.empty()) {
+        throw std::invalid_argument("base prepared prompt is empty");
+    }
+    const auto start            = Clock::now();
+    const std::size_t old_count = base.data_->token_ids.size();
+    const std::size_t new_count = old_count + suffix.size();
+    if (new_count > impl_->max_context) {
+        throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                           runtime::context_length_error_message(new_count, impl_->max_context));
+    }
+    (void)checked_token_count(new_count);
+    for (const TokenId token : suffix) {
+        if (!impl_->tokenizer->is_valid_token(token)) {
+            throw std::out_of_range("prompt token is outside the checkpoint vocabulary: " +
+                                    std::to_string(token));
+        }
+    }
+    if (base.data_->positions.size() != 3U * old_count ||
+        base.data_->token_types.size() != old_count) {
+        throw std::invalid_argument("base prepared prompt metadata is inconsistent");
+    }
+    auto prepared              = std::make_unique<PreparedPromptData>(*base.data_);
+    PreparedPromptData& result = *prepared;
+    if (clear_cache_opportunities) {
+        result.context_cache.opportunities.clear();
+        result.context_cache.semantic_boundaries.clear();
+        result.context_cache.automatic_checkpoints = false;
+        result.context_cache.update_session_index  = false;
+    }
+    if (!suffix.empty()) {
+        result.token_ids.insert(result.token_ids.end(), suffix.begin(), suffix.end());
+        result.token_types.resize(new_count, 0);
+        const std::int32_t last_pos = std::max({base.data_->positions[old_count - 1U],
+                                                base.data_->positions[2U * old_count - 1U],
+                                                base.data_->positions[3U * old_count - 1U]});
+        std::vector<std::int32_t> positions(3U * new_count);
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            std::copy_n(base.data_->positions.data() + axis * old_count, old_count,
+                        positions.data() + axis * new_count);
+            for (std::size_t i = 0; i < suffix.size(); ++i) {
+                positions[axis * new_count + old_count + i] =
+                    last_pos + 1 + static_cast<std::int32_t>(i);
+            }
+        }
+        result.positions = std::move(positions);
+    }
+    result.prepare.tokenize_seconds              = 0.0;
+    result.prepare.media_preprocess_seconds      = 0.0;
+    result.prepare.media_preprocess_work_seconds = 0.0;
+    result.prepare.media_cache_hits              = 0;
+    result.prepare.media_cache_misses            = 0;
+    result.prepare.media_singleflight_waits      = 0;
+    result.prepare.built_patch_bytes             = 0;
+    result.prepare.reused_patch_bytes            = 0;
+    result.prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();
+    return PreparedPrompt(std::move(prepared));
+}
+
 std::vector<TokenId> Frontend::tokenize_text(std::string_view text) const {
     if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
     return impl_->tokenizer->encode(text);

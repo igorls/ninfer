@@ -252,11 +252,14 @@ std::vector<SystemOneImage> parse_assets(const Json* assets, const SystemOneTran
                 systemone_too_large("The request's images are larger than 32 MiB together.");
             }
             (void)ninfer::media::decode::clear_exif_orientation(bytes);
+            std::string media_type = image_media_type(bytes, format);
+            const std::size_t size = bytes.size();
+            auto shared_bytes      = std::make_shared<std::vector<std::uint8_t>>(std::move(bytes));
             images.push_back(SystemOneImage{
-                .reference = reference,
-                .data_uri  = "data:" + image_media_type(bytes, format) + ";base64," +
-                            base64_encode(bytes),
-                .bytes     = bytes.size(),
+                .reference  = reference,
+                .media_type = std::move(media_type),
+                .raw_bytes  = std::move(shared_bytes),
+                .bytes      = size,
             });
         }
     }
@@ -985,7 +988,7 @@ Json chat_content(const SystemOneContent& content, const std::vector<SystemOneIm
     for (const SystemOneContent::Part& part : content.parts()) {
         if (part.image) {
             parts.push_back(Json{{"type", "image_url"},
-                                 {"image_url", Json{{"url", images.at(*part.image).data_uri}}}});
+                                 {"image_url", Json{{"url", images.at(*part.image).data_uri()}}}});
         } else {
             parts.push_back(Json{{"type", "text"}, {"text", part.text}});
         }
@@ -997,6 +1000,11 @@ Json chat_content(const SystemOneContent& content, const std::vector<SystemOneIm
 
 } // namespace
 
+std::string SystemOneImage::data_uri() const {
+    if (!raw_bytes) { return {}; }
+    return "data:" + media_type + ";base64," + base64_encode(*raw_bytes);
+}
+
 Json systemone_chat_messages(const SystemOneMessages& messages,
                              const std::vector<SystemOneImage>& images) {
     Json out = Json::array();
@@ -1005,6 +1013,100 @@ Json systemone_chat_messages(const SystemOneMessages& messages,
                            {"content", chat_content(turn.content, images, turn.cache_breakpoint)}});
     }
     return out;
+}
+
+GenerationRequest build_systemone_generation_request(const SystemOneMessages& messages,
+                                                     const std::vector<SystemOneImage>& images,
+                                                     const SystemOneBranchOptions& options) {
+    GenerationRequest req;
+    req.max_tokens                             = options.max_tokens;
+    req.sampling.temperature                   = 0.0;
+    req.enable_thinking                        = options.enable_thinking;
+    req.thinking_budget                        = options.thinking_budget;
+    req.continuation                           = options.continuation;
+    req.allow_packed_prefill                   = options.allow_packed_prefill;
+    req.prompt_cache_read_only                 = !options.publish;
+    req.allow_engine_automatic_shared_prefixes = !options.publish;
+    req.logprobs                               = options.logprobs;
+    if (options.logprobs) {
+        req.logprob_candidates.reserve(options.candidates.size());
+        for (const ninfer::TokenId id : options.candidates) {
+            req.logprob_candidates.push_back(
+                LogprobCandidate{.token_id = static_cast<std::int64_t>(id)});
+        }
+    }
+    if (options.constraint) {
+        req.constraint       = *options.constraint;
+        req.constraint_param = options.constraint_param;
+    }
+
+    req.messages.reserve(messages.size());
+    for (const SystemOneTurn& turn : messages) {
+        ChatTurn chat_turn;
+        switch (turn.role) {
+        case SystemOneTurn::Role::System:
+            chat_turn.role = ChatRole::System;
+            break;
+        case SystemOneTurn::Role::User:
+            chat_turn.role = ChatRole::User;
+            break;
+        case SystemOneTurn::Role::Assistant:
+            chat_turn.role = ChatRole::Assistant;
+            break;
+        }
+        const auto& src_parts = turn.content.parts();
+        chat_turn.content.reserve(src_parts.size() +
+                                  (options.publish && turn.prefix_breakpoint ? 1U : 0U));
+        for (std::size_t p = 0; p < src_parts.size(); ++p) {
+            const SystemOneContent::Part& part = src_parts[p];
+            const bool split_here =
+                options.publish && turn.prefix_breakpoint && turn.prefix_breakpoint->part == p;
+            if (part.image) {
+                const SystemOneImage& img = images.at(*part.image);
+                ContentPart cp;
+                cp.kind              = ContentKind::Image;
+                cp.type_raw          = "image_url";
+                cp.source.kind       = ninfer::product::media_acquire::SourceKind::Bytes;
+                cp.source.media_type = img.media_type;
+                if (img.raw_bytes) { cp.source.bytes = *img.raw_bytes; }
+                if (split_here) { cp.cache_boundary_after = CacheBoundary{}; }
+                chat_turn.content.push_back(std::move(cp));
+            } else if (split_here && turn.prefix_breakpoint->text_bytes > 0 &&
+                       turn.prefix_breakpoint->text_bytes < part.text.size()) {
+                const std::size_t cut = turn.prefix_breakpoint->text_bytes;
+                ContentPart prefix_part;
+                prefix_part.kind                 = ContentKind::Text;
+                prefix_part.type_raw             = "text";
+                prefix_part.text                 = part.text.substr(0, cut);
+                prefix_part.cache_boundary_after = CacheBoundary{};
+                chat_turn.content.push_back(std::move(prefix_part));
+
+                ContentPart suffix_part;
+                suffix_part.kind     = ContentKind::Text;
+                suffix_part.type_raw = "text";
+                suffix_part.text     = part.text.substr(cut);
+                chat_turn.content.push_back(std::move(suffix_part));
+            } else {
+                ContentPart cp;
+                cp.kind     = ContentKind::Text;
+                cp.type_raw = "text";
+                cp.text     = part.text;
+                if (split_here) { cp.cache_boundary_after = CacheBoundary{}; }
+                chat_turn.content.push_back(std::move(cp));
+            }
+        }
+        if (chat_turn.content.empty()) {
+            ContentPart empty;
+            empty.kind     = ContentKind::Text;
+            empty.type_raw = "text";
+            chat_turn.content.push_back(std::move(empty));
+        }
+        if (options.publish && turn.cache_breakpoint) {
+            chat_turn.content.back().cache_boundary_after = CacheBoundary{};
+        }
+        req.messages.push_back(std::move(chat_turn));
+    }
+    return req;
 }
 
 std::size_t policy_option_count(const SystemOneQuestion& question) {
@@ -1295,22 +1397,38 @@ SystemOneLetterPrompt build_letter_prompt(const SystemOneRequest& request,
     }
     std::string system;
     SystemOneContent user;
+    const auto record_prefix_breakpoint = [](const SystemOneContent& prefix)
+        -> std::optional<SystemOneTurn::PrefixBreakpoint> {
+        if (prefix.parts().empty()) { return std::nullopt; }
+        const std::size_t part = prefix.parts().size() - 1;
+        const auto& last       = prefix.parts().back();
+        return SystemOneTurn::PrefixBreakpoint{
+            .part       = part,
+            .text_bytes = last.image ? 0 : last.text.size(),
+        };
+    };
+    std::optional<SystemOneTurn::PrefixBreakpoint> prefix_breakpoint;
     if (framed) {
         system = "Evaluate the evidence against the criterion. Reply with only the selected "
                  "option token.";
-        user = "Evidence:\n" + request.state + "\n\nCriterion:\n" + question_or_default(question) +
-               "\n\nOptions" +
-               (score ? std::string(" (levels ordered lowest to highest)") : std::string()) +
-               ":\n" + lines + "\n\nSelected option token:";
+        user              = "Evidence:\n" + request.state + "\n\n";
+        prefix_breakpoint = record_prefix_breakpoint(user);
+        user += "Criterion:\n" + question_or_default(question) + "\n\nOptions" +
+                (score ? std::string(" (levels ordered lowest to highest)") : std::string()) +
+                ":\n" + lines + "\n\nSelected option token:";
     } else {
         system = "You are a decision engine. You read a state and answer one bounded question by "
                  "choosing exactly one of the given options. Reply with the option letter only.";
-        user = "State:\n" + request.state + "\n\n" + question_or_default(question) +
-               (score ? "\n\nLevels, lowest to highest:" : "\n\nOptions:") + "\n" + lines +
-               "\n\nAnswer with the letter of the best option.";
+        user              = "State:\n" + request.state + "\n\n";
+        prefix_breakpoint = record_prefix_breakpoint(user);
+        user += question_or_default(question) +
+                (score ? "\n\nLevels, lowest to highest:" : "\n\nOptions:") + "\n" + lines +
+                "\n\nAnswer with the letter of the best option.";
     }
     prompt.messages = {SystemOneTurn{.role = SystemOneTurn::Role::System, .content = system},
-                       SystemOneTurn{.role = SystemOneTurn::Role::User, .content = std::move(user)}};
+                       SystemOneTurn{.role              = SystemOneTurn::Role::User,
+                                     .content           = std::move(user),
+                                     .prefix_breakpoint = prefix_breakpoint}};
     return prompt;
 }
 

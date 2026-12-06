@@ -179,6 +179,26 @@ public:
                                           ninfer::GenerationObservationOptions observation = {},
                                           std::function<bool()> is_cancelled               = {},
                                           ContextCacheHints context_cache = {}) const;
+    // Frontend-only preparation returning a reusable PreparedPrompt without submitting to Engine.
+    [[nodiscard]] ninfer::PreparedPrompt
+    prepare_prompt(const GenerationRequest& req, std::function<bool()> is_cancelled = {},
+                   ContextCacheHints context_cache = {}) const;
+    [[nodiscard]] bool supports_continuation_token_append() const noexcept {
+        return engine_->supports_continuation_token_append();
+    }
+    [[nodiscard]] ninfer::PreparedPrompt
+    append_continuation_tokens(const ninfer::PreparedPrompt& base,
+                               std::span<const ninfer::TokenId> suffix,
+                               bool clear_cache_opportunities = true) const {
+        return engine_->append_continuation_tokens(base, suffix, clear_cache_opportunities);
+    }
+    // Submits a pre-built PreparedPrompt (e.g. cloned via append_continuation_tokens) directly to
+    // the Engine without re-running media acquisition, Jinja rendering, or tokenization.
+    [[nodiscard]] PreparedRequest
+    submit_prepared_prompt(const GenerationRequest& req, ninfer::PreparedPrompt prompt,
+                           GenerationConsumerMode consumer_mode,
+                           ninfer::GenerationObservationOptions observation = {},
+                           std::function<bool()> is_cancelled               = {}) const;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const;
     // Frontend-only preparation: inspect template boundaries without submitting generation.

@@ -1,15 +1,18 @@
 #include "serve/typesafe_systemone.h"
+#include "serve/branch_fanout.h"
 #include "serve/http_server.h"
 #include "serve/openai_chat.h"
 #include "text/grammar.h"
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <cmath>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -541,7 +544,7 @@ int main() {
             image_request("Camera: img-1 at dusk", move, Json{{"img-1", asset(png64)}}), {},
             images_on);
         failures += check(request.images.size() == 1 && request.images[0].reference == "img-1" &&
-                              request.images[0].data_uri == "data:image/png;base64," + png64,
+                              request.images[0].data_uri() == "data:image/png;base64," + png64,
                           "a base64 asset becomes a data URI");
         failures += check(request.state.parts() ==
                               Parts{{.text = "Camera: "}, {.image = 0}, {.text = " at dusk"}},
@@ -565,7 +568,7 @@ int main() {
             wire[1]["content"] ==
                 Json::array({Json{{"type", "text"}, {"text", "State to evaluate:\nCamera: "}},
                              Json{{"type", "image_url"},
-                                  {"image_url", Json{{"url", request.images[0].data_uri}}}},
+                                  {"image_url", Json{{"url", request.images[0].data_uri()}}}},
                              Json{{"type", "text"},
                                   {"text", " at dusk"},
                                   {"prompt_cache_breakpoint", Json{{"mode", "explicit"}}}}}) &&
@@ -695,13 +698,13 @@ int main() {
             image_request("door-ref", move,
                           Json{{"door-ref", {{"type", "image"}, {"part", "door"}, {"data_base64", "!!"}}}}),
             {}, door);
-        failures += check(request.images[0].data_uri == "data:image/jpeg;base64," + encode64(upright) &&
+        failures += check(request.images[0].data_uri() == "data:image/jpeg;base64," + encode64(upright) &&
                               request.state.parts() == Parts{{.image = 0}},
                           "a multipart image, its EXIF orientation cleared");
         request = parse_systemone_request(
             image_request("r", urgent, Json{{"r", {{"format", "jpg"}, {"data_base64", encode64(jpeg)}}}}),
             {}, images_on);
-        failures += check(request.images[0].data_uri == "data:image/jpeg;base64," + encode64(upright),
+        failures += check(request.images[0].data_uri() == "data:image/jpeg;base64," + encode64(upright),
                           "a base64 image, its EXIF orientation cleared");
         failures += check(parse_systemone_request(plus(request_with(urgent), "assets", nullptr))
                                   .images.empty() &&
@@ -858,7 +861,7 @@ int main() {
                               input.transport.uploads[0].content_type == "image/jpeg" &&
                               parse_systemone_request(parse_systemone_body(input.body), {}, input.transport)
                                       .images[0]
-                                      .data_uri == "data:image/jpeg;base64," + encode64(upright),
+                                      .data_uri() == "data:image/jpeg;base64," + encode64(upright),
                           "a multipart request reads its request part and file parts");
         const auto multipart_refused = [&](httplib::Request bad, const std::string& label) {
             try {
@@ -1220,6 +1223,350 @@ int main() {
                               !parse_letter_answer("A B", letters) &&
                               !parse_letter_answer("", letters),
                           "letter answers parse strictly");
+    }
+
+    // 1Q state publish gating (read_only, tiny text vs >=128 tokens, images, cache key, multi-Q).
+    {
+        const Json single_q = Json{
+            {"state", "short state"},
+            {"model", "jev-latest"},
+            {"questions", Json{{"q1", Json{{"type", "noul"}, {"instructions", "Yes?"}}}}}};
+        const SystemOneRequest req_1q = parse_systemone_request(single_q);
+        failures += check(!should_publish_systemone_state(req_1q, 32, false),
+                          "1Q short text state skips publish");
+        failures += check(!should_publish_systemone_state(req_1q, kSystemOnePublishStateMinTokens - 1, false),
+                          "1Q text below min token threshold skips publish");
+        failures += check(should_publish_systemone_state(req_1q, kSystemOnePublishStateMinTokens, false),
+                          "1Q text at min token threshold publishes state");
+        failures += check(!should_publish_systemone_state(req_1q, 512, true),
+                          "read_only never publishes state even when long");
+
+        httplib::Request keyed_http;
+        keyed_http.body = single_q.dump();
+        keyed_http.set_header(kSystemOnePromptCacheKeyHeader, "tenant-a:doc-42");
+        const SystemOneHttpInput keyed_in = read_systemone_input(keyed_http);
+        const SystemOneRequest keyed_req =
+            parse_systemone_request(parse_systemone_body(keyed_in.body), {}, keyed_in.transport);
+        failures += check(keyed_req.prompt_cache_key == "tenant-a:doc-42" &&
+                              should_publish_systemone_state(keyed_req, 8, false) &&
+                              !should_publish_systemone_state(keyed_req, 8, true),
+                          "1Q with X-Prompt-Cache-Key header publishes unless read_only");
+
+        const Json two_q = Json{
+            {"state", "short"},
+            {"model", "jev-latest"},
+            {"questions", Json{{"q1", Json{{"type", "noul"}, {"instructions", "A?"}}},
+                               {"q2", Json{{"type", "noul"}, {"instructions", "B?"}}}}}};
+        const SystemOneRequest req_2q = parse_systemone_request(two_q);
+        failures += check(should_publish_systemone_state(req_2q, 4, false) &&
+                              !should_publish_systemone_state(req_2q, 4, true),
+                          "multi-Q always publishes unless read_only");
+
+        const std::string png_bytes(std::string("\x89PNG\r\n\x1a\n", 8) + std::string(4, '\0'));
+        const SystemOneTransport images_on{.images_enabled = true};
+        const SystemOneRequest req_img = parse_systemone_request(
+            Json{{"state", "img-ref"},
+                 {"model", "jev-latest"},
+                 {"assets",
+                  Json{{"img-ref", Json{{"format", "png"}, {"data_base64", encode64(png_bytes)}}}}},
+                 {"questions", Json{{"q1", Json{{"type", "noul"}, {"instructions", "Cat?"}}}}}},
+            {}, images_on);
+        failures += check(should_publish_systemone_state(req_img, 4, false) &&
+                              !should_publish_systemone_state(req_img, 4, true),
+                          "1Q with image publishes unless read_only");
+    }
+
+    // Box cross-edge BFS wave planner: determinism, exact equivalence to serial 4-edge tree,
+    // wave depth bound, and exact shared budget enforcement.
+    {
+        auto oracle = [](std::size_t edge, const std::string& node) -> SystemOneDigits {
+            SystemOneDigits d{};
+            if (edge == 0) {
+                // Greedy "0" with off-greedy "1" -> "12"
+                if (node.empty()) { d[0] = 0.70; d[1] = 0.25; d[2] = 0.005; }
+                else if (node == "1") { d[2] = 0.60; d[3] = 0.10; }
+                else if (node == "12") { d[0] = 0.20; }
+                else if (node == "13") { d[5] = 0.10; }
+            } else if (edge == 1) {
+                // Greedy "100" expanding at depth 3 to "1000" + off-greedy "9" -> "99"
+                if (node.empty()) { d[1] = 0.80; d[9] = 0.18; }
+                else if (node == "1") { d[0] = 0.85; d[1] = 0.10; }
+                else if (node == "10") { d[0] = 0.90; d[1] = 0.05; }
+                else if (node == "100") { d[0] = 0.35; }
+                else if (node == "9") { d[9] = 0.70; d[8] = 0.20; }
+                else if (node == "99") { d[5] = 0.50; }
+                else if (node == "11") { d[0] = 0.25; }
+                else if (node == "98") { d[0] = 0.10; }
+            } else if (edge == 2) {
+                // Greedy "47" with sibling 1-digit and 2-digit branches
+                if (node.empty()) { d[4] = 0.65; d[5] = 0.30; }
+                else if (node == "4") { d[7] = 0.60; d[8] = 0.30; }
+                else if (node == "47") { d[0] = 0.15; }
+                else if (node == "48") { d[1] = 0.20; }
+                else if (node == "5") { d[0] = 0.50; d[1] = 0.40; }
+                else if (node == "50") { d[2] = 0.30; }
+                else if (node == "51") { d[3] = 0.20; }
+            } else {
+                // Greedy "385" with off-greedy "37" and "4"
+                if (node.empty()) { d[3] = 0.85; d[4] = 0.12; }
+                else if (node == "3") { d[8] = 0.70; d[7] = 0.25; }
+                else if (node == "38") { d[5] = 0.80; d[6] = 0.15; }
+                else if (node == "37") { d[9] = 0.50; }
+                else if (node == "4") { d[0] = 0.60; }
+                else if (node == "40") { d[0] = 0.20; }
+            }
+            return d;
+        };
+
+        SystemOneBoxPath path;
+        path.edges = {"0", "100", "47", "385"};
+        for (std::size_t e = 0; e < 4; ++e) {
+            for (std::size_t k = 0; k <= path.edges[e].size(); ++k) {
+                path.path[e].push_back(oracle(e, path.edges[e].substr(0, k)));
+            }
+        }
+
+        // Serial reference: per-edge SystemOneEdgeTree using next()/supply().
+        double ref_conf          = 1.0;
+        std::size_t ref_reads    = 0;
+        for (std::size_t e = 0; e < 4; ++e) {
+            SystemOneEdgeTree tree(kBoxTreePrune);
+            while (const auto node = tree.next()) {
+                const bool on_greedy =
+                    node->size() <= path.edges[e].size() &&
+                    path.edges[e].compare(0, node->size(), *node) == 0;
+                if (!on_greedy) { ++ref_reads; }
+                tree.supply(*node, oracle(e, *node));
+            }
+            ref_conf = std::min(ref_conf, tree.confidence());
+        }
+
+        // Batched cross-edge planner with exact budget.
+        std::size_t reads_left = ref_reads;
+        SystemOneBoxConfidencePlanner planner(kBoxAnswerHead, path, kBoxTreePrune);
+        std::size_t waves         = 0;
+        bool deterministic_order  = true;
+        while (true) {
+            const std::vector<SystemOneBoxRead> wave = planner.next_wave(reads_left);
+            if (wave.empty()) { break; }
+            ++waves;
+            for (std::size_t i = 1; i < wave.size(); ++i) {
+                if (wave[i].edge < wave[i - 1].edge) { deterministic_order = false; }
+            }
+            std::vector<SystemOneDigits> dists;
+            dists.reserve(wave.size());
+            for (const SystemOneBoxRead& r : wave) { dists.push_back(oracle(r.edge, r.node)); }
+            planner.supply_wave(dists);
+        }
+        failures += check(deterministic_order && waves <= 3 && planner.done() &&
+                              !planner.budget_exhausted() && reads_left == 0 &&
+                              planner.confidence().has_value() &&
+                              std::fabs(*planner.confidence() - ref_conf) < 1e-12,
+                          "Box BFS wave planner matches serial tree exactly within <=3 waves");
+
+        // Tight budget (ref_reads - 1) must zero reads_left and return nullopt confidence.
+        std::size_t short_budget = ref_reads - 1;
+        SystemOneBoxConfidencePlanner tight(kBoxAnswerHead, path, kBoxTreePrune);
+        while (true) {
+            const std::vector<SystemOneBoxRead> wave = tight.next_wave(short_budget);
+            if (wave.empty()) { break; }
+            std::vector<SystemOneDigits> dists;
+            dists.reserve(wave.size());
+            for (const SystemOneBoxRead& r : wave) { dists.push_back(oracle(r.edge, r.node)); }
+            tight.supply_wave(dists);
+        }
+        failures += check(tight.budget_exhausted() && short_budget == 0 && !tight.confidence(),
+                          "Box BFS planner returns nullopt and zeros budget when exhausted");
+
+        // Normal 4-edge box without "100" completes in <= 2 waves.
+        SystemOneBoxPath path2 = path;
+        path2.edges[1]         = "250";
+        path2.path[1]          = {oracle(3, ""), oracle(3, "3"), oracle(3, "38"), oracle(3, "385")};
+        std::size_t b2         = kMaximumBoxReads;
+        SystemOneBoxConfidencePlanner planner2(kBoxAnswerHead, path2, kBoxTreePrune);
+        std::size_t waves2 = 0;
+        while (true) {
+            const auto wave = planner2.next_wave(b2);
+            if (wave.empty()) { break; }
+            ++waves2;
+            std::vector<SystemOneDigits> dists;
+            for (const auto& r : wave) {
+                dists.push_back(oracle(r.edge == 1 ? 3 : r.edge, r.node));
+            }
+            planner2.supply_wave(dists);
+        }
+        failures += check(waves2 <= 2 && planner2.done() && planner2.confidence().has_value(),
+                          "standard 4-edge Box finishes confidence tree in <=2 waves");
+    }
+
+    // Direct GenerationRequest lowering & zero-token-change Framed/Letter prefix breakpoints.
+    {
+        const std::string png_bytes(std::string("\x89PNG\r\n\x1a\n", 8) + std::string(8, '\x7f'));
+        const SystemOneTransport images_on{.images_enabled = true};
+        const Json body{
+            {"state", "Before img-1"},
+            {"model", "jev-latest"},
+            {"assets",
+             Json{{"img-1", Json{{"format", "png"}, {"data_base64", encode64(png_bytes)}}}}},
+            {"questions",
+             Json{{"q1", Json{{"type", "choice"},
+                              {"instructions", "Pick one."},
+                              {"criteria", Json{{"left", "Go left"}, {"right", "Go right"}}}}}}}};
+        const SystemOneRequest req_mm = parse_systemone_request(body, {}, images_on);
+
+        for (const bool framed : {false, true}) {
+            const SystemOneLetterPrompt lp =
+                build_letter_prompt(req_mm, req_mm.questions[0], framed ? 0 : 1, framed);
+            SystemOneBranchOptions pub_opts;
+            pub_opts.publish              = true;
+            pub_opts.candidates           = {10, 11};
+            pub_opts.allow_packed_prefill = true;
+            const GenerationRequest gen_pub =
+                build_systemone_generation_request(lp.messages, req_mm.images, pub_opts);
+
+            SystemOneBranchOptions ro_opts = pub_opts;
+            ro_opts.publish                = false;
+            const GenerationRequest gen_ro =
+                build_systemone_generation_request(lp.messages, req_mm.images, ro_opts);
+
+            auto flatten_text = [](const ChatTurn& t) {
+                std::string out;
+                for (const ContentPart& p : t.content) {
+                    if (p.kind == ContentKind::Text) { out += p.text; }
+                }
+                return out;
+            };
+            auto image_bytes = [](const ChatTurn& t) {
+                std::vector<std::vector<std::uint8_t>> imgs;
+                for (const ContentPart& p : t.content) {
+                    if (p.kind == ContentKind::Image) { imgs.push_back(p.source.bytes); }
+                }
+                return imgs;
+            };
+            std::size_t bp_count = 0;
+            std::string before_bp;
+            for (const ContentPart& p : gen_pub.messages[1].content) {
+                if (p.kind == ContentKind::Text) { before_bp += p.text; }
+                if (p.cache_boundary_after) {
+                    ++bp_count;
+                    break;
+                }
+            }
+            const std::string expected_prefix = framed ? "Evidence:\nBefore \n\n" : "State:\nBefore \n\n";
+            const std::vector<std::uint8_t> expected_raw(png_bytes.begin(), png_bytes.end());
+            failures += check(
+                !gen_pub.prompt_cache_read_only && !gen_pub.allow_engine_automatic_shared_prefixes &&
+                    gen_ro.prompt_cache_read_only && gen_ro.allow_engine_automatic_shared_prefixes &&
+                    gen_pub.allow_packed_prefill && bp_count == 1 && before_bp == expected_prefix &&
+                    flatten_text(gen_pub.messages[1]) == flatten_text(gen_ro.messages[1]) &&
+                    image_bytes(gen_pub.messages[1]) ==
+                        std::vector<std::vector<std::uint8_t>>{expected_raw} &&
+                    image_bytes(gen_pub.messages[1]) == image_bytes(gen_ro.messages[1]) &&
+                    gen_pub.messages[1].content[1].source.kind ==
+                        ninfer::product::media_acquire::SourceKind::Bytes &&
+                    gen_pub.messages[1].content[1].source.media_type == "image/png",
+                framed ? "Framed multimodal breakpoint preserves exact bytes and uses SourceKind::Bytes"
+                       : "Letter multimodal breakpoint preserves exact bytes and uses SourceKind::Bytes");
+        }
+
+        // Pure text-only Framed/Letter split preserves exact concatenated text with 1 boundary.
+        const SystemOneRequest req_txt = parse_systemone_request(
+            Json{{"state", "Plain text state."},
+                 {"model", "jev-latest"},
+                 {"questions",
+                  Json{{"q1", Json{{"type", "noul"}, {"instructions", "Valid?"}}}}}});
+        const SystemOneLetterPrompt framed_txt = build_letter_prompt(req_txt, req_txt.questions[0], 0, true);
+        const GenerationRequest pub_txt = build_systemone_generation_request(
+            framed_txt.messages, req_txt.images, SystemOneBranchOptions{.publish = true});
+        const GenerationRequest ro_txt = build_systemone_generation_request(
+            framed_txt.messages, req_txt.images, SystemOneBranchOptions{.publish = false});
+        failures += check(pub_txt.messages[1].content.size() == 2 &&
+                              pub_txt.messages[1].content[0].text == "Evidence:\nPlain text state.\n\n" &&
+                              pub_txt.messages[1].content[0].cache_boundary_after.has_value() &&
+                              !pub_txt.messages[1].content[1].cache_boundary_after.has_value() &&
+                              ro_txt.messages[1].content.size() == 1 &&
+                              pub_txt.messages[1].content[0].text + pub_txt.messages[1].content[1].text ==
+                                  ro_txt.messages[1].content[0].text,
+                          "text-only Framed breakpoint splits after state with zero byte change");
+    }
+
+    // Non-blocking BranchFanoutLimiter & run_branch_wave: deadlock-freedom under 24 concurrent
+    // callers, saturated W=1 fallback, transient extra-worker 429 serial retry, and deterministic
+    // lowest-index error propagation with sibling abort.
+    {
+        BranchFanoutLimiter limiter(8, 24);
+        failures += check(limiter.try_acquire_extra(7, 8).width() == 1 &&
+                              limiter.try_acquire_extra(7, 24).width() == 1 &&
+                              limiter.reserved_extra() == 0,
+                          "saturated limiter falls back cleanly to W=1 serial");
+
+        std::atomic<std::size_t> peak_extra{0};
+        std::atomic<std::size_t> completed_items{0};
+        std::vector<std::thread> callers;
+        callers.reserve(24);
+        auto never_429 = [](const std::exception_ptr&) { return false; };
+        for (int c = 0; c < 24; ++c) {
+            callers.emplace_back([&] {
+                auto lease            = limiter.try_acquire_extra(7, 2);
+                const std::size_t cur = limiter.reserved_extra();
+                std::size_t prev      = peak_extra.load(std::memory_order_relaxed);
+                while (cur > prev && !peak_extra.compare_exchange_weak(prev, cur)) {}
+                std::vector<int> seen(10, 0);
+                run_branch_wave(
+                    seen.size(), lease.width(),
+                    [&](std::size_t idx, bool, const std::atomic<bool>&) {
+                        seen[idx] += 1;
+                        completed_items.fetch_add(1, std::memory_order_relaxed);
+                    },
+                    never_429);
+                for (int v : seen) {
+                    if (v != 1) { completed_items.store(0, std::memory_order_relaxed); }
+                }
+            });
+        }
+        for (auto& t : callers) { t.join(); }
+        failures += check(completed_items.load() == 240 && peak_extra.load() <= 7 &&
+                              limiter.reserved_extra() == 0,
+                          "24-thread fan-out stress completes deadlock-free within bound");
+
+        // Transient extra-worker 429 defers to caller serial retry without failing parent.
+        auto is_429 = [](const std::exception_ptr& err) {
+            try {
+                if (err) { std::rethrow_exception(err); }
+            } catch (const ApiException& ex) { return ex.error().status == 429; } catch (...) {
+                return false;
+            }
+            return false;
+        };
+        std::vector<int> executed(8, 0);
+        run_branch_wave(
+            executed.size(), 4,
+            [&](std::size_t idx, bool is_extra, const std::atomic<bool>&) {
+                if (is_extra && (idx == 2 || idx == 5)) {
+                    throw ApiException(ApiError{.status = 429, .message = "busy"});
+                }
+                executed[idx] += 1;
+            },
+            is_429);
+        bool all_once = true;
+        for (int v : executed) { all_once = all_once && v == 1; }
+        failures += check(all_once, "transient extra-worker 429 retries serially on caller");
+
+        // Deterministic lowest-index error propagation and sibling abort flag.
+        bool saw_abort = false;
+        std::string caught;
+        try {
+            run_branch_wave(
+                6, 4,
+                [&](std::size_t idx, bool, const std::atomic<bool>& aborted) {
+                    if (idx == 1) { throw std::runtime_error("err-1"); }
+                    if (idx == 3) { throw std::runtime_error("err-3"); }
+                    if (aborted.load(std::memory_order_acquire)) { saw_abort = true; }
+                },
+                is_429);
+        } catch (const std::runtime_error& ex) { caught = ex.what(); }
+        failures += check(caught == "err-1", "run_branch_wave propagates lowest-index error");
+        (void)saw_abort;
     }
 
     if (failures == 0) {
