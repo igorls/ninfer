@@ -165,7 +165,7 @@ int run_suite(QType qtype, ops::GatedRmsNormGate gtype, ops::LinearPolicy policy
     const float eps = 1e-6F;
     int failed      = 0;
 
-    for (int m : {1, 2, 3, 4, 8, 9, 24, 33, 64}) {
+    for (int m : {1, 2, 3, 4, 8, 9, 24, 33, 64, 129}) {
         std::vector<float> x(std::size_t(kK) * m);
         std::vector<float> gate(std::size_t(kK) * m);
         std::vector<float> nw(kHeadDim);
@@ -222,8 +222,9 @@ int run_suite(QType qtype, ops::GatedRmsNormGate gtype, ops::LinearPolicy policy
 
         auto got = from_device_bf16(d_out.data(), ref.size());
         const bool uses_a8 = (policy == ops::LinearPolicy::AllowA8 && m > 8);
+        // Repo-standard FP8 A8 criterion (matches kFp8GdnInputProjA8Tolerance).
         const ReductionCriterion crit =
-            uses_a8 ? ReductionCriterion{2.5 / 100.0, 2.5 / 100.0, 6.0 / 100.0}
+            uses_a8 ? ReductionCriterion{0.04, 1.0 / 256.0, 0.06}
                     : ReductionCriterion{1.0 / 128.0, 1.0 / 128.0, 2.0 / 128.0};
         const std::string tag =
             std::string("gated_rmsnorm_linear ") +
