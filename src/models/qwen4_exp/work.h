@@ -82,6 +82,10 @@ enum class SampleKind : std::uint8_t { None, FirstToken, NextToken };
 struct ForwardWork {
     ForwardKind kind  = ForwardKind::Prefill;
     SampleKind sample = SampleKind::None;
+    // False when no row in this forward can later read the speculative context ring (e.g.
+    // read-only max_tokens=1 branches or non-tail prefill chunks overwritten before any
+    // checkpoint or decode).
+    bool need_speculative_context = true;
     std::vector<WorkRow> rows;
     std::optional<PlePrefetch> prefetch;
     std::optional<PromptReadout> readout;

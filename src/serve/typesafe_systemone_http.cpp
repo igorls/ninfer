@@ -93,6 +93,10 @@ SystemOneHttpInput read_systemone_input(const httplib::Request& request) {
     SystemOneHttpInput input;
     input.transport.images_enabled =
         systemone_images_enabled(request.get_header_value(kSystemOneImagesHeader));
+    input.transport.prompt_cache_key = request.get_header_value(kSystemOnePromptCacheKeyHeader);
+    if (input.transport.prompt_cache_key.size() > 64U) {
+        input.transport.prompt_cache_key.resize(64U);
+    }
     if (!request.is_multipart_form_data()) {
         input.body = request.body;
         return input;
@@ -193,14 +197,22 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
     };
 
     // Several questions about one state: the first prefill publishes the state and the rest
-    // read it, images included, so a state's images are encoded once. A single question never
-    // reuses its own prefix, so it publishes nothing. A two-token Choice also publishes its
-    // question, which each letter branch then extends by only the answer opener and one letter.
-    // A read-only run publishes neither. The policy readouts render the state in their own
-    // prompts and publish nothing.
+    // read it, images included, so a state's images are encoded once. A single question publishes
+    // the state when it carries images, an explicit cache hint, or a state of at least
+    // kSystemOnePublishStateMinTokens tokens, avoiding cache churn on tiny one-shot text states.
+    // A two-token Choice also publishes its question, which each letter branch then extends by
+    // only the answer opener and one letter. A read-only run publishes neither.
     const SystemOneMessages base = build_systemone_messages(request);
+    std::size_t state_tokens     = 0;
+    if (!read_only && request.questions.size() == 1 && request.images.empty() &&
+        request.prompt_cache_key.empty()) {
+        const std::string state_text = request.state.text();
+        if (state_text.size() >= kSystemOnePublishStateMinTokens) {
+            state_tokens = service_->tokenize_text(state_text).size();
+        }
+    }
     // The first prompt to run publishes the state. Box questions run after the readout branches.
-    bool state_unpublished = !read_only && request.questions.size() > 1;
+    bool state_unpublished = should_publish_systemone_state(request, state_tokens, read_only);
     const std::string protocol(endpoint);
     const ninfer::product::SystemOnePolicy& policy = request.policy;
     std::vector<bool> policy_question(request.questions.size(), false);

@@ -897,7 +897,17 @@ SystemOneRequest parse_systemone_request(const SystemOneJson& body,
                                   shown(question.id));
         }
     }
+    if (!transport.prompt_cache_key.empty()) {
+        request.prompt_cache_key = transport.prompt_cache_key;
+    }
     return request;
+}
+
+bool should_publish_systemone_state(const SystemOneRequest& request, std::size_t state_tokens,
+                                    bool read_only) noexcept {
+    if (read_only) { return false; }
+    return request.questions.size() > 1 || !request.images.empty() ||
+           state_tokens >= kSystemOnePublishStateMinTokens || !request.prompt_cache_key.empty();
 }
 
 namespace {

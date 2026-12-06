@@ -31,6 +31,47 @@ std::optional<PlePrefetch> prefetch(const detail::SessionImpl& p, const detail::
                        {begin >= 2 ? s.ledger[begin - 2] : eos, begin ? s.ledger[begin - 1] : eos},
                        std::move(tokens)};
 }
+
+bool needs_dflash2_prefill_context(const detail::SessionImpl& p, const detail::Sequence& s,
+                                   std::uint32_t begin, std::uint32_t end) noexcept {
+    const auto& dflash2 = p.definition->config().dflash2;
+    if (!dflash2 || p.shape.speculative_backend != SpeculativeBackend::DFlash2 ||
+        p.shape.draft_tokens == 0 || end <= begin || dflash2->sliding_window == 0)
+        return false;
+    const std::uint64_t window = dflash2->sliding_window;
+    const auto prompt          = s.request->summary.prompt_tokens;
+    const bool publish         = s.request->summary.publish_continuation;
+    const bool decode_after    = s.request->summary.requested_output_tokens > 1;
+    // Read-only single-token requests neither decode nor publish a reusable checkpoint.
+    if (!decode_after && !publish) return false;
+    if (prompt >= end && std::uint64_t(prompt - end) < window) return true;
+    if (!publish) return false;
+    for (std::size_t i = s.next_capture; i < s.captures.size(); ++i) {
+        const auto frontier = s.captures[i].frontier;
+        if (frontier >= end && std::uint64_t(frontier - end) < window) return true;
+    }
+    const auto& advice = s.request->prompt.context_cache;
+    if (advice.automatic_checkpoints) {
+        const std::uint64_t interval = p.plan.checkpoint_interval;
+        if (interval == 0) return true;
+        // runtime::intermediate_capture can pick a semantic boundary up to interval/4 before
+        // last_saved + interval; keep DFlash2 active once end is within window of that earliest
+        // possible automatic checkpoint.
+        const std::uint64_t next_target = std::uint64_t(s.last_saved) + interval;
+        if (std::uint64_t(end) + window + interval / 4 >= next_target) return true;
+    }
+    return false;
+}
+
+bool needs_dflash2_replay_context(const detail::SessionImpl& p, const detail::Sequence& s,
+                                  std::uint32_t begin, std::uint32_t end) noexcept {
+    const auto& dflash2 = p.definition->config().dflash2;
+    if (!dflash2 || p.shape.speculative_backend != SpeculativeBackend::DFlash2 ||
+        p.shape.draft_tokens == 0 || end <= begin || dflash2->sliding_window == 0)
+        return false;
+    const std::uint64_t window = dflash2->sliding_window;
+    return end >= s.replay_target || std::uint64_t(s.replay_target - end) < window;
+}
 } // namespace
 
 // Fork: one request per prefill step. Several prompts in one launch change its token count, and
@@ -117,12 +158,14 @@ Session::start_prefill(std::span<const SequenceHandle> members,
         tx.members.assign(members.begin(), members.end());
         tx.rows.reserve(members.size());
         ForwardWork forward;
-        forward.kind = ForwardKind::Prefill;
+        forward.kind                     = ForwardKind::Prefill;
+        forward.need_speculative_context = false;
         for (std::size_t b = 0; b < members.size(); ++b) {
             auto& s            = p.sequence(members[b]);
             const auto begin   = s.continuation.metadata.main_frontier;
             const auto end     = ends[b];
             const bool capture = s.capture && s.captures[s.next_capture].frontier == end;
+            forward.need_speculative_context |= needs_dflash2_prefill_context(p, s, begin, end);
             if (end > begin) p.prepare_write(s, end, tx.context);
             auto row              = p.work_row(s, end - begin);
             row.sample            = end == s.request->summary.prompt_tokens && !capture;
@@ -181,8 +224,9 @@ std::optional<runtime::ExecutionTicket> Session::start_replay(SequenceHandle han
         if (end > begin) p.prepare_write(s, end, tx.context);
         tx.rows.push_back(p.work_row(s, end - begin));
         ForwardWork forward;
-        forward.kind   = ForwardKind::Replay;
-        forward.rows   = tx.rows;
+        forward.kind                     = ForwardKind::Replay;
+        forward.need_speculative_context = needs_dflash2_replay_context(p, s, begin, end);
+        forward.rows                     = tx.rows;
         forward.visual = p.prepare_visual(s, begin, end);
         if (forward.visual) tx.vision_id = forward.visual->window.id;
         forward.prefetch = prefetch(p, s, end, s.replay_target);
