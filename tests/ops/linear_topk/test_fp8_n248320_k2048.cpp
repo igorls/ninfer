@@ -67,8 +67,12 @@ Fp8Head make_fp8_head(QType qtype) {
     result.weight.group_size       = kHidden;
     result.weight.shape[0]         = kFullRows;
     result.weight.shape[1]         = kHidden;
+    result.weight.shape[2]         = 1;
+    result.weight.shape[3]         = 1;
     result.weight.padded_shape[0]  = kFullRows;
     result.weight.padded_shape[1]  = kHidden;
+    result.weight.padded_shape[2]  = 1;
+    result.weight.padded_shape[3]  = 1;
     result.weight.ndim             = 2;
     result.weight.qdata            = result.payload.data();
     result.weight.qhigh            = nullptr;
@@ -76,9 +80,12 @@ Fp8Head make_fp8_head(QType qtype) {
     result.weight.n                = kFullRows;
     result.weight.k                = kHidden;
     result.weight.group            = kHidden;
-    result.weight.layout           = QuantLayout::RowScale;
+    result.weight.layout           = f32 ? QuantLayout::RowScaleFp32 : QuantLayout::RowScale;
     result.weight.scale_dtype      = f32 ? DType::FP32 : DType::BF16;
     result.weight.scale_ne[0]      = kFullRows;
+    result.weight.scale_ne[1]      = 1;
+    result.weight.scale_ne[2]      = 1;
+    result.weight.scale_ne[3]      = 1;
     result.weight.scale_nb[0]      = static_cast<std::int64_t>(elem_bytes);
     result.weight.scale_nb[1]      = static_cast<std::int64_t>(scale_bytes);
     result.weight.scale_nb[2]      = result.weight.scale_nb[1];

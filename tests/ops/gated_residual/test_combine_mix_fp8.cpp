@@ -3,6 +3,7 @@
 #include "mix/fp8/support.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -16,6 +17,18 @@ namespace f = ninfer::test::hc::mix::fp8;
 
 double sigmoid_f64(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 double silu_f64(double x) { return x * sigmoid_f64(x); }
+
+// Quantize FP64 directly to BF16 without intermediate FP32 double-rounding near midpoints
+// (matches tests/ops/gated_residual/oracle.cpp and hc::update<Form::CombineNorm>).
+std::uint16_t rounded_bf16_word(double value) {
+    if (value == 0.0) return std::signbit(value) ? 0x8000 : 0;
+    const auto bits               = std::bit_cast<std::uint64_t>(value);
+    const int exponent            = int((bits >> 52) & 0x7ff) - 1023;
+    const auto quantized_exponent = std::uint64_t(std::max(exponent - 7, -133) + 1023);
+    const double quantum          = std::bit_cast<double>(quantized_exponent << 52);
+    const double rounded          = std::nearbyint(value / quantum) * quantum;
+    return f32_to_bf16(static_cast<float>(rounded));
+}
 
 struct FusedRef {
     std::vector<std::uint16_t> updated_bits;
@@ -45,7 +58,7 @@ FusedRef compute_fused_oracle(const f::Weights& w, const std::vector<float>& res
                 const std::size_t idx = std::size_t(col) * K + s * H + d;
                 const double exact =
                     double(residual[idx]) + j * double(block_out[std::size_t(col) * H + d]);
-                const std::uint16_t bf = f32_to_bf16(static_cast<float>(exact));
+                const std::uint16_t bf = rounded_bf16_word(exact);
                 ref.updated_bits[idx]  = bf;
                 const double u         = double(bf16_to_f32(bf));
                 u_stream[d]            = u;

@@ -166,6 +166,12 @@ __global__ __launch_bounds__(kGateConvBlock) void gate_conv_kernel(
         }
     }
 
+    // Ensure all peer ranks finish reading `history` before rank 0 writes `dst_hist`
+    // (required for exact in-place after == before updates on Cluster > 1).
+    if constexpr (Cluster > 1) {
+        if (do_update) cluster.sync();
+    }
+
     // Direct history state update on rank 0 using cluster DSMEM (safe for exact in-place after==before).
     if (do_update && t == 0) {
         auto* dst_hist = a.after + a.destination[b] / 2 + s * H;
