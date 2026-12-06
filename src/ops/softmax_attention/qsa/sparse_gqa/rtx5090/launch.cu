@@ -124,7 +124,7 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
             CUDA_CHECK(pdl::launch_dependent(
                 {dim3(queries * ((a.query_heads + 7) / 8)), dim3(256), 0, stream},
                 sparse_gqa_merge_warp_kernel<Storage, 8, QueryHeads, KvHeads, Ragged>, a));
-        } else if (queries >= 8) {
+        } else if (queries >= 16) {
             CUDA_CHECK(pdl::launch_dependent(
                 {dim3(queries * ((a.query_heads + 3) / 4)), dim3(128), 0, stream},
                 sparse_gqa_merge_warp_kernel<Storage, 4, QueryHeads, KvHeads, Ragged>, a));
