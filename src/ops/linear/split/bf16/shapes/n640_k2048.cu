@@ -26,7 +26,6 @@ using S7 = Bf16ScheduleInstance<Bf16A16TmaMmaSchedule<128, 80, 64, 32, 16, 3, 1>
 template <class Routes>
 auto select_route(int tokens, const Routes& routes) {
     if (tokens <= 1) return routes.template gemv<S0>();
-    if (tokens <= 16) return routes.template sliced<S1>();
     if (tokens <= 48) return routes.template mma<S2>();
     if (tokens <= 64) return routes.template sliced<S3>();
     if (tokens <= 96) return routes.template mma<S4>();
@@ -40,6 +39,20 @@ void launch_split(const Tensor& x, Weights weights, std::span<const Tensor> out,
     const auto& weight = weights.first;
     using Output       = LinearBf16SegmentedOutput<512, 128>;
     const Output output{{static_cast<__nv_bfloat16*>(out[0].data), static_cast<__nv_bfloat16*>(out[1].data)}};
+    // Decode and verify launches of independent requests must produce the same words per column
+    // at every width (split column-invariance test), so 2 to 16 columns run the one-column
+    // route once per column.
+    if (const int tokens = x.ne[1]; tokens >= 2 && tokens <= 16) {
+        for (int t = 0; t < tokens; ++t) {
+            const Tensor column(static_cast<__nv_bfloat16*>(x.data) + std::size_t(t) * x.ne[0],
+                                x.device, DType::BF16, {x.ne[0], 1});
+            const Output single{{output.data[0] + std::size_t(t) * 512,
+                                 output.data[1] + std::size_t(t) * 128}};
+            Bf16SplitRoutes<Output>{bf16_a16_operands(column, weight), single, stream}
+                .template gemv<S0>();
+        }
+        return;
+    }
     select_route(x.ne[1], Bf16SplitRoutes<Output>{bf16_a16_operands(x, weight), output, stream});
 }
 } // namespace
