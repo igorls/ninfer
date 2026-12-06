@@ -811,11 +811,11 @@ int affine_cases(Fixture& f, CudaExecutionView execution) {
         // including B=1 decode (T=1), MTP verify (T=3,4,8), small batch (T=16), B=8 MTP-2 (T=24),
         // B=8 DFlash2 (T=64), and prefill TMA tile widths (T=128, 129, 400, 1024).
         f.wide_rows = {};
-        for (int m : {1, 3, 4, 8, 16, 17, 24, 64, 128, 129, 400, 1024}) {
+        for (int m : {1, 3, 4, 8, 16, 17, 24, 50, 64, 128, 129, 400, 1024}) {
             failures += run(f, execution, m, ops::ExpertSubsetKind::All, true, true, DType::BF16,
                             ops::MoeEpilogue::Write, true);
         }
-        for (int m : {1, 3, 8, 16, 24, 64}) {
+        for (int m : {1, 3, 8, 16, 17, 24, 50, 64}) {
             failures += run(f, execution, m, ops::ExpertSubsetKind::All, true, true, DType::BF16,
                             ops::MoeEpilogue::AddResidual, true);
             failures += run(f, execution, m, ops::ExpertSubsetKind::All, false, false, DType::FP32,

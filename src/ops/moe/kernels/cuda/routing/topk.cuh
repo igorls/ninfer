@@ -72,8 +72,8 @@ __device__ __forceinline__ void select_experts(const float* scores, int* ids, fl
             const int id = lane + item * 32;
             run[item]    = {id < E ? scores[id] : -INFINITY, id < E ? id : INT_MAX};
         }
-        if constexpr (E == 512 && K == 10) {
-            // Fixed comparisons for the sixteen scores held by each lane.
+        if constexpr ((E == 512 && K == 10) || (E == 256 && K == 8)) {
+            // Fixed branchless bitonic compare-swap network for each lane's Count scores.
 #pragma unroll
             for (int span = 2; span <= Count; span *= 2) {
 #pragma unroll
@@ -135,6 +135,75 @@ __device__ __forceinline__ void select_experts(const float* scores, int* ids, fl
     denominator           = __shfl_sync(0xffffffff, denominator, 0);
     if (lane < K) { coefficients[lane] = numerator / denominator; }
     if (lane == 0) { *shared = common::sigmoid(scores[E]); }
+}
+
+// Exact K-pass warp-max register top-K selection using better(a, b).
+// Avoids SMEM staging and O(K^2) local/merge swaps for E=256, K=8; returns each
+// lane's selected expert ID for lane < K (or -1 if !live / lane >= K).
+template <class Shape>
+__device__ __forceinline__ int select_experts_warp_max(const float* scores, int* ids,
+                                                       float* coefficients, float* shared,
+                                                       bool live) {
+    constexpr int K     = Shape::top_k;
+    constexpr int E     = Shape::experts;
+    constexpr int Local = (E + 31) / 32;
+    static_assert(K <= E && K <= 32 && Local <= 32);
+    const int lane = threadIdx.x & 31;
+    if (!live) {
+        if (lane < K) {
+            ids[lane]          = -1;
+            coefficients[lane] = 0.0F;
+        }
+        if (!lane) *shared = 0.0F;
+        return -1;
+    }
+    float s[Local];
+    unsigned avail = 0u;
+#pragma unroll
+    for (int item = 0; item < Local; ++item) {
+        const int id = lane + item * 32;
+        if (id < E) {
+            s[item] = scores[id];
+            avail |= (1u << item);
+        } else {
+            s[item] = -INFINITY;
+        }
+    }
+    float top0     = 0.0F;
+    float my_score = 0.0F;
+    int my_id      = -1;
+#pragma unroll
+    for (int rank = 0; rank < K; ++rank) {
+        RankedExpert best{-INFINITY, INT_MAX};
+#pragma unroll
+        for (int item = 0; item < Local; ++item) {
+            if (avail & (1u << item)) {
+                const RankedExpert cand{s[item], lane + item * 32};
+                if (better(cand, best)) best = cand;
+            }
+        }
+#pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            const RankedExpert other{__shfl_xor_sync(0xffffffffu, best.score, delta),
+                                     __shfl_xor_sync(0xffffffffu, best.id, delta)};
+            if (better(other, best)) best = other;
+        }
+        if (rank == 0) top0 = best.score;
+        if (lane == rank) {
+            my_score = best.score;
+            my_id    = best.id;
+        }
+        if ((best.id & 31) == lane) {
+            avail &= ~(1u << (best.id >> 5));
+        }
+    }
+    if (lane < K) ids[lane] = my_id;
+    const float numerator = lane < K ? expf(my_score - top0) : 0.0F;
+    float denominator     = common::warp_reduce_sum(numerator);
+    denominator           = __shfl_sync(0xffffffffu, denominator, 0);
+    if (lane < K) { coefficients[lane] = numerator / denominator; }
+    if (lane == 0) { *shared = common::sigmoid(scores[E]); }
+    return my_id;
 }
 
 } // namespace ninfer::ops::detail::moe_cuda::routing
