@@ -6,7 +6,7 @@
 #include <cuda_bf16.h>
 
 namespace ninfer::ops::detail::gated_delta_net::chunked {
-inline constexpr int kChunkSize = 16;
+inline constexpr int kChunkSize = 64;
 inline constexpr float kNormEps = 1.0e-6F;
 
 // Q/K are independent of value-head gates. One packet is shared by the entire Q/K group.
@@ -22,23 +22,22 @@ struct alignas(256) ControlChunk {
     float mqk[kChunkSize * kChunkSize];
     float prefix[kChunkSize]; // exp(G_i)
     float suffix[kChunkSize]; // exp(G_last-G_i)
-    std::uint32_t padding[32];
 };
 
-static_assert(kChunkSize == 16);
-static_assert(sizeof(QkChunk) == 8192);
-static_assert(sizeof(ControlChunk) == 2304);
+static_assert(kChunkSize == 64);
+static_assert(sizeof(QkChunk) == 32768);
+static_assert(sizeof(ControlChunk) == 33280);
 
 __host__ __device__ inline int chunk_count(int tokens) {
     return common::div_up(tokens, kChunkSize);
 }
 
 __host__ __device__ constexpr int vector_index(int row, int col) {
-    return row * kStateDim + (col ^ (row * 8));
+    return row * kStateDim + (col ^ ((row & 15) * 8));
 }
 
 __host__ __device__ constexpr int square_index(int row, int col) {
-    return row * kChunkSize + (col ^ (((row >> 1) & 3) * 4));
+    return row * kChunkSize + (col ^ ((row & 7) * 4));
 }
 
 inline constexpr int kInlineSeqs = 64;

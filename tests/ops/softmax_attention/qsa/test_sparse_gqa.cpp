@@ -1044,6 +1044,117 @@ int prefill_window_invariance(DeviceContext& device, KvCacheStorage storage, int
     return failures + scratch.verify_guards(label);
 }
 
+int union_grouped_patterns(DeviceContext& device, bool disjoint, bool m1_context = false) {
+    constexpr auto storage = KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
+    const int tokens       = m1_context ? 256 : (disjoint ? 256 : 264);
+    const int history      = m1_context ? 1048576 : (disjoint ? 32768 : 16388);
+    Fixture f(tokens, 1, history, false, storage, false, 16, 2);
+    f.reset(0, 512, 1.0F);
+    // Overwrite ids/counts/visible with controlled overlapping, fully disjoint, mixed-empty, or
+    // >65536 block-id patterns while populating every touched KV row cleanly.
+    std::vector<std::uint64_t> populated(f.pages);
+    for (int m = 0; m < tokens; ++m) {
+        const int p = f.positions[m], C = (p + 1) / 4;
+        const int qi = m % 8;
+        std::vector<int> groups;
+        if (m1_context) {
+            const int base = std::max(0, C - 32);
+            for (int i = 0; i < 16; ++i) groups.push_back(base + ((i * 7 + qi) % 24));
+            if (C > 100000) {
+                groups.push_back(70000 + qi * 3);
+                groups.push_back(131072 + qi);
+            }
+        } else if (disjoint) {
+            // Eight queries in a group pick strictly disjoint 512-block ranges (4096 unique).
+            const int start = (qi * 512) % std::max(1, C - 512);
+            for (int i = 0; i < std::min(512, C); ++i)
+                groups.push_back((start + i * 3) % C);
+        } else if (m < 8) {
+            // Mix tail-only (qi=0,2), completely empty (qi=3: p%4==3, count=0), sparse (qi=1),
+            // and full 512 (qi=4..7) in group 0.
+            const int target = (qi == 0 || qi == 2 || qi == 3) ? 0 : (qi == 1 ? 3 : 512);
+            for (int i = 0; i < std::min(target, C); ++i)
+                groups.push_back((i * 5 + qi * 11) % C);
+        } else {
+            // ~90% shared prefix + per-query unique tail-adjacent blocks in unsorted order.
+            const int shared = std::min(480, C);
+            for (int i = 0; i < shared; ++i) groups.push_back((i * 13 + 7) % C);
+            for (int i = 0; i < 32 && int(groups.size()) < std::min(512, C); ++i)
+                groups.push_back((C - 1 - ((qi * 7 + i * 3) % std::max(1, C))));
+        }
+        std::sort(groups.begin(), groups.end());
+        groups.erase(std::unique(groups.begin(), groups.end()), groups.end());
+        if (groups.size() > 512) groups.resize(512);
+        f.counts[m] = int(groups.size());
+        // Permute into unsorted input order before uploading.
+        for (int i = 0; i < f.counts[m]; ++i) {
+            const int src = (i * 17 + qi * 5) % f.counts[m];
+            f.ids[std::size_t(m) * 512 + i] = groups[src];
+        }
+        // Keep exact deduplicated set even if gcd(17, counts) != 1.
+        if (f.counts[m] > 1 && std::gcd(17, f.counts[m]) != 1) {
+            for (int i = 0; i < f.counts[m]; ++i)
+                f.ids[std::size_t(m) * 512 + i] = groups[f.counts[m] - 1 - i];
+        }
+        auto& vis = f.visible[m];
+        vis.clear();
+        const auto physical_page = [&](int j) {
+            return f.tables[f.selectors[0] * f.table_stride + j / 64];
+        };
+        for (int g : groups) {
+            const int j = g * 4;
+            populated[physical_page(j)] |= std::uint64_t{15} << (j % 64);
+            for (int k = 0; k < 4; ++k) vis.push_back(j + k);
+        }
+        for (int j = C * 4; j <= p; ++j) {
+            vis.push_back(j);
+            populated[physical_page(j)] |= std::uint64_t{1} << (j % 64);
+        }
+        const bool live = !vis.empty();
+        for (int i = 0; i < 256 * f.q_heads; ++i) {
+            const auto index = std::size_t(m) * (256 * f.q_heads) + i;
+            f.qhost[index]   = live ? f32_to_bf16(sample(index + 711)) : 0x7fc1;
+            f.ghost[index]   = live ? f32_to_bf16(sample(index + 129) * 4) : 0x7fc1;
+        }
+    }
+    f.dirty_pages = f.populated_pages;
+    f.populated_pages.clear();
+    for (int p = 0; p < f.pages; ++p)
+        if (populated[p]) f.populated_pages.push_back(p);
+    f.dirty_pages.insert(f.dirty_pages.end(), f.populated_pages.begin(), f.populated_pages.end());
+    std::sort(f.dirty_pages.begin(), f.dirty_pages.end());
+    f.dirty_pages.erase(std::unique(f.dirty_pages.begin(), f.dirty_pages.end()),
+                        f.dirty_pages.end());
+    for (int page : f.dirty_pages) {
+        for (int h = 0; h < f.kv_heads; ++h)
+            for (int token = 0; token < 64; ++token) {
+                const auto offset = f.keys.offset(0, h, token, page);
+                if ((populated[page] & (std::uint64_t{1} << token)) == 0) {
+                    std::fill_n(f.keys.host.data() + offset, 256, 0x7fc1);
+                    std::fill_n(f.values.host.data() + offset, 256, 0x7e01);
+                    continue;
+                }
+                for (int d = 0; d < 256; ++d) {
+                    const auto seed =
+                        std::uint32_t((page * 128 + h * 64 + token) * 256 + d);
+                    f.keys.host[offset + d]   = f32_to_bf16(sample(seed + 701));
+                    f.values.host[offset + d] = ninfer::test::qsa::sparse::half(sample(seed + 1311));
+                }
+            }
+    }
+    f.upload();
+    const auto bytes = ops::qsa_sparse_gqa_workspace_capacity_bytes(
+        storage, 16, 2, f.bucket, 1, tokens, tokens, device.execution_view().multiprocessor_count());
+    GuardedDeviceBuffer scratch(std::max<std::size_t>(bytes, 256));
+    MemoryArena arena(scratch.span().subspan(0, std::max<std::size_t>(bytes, 256)));
+    f.launch(arena, device.execution_view());
+    device.synchronize();
+    const std::string label = std::string("union_grouped ") +
+                              (m1_context ? "m1" : (disjoint ? "disjoint" : "overlap_mixed"));
+    return verify(f, label, true, !m1_context) + scratch.verify_guards(label) +
+           (arena.used() != 0 || arena.peak_used() > bytes);
+}
+
 int quantized_validation(DeviceContext& device, KvCacheStorage storage) {
     Fixture invalid(1, 1, 4, false, storage);
     ninfer::DeviceBuffer workspace_storage(ninfer::test::cuda_environment().context.device(),
@@ -1465,6 +1576,14 @@ void add_h16_2_cases(OpSuite& suite, KvCacheStorage storage) {
             return short_prefill(cuda_environment().context, storage, tokens, ContextBucket::K256,
                                  16, 2);
         });
+    if (storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0) {
+        special("union_grouped/overlap_mixed",
+                [=] { return union_grouped_patterns(cuda_environment().context, false, false); });
+        special("union_grouped/disjoint_4096",
+                [=] { return union_grouped_patterns(cuda_environment().context, true, false); });
+        special("union_grouped/m1_22bit",
+                [=] { return union_grouped_patterns(cuda_environment().context, false, true); });
+    }
     if (storage == KvCacheStorage::BFloat16) {
         special("ragged/peeled_long_last",
                 [] { return peeled_sparse({1, 2048}, 2, true, 16); }, "graph");

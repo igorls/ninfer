@@ -33,16 +33,20 @@ struct RaggedIndexerSlots {
     template <int QueryTile, int KeyTile>
     __device__ bool build(const RaggedIndexerArguments& a) {
         static_assert(QueryTile == 1);
-        const int tid   = threadIdx.x;
-        const int count = tid < a.width ? a.visible(tid) : 0;
-        if (tid < a.width) visible[tid] = count;
-        if (!__syncthreads_or(count > kIndexerSelected)) return false;
+        const int tid = threadIdx.x;
+        bool any      = false;
+        for (int s = tid; s < a.width; s += blockDim.x) {
+            const int count = a.visible(s);
+            visible[s]      = count;
+            any             = any || count > kIndexerSelected;
+        }
+        if (!__syncthreads_or(any)) return false;
         if (tid < 32) {
             int carry = 0;
 #pragma unroll
             for (int part = 0; part < Capacity / 32; ++part) {
                 const int slot = part * 32 + tid;
-                const int n    = part == 0 ? count : (slot < a.width ? visible[slot] : 0);
+                const int n    = slot < a.width ? visible[slot] : 0;
                 int sum        = n > kIndexerSelected ? (n + KeyTile - 1) / KeyTile : 0;
 #pragma unroll
                 for (int shift = 1; shift < 32; shift *= 2) {
@@ -74,8 +78,11 @@ struct RaggedIndexerSlots {
     }
 };
 
+template <int Capacity, bool Compact = (Capacity <= kIndexerMaxWindowQueries)>
+struct RaggedScoreJobs;
+
 template <int Capacity>
-struct RaggedScoreJobs {
+struct RaggedScoreJobs<Capacity, true> {
     static_assert(Capacity <= kIndexerMaxWindowQueries);
     // M1 permits up to 128 * 4096 = 524,288 jobs and frontiers up to 1,048,576.
     // Packing the 20-bit frontier delta, 7-bit start, 7-bit length-1, and 20-bit job end into
@@ -185,6 +192,107 @@ struct RaggedScoreJobs {
     }
 };
 
+// Wide ragged work map for 256-query windows on 128 MiB L2 GPUs without 7-bit start / 20-bit
+// job-end packing overflow up through M1 context buckets.
+template <int Capacity>
+struct RaggedScoreJobs<Capacity, false> {
+    static_assert(Capacity % 32 == 0);
+    std::uint32_t frontier_delta[Capacity];
+    std::uint16_t starts[Capacity];
+    std::uint16_t lens[Capacity];
+    std::uint32_t ends[Capacity];
+    int groups;
+
+    template <int QueryTile, int KeyTile = kIndexerKeyTile>
+    __device__ bool build(const RaggedIndexerArguments& a) {
+        const int tid = threadIdx.x;
+        bool any      = false;
+        for (int s = tid; s < Capacity; s += blockDim.x) {
+            std::uint32_t fd = 0;
+            std::uint16_t l  = 0;
+            if (s < a.width) {
+                const int col = a.begin + s, seg = a.token_to_seq[col];
+                const int start = max(a.begin, a.cu_seqlens[seg]);
+                if ((col - start) % QueryTile == 0) {
+                    const int len = min(QueryTile, min(a.width - s, a.cu_seqlens[seg + 1] - col));
+                    const int frontier = a.positions[col + len - 1] + 1;
+                    if (frontier / 4 > kIndexerSelected) {
+                        fd  = unsigned(frontier - 4 * kIndexerSelected);
+                        l   = std::uint16_t(len);
+                        any = true;
+                    }
+                }
+            }
+            frontier_delta[s] = fd;
+            lens[s]           = l;
+        }
+        if (!__syncthreads_or(any)) return false;
+
+        if (tid < 32) {
+            int groups = 0, jobs = 0;
+#pragma unroll
+            for (int part = 0; part < Capacity / 32; ++part) {
+                const int s            = part * 32 + tid;
+                const std::uint32_t fd = frontier_delta[s];
+                const std::uint16_t l  = lens[s];
+                const unsigned active  = __ballot_sync(0xffffffffu, fd != 0);
+                if (!active) continue;
+                const int vis = fd ? int(fd + 4 * kIndexerSelected) / 4 : 0;
+                int sum       = fd ? (vis + KeyTile - 1) / KeyTile : 0;
+#pragma unroll
+                for (int shift = 1; shift < 32; shift *= 2) {
+                    const int previous = __shfl_up_sync(0xffffffffu, sum, shift);
+                    if (tid >= shift) sum += previous;
+                }
+                if (fd) {
+                    const int g       = groups + __popc(active & ((1u << tid) - 1));
+                    frontier_delta[g] = fd;
+                    starts[g]         = std::uint16_t(s);
+                    lens[g]           = l;
+                    ends[g]           = std::uint32_t(jobs + sum);
+                }
+                __syncwarp();
+                groups += __popc(active);
+                jobs += __shfl_sync(0xffffffffu, sum, 31);
+            }
+            if (tid == 0) this->groups = groups;
+        }
+        __syncthreads();
+        return true;
+    }
+
+    __device__ int tile_start(int group) const { return int(starts[group]); }
+
+    __device__ int tile_end(int group) const { return int(starts[group]) + int(lens[group]); }
+
+    __device__ int tile_visible(int group, int slot) const {
+        const int frontier = int(frontier_delta[group]) + 4 * kIndexerSelected;
+        return (frontier - (tile_end(group) - 1 - slot)) / 4;
+    }
+
+    __device__ int tile_visible(int group) const {
+        return (int(frontier_delta[group]) + 4 * kIndexerSelected) / 4;
+    }
+
+    __device__ int job_end(int group) const { return int(ends[group]); }
+
+    __device__ int job_count() const { return job_end(groups - 1); }
+
+    __device__ int job_begin(int group) const { return group ? job_end(group - 1) : 0; }
+
+    __device__ int group_for(int job) const {
+        int lo = 0, hi = groups - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi) / 2;
+            if (job_end(mid) <= job)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return lo;
+    }
+};
+
 template <class Jobs>
 __device__ __forceinline__ int indexer_score_jobs(const Jobs& jobs) {
     if constexpr (requires { jobs.job_count(); })
@@ -242,10 +350,15 @@ struct IndexerJobs {
     // so actual context lengths distribute work without a Host read or a global queue.
     template <int QueryTile, int KeyTile>
     __device__ bool build(const IndexerArguments& a) {
-        const int tid    = threadIdx.x;
-        const int length = tid < a.width * a.batch ? a.visible(tid) : 0;
-        if (tid < a.width * a.batch) visible[tid] = length;
-        if (!__syncthreads_or(length > kIndexerSelected)) return false;
+        const int tid   = threadIdx.x;
+        const int slots = a.width * a.batch;
+        bool any        = false;
+        for (int s = tid; s < slots; s += blockDim.x) {
+            const int length = a.visible(s);
+            visible[s]       = length;
+            any              = any || length > kIndexerSelected;
+        }
+        if (!__syncthreads_or(any)) return false;
         if (tid < 32) {
             const int per_row = (a.width + QueryTile - 1) / QueryTile;
             const int count   = per_row * a.batch;

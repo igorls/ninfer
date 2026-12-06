@@ -52,7 +52,8 @@ int verify(Fixture& f, const std::string& label, bool preserved = true) {
             }
             // Large physical widths sample query rows, never the candidate history of a row.
             if (f.T > 65 && t > 1 && t != 3 && t != 7 && t != 63 && t != 64 && t != 65 &&
-                t != f.T / 2 && t != f.valid[b] - 1)
+                t != 127 && t != 128 && t != 255 && t != 256 && t != f.T / 2 &&
+                t != f.valid[b] - 1)
                 continue;
             double query[4][128];
             for (int h = 0; h < 4; ++h)
@@ -658,6 +659,10 @@ int main(int argc, char** argv) {
               [] { return ragged_indexer({63, 66}, 0, Pattern::Dyadic, ContextBucket::K32); });
     suite.add("qsa_indexer/ragged/contained_score_window",
               [] { return ragged_indexer({128, 2}, 0, Pattern::Dyadic, ContextBucket::K32); });
+    suite.add("qsa_indexer/ragged/window_255_2",
+              [] { return ragged_indexer({255, 2}, 1, Pattern::Dense, ContextBucket::K32); });
+    suite.add("qsa_indexer/ragged/window_256_3",
+              [] { return ragged_indexer({256, 3}, 0, Pattern::Dyadic, ContextBucket::K64); });
     suite.add("qsa_indexer/ragged/threshold_ties", [] {
         return ragged_indexer(std::vector<int>(160, 1), 0, Pattern::Zero, ContextBucket::K32);
     });
@@ -742,7 +747,8 @@ int main(int argc, char** argv) {
     for (int b = 2; b <= 8; ++b) add(64 / b + 1, b, 32772, b % 2, Pattern::Dyadic, true);
     add(16, 17, 4096, 1, Pattern::Dyadic, true);
     add(1, 65, 2055, 0, Pattern::Dyadic, false);
-    for (int t : {128, 1024, 2048, 4096}) add(t, 1, 262144, 0, Pattern::Dyadic);
+    for (int t : {128, 256, 257, 1024, 2048, 4096}) add(t, 1, 262144, 0, Pattern::Dyadic);
+    add(257, 1, 131076, 1, Pattern::Dense, true);
     add(129, 1, 131076, 0, Pattern::Dense, true);
     add(65, 4, 65540, 0, Pattern::NearBoundary, true);
     add(2, 1, 262144, 0, Pattern::Dense, true);

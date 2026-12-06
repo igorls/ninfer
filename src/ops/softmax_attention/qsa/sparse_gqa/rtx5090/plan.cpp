@@ -266,6 +266,9 @@ SparseGqaPlan select_plan(KvCacheStorage storage, std::int64_t queries, int batc
             return plan;
         }
         if (!prefix) {
+            if (kv_heads == 2 && query_heads == 16 &&
+                storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 && queries > kSplitQueries)
+                return {32, 1, SparseGqaInstance::Grouped, false};
             const int rows = kv_heads == 4 && queries <= 8 ? 64 : native ? 32 : 16;
             return partition_mma(storage, query_heads, kv_heads, queries, batch, visible, sms,
                                  {rows, 1, SparseGqaInstance::Mma, false});
