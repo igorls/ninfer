@@ -680,8 +680,10 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
         {"--vision", "vision", ParamKind::Flag, "model", "Vision",
          "Loads the vision encoder. Costs about 1.1 GiB.", 0, 0, {}},
         {"--spec", "spec", ParamKind::Enum, "model", "Speculative backend",
-         "Drafts several tokens ahead and checks them in one step, which speeds up replies. MTP drafts with the model's own extra head and suits many requests at once; DFlash2 drafts with a separate small model (a companion artifact) and is fastest for one conversation with the 27B.", 0, 0,
+         "Drafts several tokens ahead and checks them in one step, which speeds up replies. MTP drafts with the model's own extra head; DFlash2 drafts with a separate small companion model artifact.", 0, 0,
          {"none", "mtp", "dflash", "dflash2", "dspark"}},
+        {"--draft-model", "draft_model", ParamKind::Text, "model", "Draft model artifact",
+         "Path to a companion draft model (.ninfer) for external speculative drafters such as Qwen4 DFlash2.", 0, 0, {}},
         {"--draft-tokens", "draft_tokens", ParamKind::Int, "model", "Draft tokens",
          "Tokens drafted ahead per step. Start with 5 for 27B MTP, 7 for DFlash2, or 7 for Inkling-2-Mini's DSpark (its maximum); 0 with speculation off.", 0, 15, {}},
         {"--spec-length-policy", "spec_length_policy", ParamKind::Enum, "model",
@@ -691,7 +693,7 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
         {"--proposal-head", "proposal_head", ParamKind::Enum, "model", "Proposal head",
          "Which output layer scores the drafts: optimized is a smaller, faster one, full is the model's own. Optimized is recommended for the 27B presets.", 0, 0, {"full", "optimized"}},
         {"--lookup-draft", "lookup_draft", ParamKind::Int, "model", "Lookup drafts",
-         "Copies draft tokens from a matching passage in the conversation. The value sets the minimum match length. Zero or empty turns lookup off. Qwen3.8-27B supports lookup with DFlash2. Qwen4 supports it with MTP, CUDA graphs, and a fully GPU-resident model.", 0, 16, {}},
+         "Copies draft tokens from a matching passage in the conversation. The value sets the minimum match length. Zero or empty turns lookup off. Qwen3.8-27B supports lookup with DFlash2. Qwen4 supports it with MTP or DFlash2, CUDA graphs, and a fully GPU-resident model.", 0, 16, {}},
         {"--no-prefix-reuse", "no_prefix_reuse", ParamKind::Flag, "requests", "Disable prefix reuse",
          "Turns off cross-request prefix caching. Multi-turn TTFT gets much worse.", 0, 0, {}},
         {"--no-cuda-graph", "no_cuda_graph", ParamKind::Flag, "logs", "Disable CUDA graphs",
@@ -972,7 +974,7 @@ inline std::uint64_t model_context_limit(std::uint32_t native,
 inline bool model_accepts_spec_backend(std::string_view backend, std::string_view identity,
                                        std::string_view architecture) {
     if (backend == "none") return true;
-    if (architecture == "Qwen4ExpForCausalLM") return backend == "mtp";
+    if (architecture == "Qwen4ExpForCausalLM") return backend == "mtp" || backend == "dflash2";
     if (architecture == "Inkling2ForCausalLM") return backend == "dspark";
     if (backend == "dspark") return architecture.empty();
     if (identity.empty()) return true;
@@ -985,6 +987,12 @@ inline std::string_view lookup_draft_backend(std::string_view identity, std::str
     if (architecture == "Qwen4ExpForCausalLM") return "mtp";
     if (model_accepts_spec_backend("dflash2", identity, architecture)) return "dflash2";
     return {};
+}
+
+inline bool model_accepts_lookup_draft(std::string_view backend, std::string_view identity,
+                                       std::string_view architecture) {
+    if (architecture == "Qwen4ExpForCausalLM") return backend == "mtp" || backend == "dflash2";
+    return backend == "dflash2" && model_accepts_spec_backend("dflash2", identity, architecture);
 }
 
 inline bool model_accepts_yarn(std::string_view identity, std::string_view architecture) {
@@ -1039,12 +1047,17 @@ inline std::vector<std::string> validate_engine_param_combination(
     if (model_identity == "qwen3.8-flash-next" && head != nullptr && *head == "optimized") {
         errors.emplace_back("Flash-Next MTP requires the full output head");
     }
+    const std::string* draft_model  = find_param_value(params, "draft_model");
+    if (draft_model != nullptr && !draft_model->empty() &&
+        (spec_backend == nullptr || (*spec_backend != "dflash" && *spec_backend != "dflash2"))) {
+        errors.emplace_back("Draft model artifact requires the DFlash or DFlash2 speculative backend");
+    }
     if (const std::string* lookup = find_param_value(params, "lookup_draft");
         lookup != nullptr && !lookup->empty() && *lookup != "0") {
-        const auto backend = lookup_draft_backend(model_identity, limits.architecture);
-        if (backend.empty() || spec_backend == nullptr || *spec_backend != backend) {
-            errors.emplace_back("Lookup drafts require Qwen3.8-27B DFlash2 or Qwen4 MTP");
-        } else if (backend == "mtp") {
+        if (spec_backend == nullptr ||
+            !model_accepts_lookup_draft(*spec_backend, model_identity, limits.architecture)) {
+            errors.emplace_back("Lookup drafts require Qwen3.8-27B DFlash2 or Qwen4 MTP/DFlash2");
+        } else if (limits.architecture == "Qwen4ExpForCausalLM") {
             const auto* eager = find_param_value(params, "no_cuda_graph");
             if (eager && *eager == "true") errors.emplace_back("Qwen4 lookup drafts require CUDA graphs");
         }

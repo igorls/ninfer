@@ -4509,6 +4509,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     max_request_size: 'body upload limit bytes',
     vision: 'image multimodal encoder',
     spec: 'speculation speculative decoding mtp dflash draft acceleration',
+    draft_model: 'speculation speculative dflash2 companion artifact path',
     draft_tokens: 'speculation speculative k',
     proposal_head: 'speculation speculative',
     lookup_draft: 'speculation speculative suffix prompt lookup copy repeat edit rewrite',
@@ -4664,8 +4665,14 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
           $('param-yarn_factor').focus();
         }
         if (spec.key === 'spec') {
-          if (!input.value || input.value !== cfgData.lookup_draft_backend) cfgEdit('params', 'lookup_draft', '', (cfgData.params || {}).lookup_draft || '');
+          const lookupBackends = cfgData.lookup_draft_backends || (cfgData.lookup_draft_backend ? [cfgData.lookup_draft_backend] : []);
+          if (!input.value || !lookupBackends.includes(input.value)) cfgEdit('params', 'lookup_draft', '', (cfgData.params || {}).lookup_draft || '');
           else if (cfgEdits.params.lookup_draft === '') { delete cfgEdits.params.lookup_draft; cfgSetDirtyUi(); }
+          if (!input.value || (input.value !== 'dflash' && input.value !== 'dflash2')) {
+            cfgEdit('params', 'draft_model', '', (cfgData.params || {}).draft_model || '');
+          } else if (cfgEdits.params.draft_model === '') {
+            delete cfgEdits.params.draft_model; cfgSetDirtyUi();
+          }
           if (!input.value || input.value === 'none') {
             cfgEdit('params', 'draft_tokens', '', (cfgData.params || {}).draft_tokens || '');
             cfgEdit('params', 'proposal_head', '', (cfgData.params || {}).proposal_head || '');
@@ -4703,7 +4710,9 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     input.setAttribute('aria-describedby', help.id);
     row.appendChild(help);
     if (spec.key === 'draft_tokens' || spec.key === 'proposal_head') input.disabled = !backend || backend === 'none';
-    if (spec.key === 'lookup_draft') input.disabled = !backend || backend !== cfgData.lookup_draft_backend;
+    if (spec.key === 'draft_model') input.disabled = backend !== 'dflash' && backend !== 'dflash2';
+    const lookupBackends = cfgData.lookup_draft_backends || (cfgData.lookup_draft_backend ? [cfgData.lookup_draft_backend] : []);
+    if (spec.key === 'lookup_draft') input.disabled = !backend || !lookupBackends.includes(backend);
     return row;
   }
   function plainField(section, key, label, value, opts) {

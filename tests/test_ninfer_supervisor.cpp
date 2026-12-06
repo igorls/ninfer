@@ -151,7 +151,12 @@ int test_settings_flags_are_engine_flags() {
     using namespace ninfer::supervisor;
     int f = 0;
     for (const auto& spec : engine_param_specs()) {
-        std::vector<std::string> args{"model.ninfer", std::string(spec.flag)};
+        std::vector<std::string> args{"model.ninfer"};
+        if (spec.key == "draft_model") {
+            args.emplace_back("--spec");
+            args.emplace_back("dflash2");
+        }
+        args.emplace_back(spec.flag);
         switch (spec.kind) {
         case ParamKind::Flag: args.pop_back(); args.emplace_back(spec.flag); break;
         case ParamKind::Int: args.push_back(std::to_string(spec.min_value)); break;
@@ -1905,14 +1910,45 @@ int test_engine_param_validation() {
                    !validate_engine_params({{"rerank_weight_exact","nan"}}).empty(),
                "Dashboard policy and ranking settings use the server's numeric ranges");
     for (const auto* backend : {"none", "mtp", "dflash", "dflash2", "dspark"}) {
-        const bool supported = std::string_view(backend) == "none" || std::string_view(backend) == "mtp";
+        const bool supported = std::string_view(backend) == "none" ||
+                               std::string_view(backend) == "mtp" ||
+                               std::string_view(backend) == "dflash2";
         f += check(validate_engine_param_combination({{"spec", backend}}, {}, qwen4_positions).empty() == supported,
-                   "Qwen4 uses its artifact architecture to select native MTP or ordinary decoding");
+                   "Qwen4 uses its artifact architecture to select native MTP, DFlash2, or ordinary decoding");
     }
     const std::vector<EngineParam> qwen4_lookup{
         {"spec", "mtp"}, {"draft_tokens", "7"}, {"proposal_head", "optimized"}, {"lookup_draft", "8"}};
     f += check(validate_engine_param_combination(qwen4_lookup, "qwen4-35b-a3b", qwen4_positions).empty(),
                "Qwen4 MTP preset accepts lookup drafts");
+    const std::vector<EngineParam> qwen4_dflash2{{"spec", "dflash2"},
+                                                 {"draft_model", "dflash2_draft.ninfer"},
+                                                 {"draft_tokens", "7"},
+                                                 {"lookup_draft", "8"}};
+    f += check(validate_engine_param_combination(qwen4_dflash2, "qwen4-35b-a3b", qwen4_positions).empty(),
+               "Qwen4 DFlash2 preset accepts companion draft model and lookup drafts");
+    auto eager_dflash2 = qwen4_dflash2;
+    eager_dflash2.push_back({"no_cuda_graph", "true"});
+    f += check(!validate_engine_param_combination(eager_dflash2, "qwen4-35b-a3b", qwen4_positions).empty(),
+               "Qwen4 DFlash2 lookup drafts require graph execution");
+    f += check(!validate_engine_param_combination(
+                   {{"spec", "mtp"}, {"draft_model", "dflash2_draft.ninfer"}}, "qwen4-35b-a3b",
+                   qwen4_positions)
+                    .empty() &&
+                   !validate_engine_param_combination({{"draft_model", "dflash2_draft.ninfer"}},
+                                                      "qwen4-35b-a3b", qwen4_positions)
+                        .empty(),
+               "Draft model artifact requires a DFlash or DFlash2 backend");
+    const auto draft_parsed = parse_engine_args(
+        {"model.ninfer", "--spec", "dflash2", "--draft-model", "companion.ninfer",
+         "--draft-tokens", "7", "--lookup-draft", "8"});
+    f += check(draft_parsed.passthrough.empty() &&
+                   find_param_value(draft_parsed.params, "draft_model") &&
+                   *find_param_value(draft_parsed.params, "draft_model") == "companion.ninfer" &&
+                   render_engine_args(draft_parsed) ==
+                       std::vector<std::string>{"model.ninfer", "--spec", "dflash2",
+                                                "--draft-model", "companion.ninfer",
+                                                "--draft-tokens", "7", "--lookup-draft", "8"},
+               "draft_model round-trips cleanly through Supervisor arg parsing");
     auto eager_lookup = qwen4_lookup;
     eager_lookup.push_back({"no_cuda_graph", "true"});
     f += check(!validate_engine_param_combination(eager_lookup, "qwen4-35b-a3b", qwen4_positions).empty(),
