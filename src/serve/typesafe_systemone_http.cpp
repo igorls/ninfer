@@ -523,14 +523,18 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
     bool billed_first      = !branches.empty();
     std::size_t reads_left = kMaximumBoxReads;
     for (const std::size_t q : box_questions) {
-        const SystemOneQuestion& question = request.questions[q];
-        SystemOneMessages messages        = base;
-        messages.back().cache_breakpoint  = std::exchange(state_unpublished, false);
-        messages.push_back(SystemOneTurn{.role             = SystemOneTurn::Role::User,
-                                         .content          = build_question_prompt(question),
-                                         .cache_breakpoint = !read_only});
+        const SystemOneQuestion& question      = request.questions[q];
+        const SystemOneContent question_prompt = build_question_prompt(question);
+        SystemOneMessages messages             = base;
+        messages.back().cache_breakpoint       = std::exchange(state_unpublished, false);
+        messages.push_back(
+            SystemOneTurn{.role = SystemOneTurn::Role::User, .content = question_prompt});
         SystemOneMessages generation = messages;
-        generation.push_back(SystemOneTurn{.role = SystemOneTurn::Role::Assistant, .content = head});
+        // Checkpoint right after `kBoxAnswerHead` so both warm repeats and every confidence tree
+        // read skip re-prefilling the JSON head.
+        generation.push_back(SystemOneTurn{.role             = SystemOneTurn::Role::Assistant,
+                                           .content          = head,
+                                           .cache_breakpoint = !read_only});
         OpenAIChatRequest chat = parse_chat_completion_request(
             Json{{"model", served_model_names_.id},
                  {"messages", systemone_chat_messages(generation, request.images)},
@@ -569,43 +573,44 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
         answers[q].box = box_from_coordinates(xyxy);
 
         // A tree the call's read budget cannot finish gives no confidence rather than a partial one.
-        double confidence = 1.0;
-        bool complete      = true;
-        std::string prefix = head;
-        for (std::size_t e = 0; e < path->edges.size() && complete; ++e) {
-            const std::string& greedy = path->edges[e];
-            SystemOneEdgeTree tree;
-            while (const std::optional<std::string> node = tree.next()) {
-                if (node->size() <= greedy.size() && greedy.starts_with(*node)) {
-                    tree.supply(*node, path->path[e][node->size()]);
-                    continue;
-                }
-                if (reads_left == 0) {
-                    complete = false;
-                    break;
-                }
-                --reads_left;
-                SystemOneMessages read = base;
-                read.push_back(SystemOneTurn{.role    = SystemOneTurn::Role::User,
-                                             .content = messages.back().content});
-                read.push_back(SystemOneTurn{.role    = SystemOneTurn::Role::Assistant,
-                                             .content = prefix + *node});
-                OpenAIChatRequest branch =
-                    branch_request(systemone_chat_messages(read, request.images), digit_ids, false);
-                branch.generation.continuation =
-                    ninfer::PromptContinuationMode::ContinueFinalAssistant;
-                const GenerationOutcome node_outcome = run_chat(branch);
+        // All four edges are independent once greedy coordinates are known; execute their off-greedy
+        // nodes in deterministic cross-edge BFS waves across idle Engine slots.
+        SystemOneBoxConfidencePlanner planner(head, *path);
+        while (true) {
+            const std::vector<SystemOneBoxRead> wave = planner.next_wave(reads_left);
+            if (wave.empty()) { break; }
+            std::vector<std::optional<GenerationOutcome>> wave_outcomes(wave.size());
+            auto lease = service_->try_acquire_branch_fanout(wave.size() - 1);
+            run_branch_wave(
+                wave.size(), lease.width(),
+                [&](std::size_t idx, bool is_extra, const std::atomic<bool>& aborted) {
+                    SystemOneMessages read = base;
+                    read.push_back(SystemOneTurn{.role    = SystemOneTurn::Role::User,
+                                                 .content = question_prompt});
+                    read.push_back(SystemOneTurn{.role    = SystemOneTurn::Role::Assistant,
+                                                 .content = wave[idx].prefix + wave[idx].node});
+                    OpenAIChatRequest branch = branch_request(
+                        systemone_chat_messages(read, request.images), digit_ids, false);
+                    branch.generation.continuation =
+                        ninfer::PromptContinuationMode::ContinueFinalAssistant;
+                    wave_outcomes[idx] = run_chat_with_control(branch, is_extra, &aborted);
+                },
+                is_transient_overload);
+            std::vector<SystemOneDigits> wave_digits;
+            wave_digits.reserve(wave.size());
+            for (const std::optional<GenerationOutcome>& node_outcome : wave_outcomes) {
                 usage.input_tokens += systemone_billed_input_tokens(
-                    node_outcome.prompt_tokens, node_outcome.stats.reused_prompt_tokens, false);
-                if (node_outcome.token_logprobs.empty()) {
+                    node_outcome->prompt_tokens, node_outcome->stats.reused_prompt_tokens, false);
+                if (node_outcome->token_logprobs.empty()) {
                     throw std::runtime_error("System One box read returned no distribution");
                 }
-                tree.supply(*node, digits_at(node_outcome.token_logprobs.front()));
+                wave_digits.push_back(digits_at(node_outcome->token_logprobs.front()));
             }
-            confidence = std::min(confidence, tree.confidence());
-            prefix += greedy + ", ";
+            planner.supply_wave(wave_digits);
         }
-        if (complete) { answers[q].confidence = confidence; }
+        if (const std::optional<double> confidence = planner.confidence()) {
+            answers[q].confidence = *confidence;
+        }
     }
     return SystemOneExecution{.answers = std::move(answers),
                               .usage    = usage,

@@ -1085,12 +1085,7 @@ void SystemOneEdgeTree::add_value(std::uint32_t value, double mass) {
     values_.emplace_back(value, mass);
 }
 
-void SystemOneEdgeTree::supply(const std::string& node, const SystemOneDigits& digits) {
-    if (front_ == pending_.size() || pending_[front_].first != node) {
-        throw std::logic_error("box tree supplied out of order");
-    }
-    const double mass = pending_[front_].second;
-    ++front_;
+void SystemOneEdgeTree::expand(const std::string& node, double mass, const SystemOneDigits& digits) {
     ++supplied_;
     SystemOneDigits p{};
     for (std::size_t d = 0; d < p.size(); ++d) {
@@ -1118,6 +1113,73 @@ void SystemOneEdgeTree::supply(const std::string& node, const SystemOneDigits& d
     }
 }
 
+void SystemOneEdgeTree::supply(const std::string& node, const SystemOneDigits& digits) {
+    if (!active_wave_.empty()) {
+        throw std::logic_error("box tree cannot supply a single node during an active wave");
+    }
+    if (front_ == pending_.size() || pending_[front_].first != node) {
+        throw std::logic_error("box tree supplied out of order");
+    }
+    const double mass = pending_[front_].second;
+    ++front_;
+    expand(node, mass, digits);
+}
+
+void SystemOneEdgeTree::seed_greedy_path(std::string_view greedy,
+                                         std::span<const SystemOneDigits> greedy_path) {
+    if (!active_wave_.empty()) {
+        throw std::logic_error("box tree cannot seed greedy path during an active wave");
+    }
+    for (std::size_t k = 0; k <= greedy.size() && k < greedy_path.size(); ++k) {
+        const std::string_view target = greedy.substr(0, k);
+        std::size_t found             = pending_.size();
+        for (std::size_t i = front_; i < pending_.size(); ++i) {
+            if (pending_[i].first == target) {
+                found = i;
+                break;
+            }
+        }
+        if (found == pending_.size()) { break; }
+        const std::string node = std::move(pending_[found].first);
+        const double mass      = pending_[found].second;
+        pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(found));
+        expand(node, mass, greedy_path[k]);
+    }
+}
+
+std::vector<std::string> SystemOneEdgeTree::take_wave() {
+    if (!active_wave_.empty()) {
+        throw std::logic_error("box tree already has an active wave");
+    }
+    std::vector<std::string> nodes;
+    if (front_ >= pending_.size()) { return nodes; }
+    const std::size_t count = pending_.size() - front_;
+    active_wave_.reserve(count);
+    nodes.reserve(count);
+    for (std::size_t i = front_; i < pending_.size(); ++i) {
+        nodes.push_back(pending_[i].first);
+        active_wave_.push_back(std::move(pending_[i]));
+    }
+    pending_.clear();
+    front_ = 0;
+    return nodes;
+}
+
+void SystemOneEdgeTree::supply_wave(const std::vector<std::string>& nodes,
+                                    std::span<const SystemOneDigits> distributions) {
+    if (nodes.size() != active_wave_.size() || distributions.size() != active_wave_.size()) {
+        throw std::logic_error("box tree wave size mismatch");
+    }
+    auto wave = std::move(active_wave_);
+    active_wave_.clear();
+    for (std::size_t i = 0; i < wave.size(); ++i) {
+        if (wave[i].first != nodes[i]) {
+            throw std::logic_error("box tree wave supplied out of order");
+        }
+        expand(wave[i].first, wave[i].second, distributions[i]);
+    }
+}
+
 double SystemOneEdgeTree::confidence() const {
     double total = 0.0;
     std::uint32_t mode = 0;
@@ -1137,6 +1199,76 @@ double SystemOneEdgeTree::confidence() const {
     constexpr std::uint64_t levels = kBoxCoordinateScale + 1;
     const double uniform = static_cast<double>((levels * levels) / 4) / static_cast<double>(levels);
     return std::clamp(1.0 - spread / total / uniform, 0.0, 1.0);
+}
+
+SystemOneBoxConfidencePlanner::SystemOneBoxConfidencePlanner(std::string_view head,
+                                                             const SystemOneBoxPath& path,
+                                                             double prune)
+    : trees_{SystemOneEdgeTree(prune), SystemOneEdgeTree(prune), SystemOneEdgeTree(prune),
+             SystemOneEdgeTree(prune)} {
+    std::string prefix(head);
+    for (std::size_t e = 0; e < trees_.size(); ++e) {
+        prefixes_[e] = prefix;
+        trees_[e].seed_greedy_path(path.edges[e], path.path[e]);
+        prefix += path.edges[e] + ", ";
+    }
+}
+
+std::vector<SystemOneBoxRead> SystemOneBoxConfidencePlanner::next_wave(std::size_t& reads_left) {
+    if (active_total_ != 0) {
+        throw std::logic_error("box confidence planner already has an active wave");
+    }
+    if (done_ || exhausted_) { return {}; }
+    std::size_t total = 0;
+    for (std::size_t e = 0; e < trees_.size(); ++e) {
+        active_nodes_[e] = trees_[e].take_wave();
+        total += active_nodes_[e].size();
+    }
+    if (total == 0) {
+        done_ = true;
+        return {};
+    }
+    if (total > reads_left) {
+        for (auto& nodes : active_nodes_) { nodes.clear(); }
+        reads_left = 0;
+        exhausted_ = true;
+        return {};
+    }
+    reads_left -= total;
+    active_total_ = total;
+    std::vector<SystemOneBoxRead> wave;
+    wave.reserve(total);
+    for (std::size_t e = 0; e < trees_.size(); ++e) {
+        for (const std::string& node : active_nodes_[e]) {
+            wave.push_back(SystemOneBoxRead{.edge = e, .prefix = prefixes_[e], .node = node});
+        }
+    }
+    return wave;
+}
+
+void SystemOneBoxConfidencePlanner::supply_wave(std::span<const SystemOneDigits> distributions) {
+    if (distributions.size() != active_total_) {
+        throw std::logic_error("box confidence wave distribution count mismatch");
+    }
+    std::size_t offset = 0;
+    for (std::size_t e = 0; e < trees_.size(); ++e) {
+        const std::size_t n = active_nodes_[e].size();
+        if (n > 0) {
+            trees_[e].supply_wave(active_nodes_[e], distributions.subspan(offset, n));
+            active_nodes_[e].clear();
+            offset += n;
+        }
+    }
+    active_total_ = 0;
+}
+
+std::optional<double> SystemOneBoxConfidencePlanner::confidence() const {
+    if (!done_ || exhausted_) { return std::nullopt; }
+    double result = 1.0;
+    for (const SystemOneEdgeTree& tree : trees_) {
+        result = std::min(result, tree.confidence());
+    }
+    return result;
 }
 
 SystemOneLetterPrompt build_letter_prompt(const SystemOneRequest& request,

@@ -11,6 +11,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -324,6 +325,14 @@ public:
     [[nodiscard]] std::optional<std::string> next() const;
     // Expands `node`, which must be the one next() names.
     void supply(const std::string& node, const SystemOneDigits& digits);
+    // Seeds every prefix of `greedy` using the distributions already observed during greedy
+    // generation, leaving only off-greedy nodes queued in BFS order.
+    void seed_greedy_path(std::string_view greedy, std::span<const SystemOneDigits> greedy_path);
+    // Drains all currently queued nodes in exact BFS order for batched execution.
+    [[nodiscard]] std::vector<std::string> take_wave();
+    // Supplies distributions for the exact wave previously returned by take_wave().
+    void supply_wave(const std::vector<std::string>& nodes,
+                     std::span<const SystemOneDigits> distributions);
     // Value -> probability mass reached so far, before normalisation.
     [[nodiscard]] const std::vector<std::pair<std::uint32_t, double>>& values() const noexcept {
         return values_;
@@ -333,12 +342,47 @@ public:
 
 private:
     void add_value(std::uint32_t value, double mass);
+    void expand(const std::string& node, double mass, const SystemOneDigits& digits);
 
     double prune_;
     std::vector<std::pair<std::string, double>> pending_; // FIFO: node, path mass
     std::size_t front_ = 0;
+    std::vector<std::pair<std::string, double>> active_wave_;
     std::vector<std::pair<std::uint32_t, double>> values_;
     std::size_t supplied_ = 0;
+};
+
+struct SystemOneBoxRead {
+    std::size_t edge = 0;
+    std::string prefix;
+    std::string node;
+};
+
+// Coordinates all four independent edge trees of one Box question in deterministic cross-edge BFS
+// waves (depth <= 2, or 3 only when "100" expands to "1000"), enforcing the shared read budget.
+class SystemOneBoxConfidencePlanner {
+public:
+    SystemOneBoxConfidencePlanner(std::string_view head, const SystemOneBoxPath& path,
+                                  double prune = kBoxTreePrune);
+
+    // Returns the next cross-edge wave in deterministic (edge, bfs_order) order and deducts its
+    // size from `reads_left`. Returns empty when all four trees finish or when the wave exceeds
+    // `reads_left` (zeroing `reads_left` and marking confidence unavailable).
+    [[nodiscard]] std::vector<SystemOneBoxRead> next_wave(std::size_t& reads_left);
+
+    void supply_wave(std::span<const SystemOneDigits> distributions);
+
+    [[nodiscard]] bool done() const noexcept { return done_; }
+    [[nodiscard]] bool budget_exhausted() const noexcept { return exhausted_; }
+    [[nodiscard]] std::optional<double> confidence() const;
+
+private:
+    std::array<std::string, 4> prefixes_;
+    std::array<SystemOneEdgeTree, 4> trees_;
+    std::array<std::vector<std::string>, 4> active_nodes_;
+    std::size_t active_total_ = 0;
+    bool done_                = false;
+    bool exhausted_           = false;
 };
 
 struct SystemOneAnswer {
