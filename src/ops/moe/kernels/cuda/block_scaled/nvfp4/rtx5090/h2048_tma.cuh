@@ -394,8 +394,8 @@ __device__ void emit_down_deterministic(
     }
 }
 
-template <class S>
-__global__ __launch_bounds__(S::threads, 1) void persistent_tma_kernel(
+template <class S, int MinBlocks = 1>
+__global__ __launch_bounds__(S::threads, MinBlocks) void persistent_tma_kernel(
     const __grid_constant__ Maps maps, ExpertMatrixDeviceView bank, block_scaled::Groups groups,
     float input_divisor, float product_divisor, std::uint8_t* product_codes,
     std::uint8_t* product_scales, float* contributions, int tokens, bool allow_broadcast) {
@@ -405,6 +405,9 @@ __global__ __launch_bounds__(S::threads, 1) void persistent_tma_kernel(
     constexpr int row_tiles = S::rows / S::features;
     const int tasks         = *groups.jobs * row_tiles;
     if (tasks <= 0) return;
+    if constexpr (!S::persistent) {
+        if (static_cast<int>(blockIdx.x) >= tasks) return;
+    }
 
     if (!threadIdx.x) {
 #pragma unroll
@@ -503,12 +506,13 @@ void launch_tma_schedule(const ExpertMatrixDeviceView& bank, float input_divisor
                      static_cast<std::uint64_t>(rows) * k / 256,
                  16, S::scale_box_rows, CU_TENSOR_MAP_SWIZZLE_NONE, WeightPromotion)};
 
-    const int shared = common::prepare_shared<sizeof(Tile<S>), persistent_tma_kernel<S>, true>();
+    const int shared =
+        common::prepare_shared<sizeof(Tile<S>), persistent_tma_kernel<S, BlocksPerSm>, true>();
     const int max_tasks = max_jobs * (S::rows / S::features);
     // Size persistent CTA grid natively from device SM count (188 PRO 6000 / 170 RTX 5090).
     const int sms    = execution.multiprocessor_count();
     const int blocks = S::persistent ? std::min(max_tasks, BlocksPerSm * sms) : max_tasks;
-    persistent_tma_kernel<S><<<blocks, S::threads, shared, execution.stream()>>>(
+    persistent_tma_kernel<S, BlocksPerSm><<<blocks, S::threads, shared, execution.stream()>>>(
         maps, bank, storage.groups, input_divisor, product_divisor, storage.product_codes,
         storage.product_scales, storage.contributions, tokens, allow_broadcast);
     CUDA_CHECK(cudaGetLastError());

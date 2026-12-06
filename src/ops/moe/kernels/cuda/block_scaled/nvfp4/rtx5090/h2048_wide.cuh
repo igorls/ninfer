@@ -291,57 +291,102 @@ __global__ void reduce_contributions(Storage s, const float* coefficients, Outpu
 }
 
 // Regime 3 (T >= 17) unified BF16 / FP8-row Shared MMA + BF16 Router + Deterministic Reduction.
-// Uses fixed BK=64 Tensor Core mma_bf16 with 2-plane split-BF16 intermediate so every token's
-// output is bit-exact invariant across tile widths (Columns=32 vs 64) and prefill chunks!
-template <bool Gate, int Columns, class SharedMatrix, class Output>
-__global__ __launch_bounds__(128) void wide_shared_mma(
+// Uses fixed mma_bf16 K-order (k = 0, 16, 32, ...) with 2-plane split-BF16 intermediate so every
+// token's output is bit-exact invariant across tile widths (Rows/Columns/BK) and prefill chunks.
+// For Fp8RowSharedMatrix, stages raw FP8 codes asynchronously via 16-byte cp.async into SMEM and
+// widens in registers via CUDA 13.3 native PTX cvt.rn.bf16x2.e4m3x2 right before mma_bf16.
+template <bool Gate, int Columns, int Rows, int BK, int Stages, class SharedMatrix, class Output>
+__global__ __launch_bounds__(128, 2) void wide_shared_mma(
     const __nv_bfloat16* x, SharedMatrix weights, Storage storage, const float* coefficients,
     const float* beta, Output output, int tokens, const __nv_bfloat16* control = nullptr,
     float* scores = nullptr, float* shared_gate = nullptr, TokenValidity validity = {}) {
-    constexpr int BK          = 64;
-    constexpr int BN          = Columns;
-    constexpr int Rows        = Gate ? 32 : 64;
-    constexpr int KDim        = Gate ? H : I;
-    constexpr int WarpColumns = BN / 2;
-    constexpr int NT          = WarpColumns / 8;
-    constexpr int Planes      = Gate ? 1 : 2;
     constexpr bool IsBf16     = std::is_same_v<SharedMatrix, decode::Bf16SharedMatrix>;
+    constexpr int BN          = Columns;
+    constexpr int KDim        = Gate ? H : I;
+    constexpr int Planes      = Gate ? 1 : 2;
+    constexpr int RowWarps    = Gate ? (Rows / 16) : (Rows == 16 ? 1 : 2);
+    constexpr int ColWarps    = 4 / RowWarps;
+    constexpr int WarpColumns = BN / ColWarps;
+    constexpr int NT          = WarpColumns / 8;
+    constexpr int MPerWarp    = Gate ? 2 : (Rows / (RowWarps * 16));
+    constexpr int WeightRows  = Gate ? (2 * Rows) : Rows;
+    constexpr int RouteRows   = IsBf16 ? WeightRows : Rows;
+    constexpr int MRoute      = IsBf16 ? 2 : 1;
+    constexpr int kSteps      = KDim / BK;
+    constexpr int kFp8Stride  = (BK == 128) ? 128 : (BK + 16);
+    constexpr int kWsStageBytes =
+        IsBf16 ? (WeightRows * BK * static_cast<int>(sizeof(__nv_bfloat16)))
+               : (Gate ? ((WeightRows * kFp8Stride > RouteRows * BK * 2) ? (WeightRows * kFp8Stride)
+                                                                         : (RouteRows * BK * 2))
+                       : (WeightRows * kFp8Stride));
 
-    __shared__ __align__(16) __nv_bfloat16 ws[2][64 * BK];
-    __shared__ __align__(16) __nv_bfloat16 xs[2][Planes][BN * BK];
+    static_assert(BK == 64 || BK == 128);
+    static_assert(KDim % BK == 0 && kSteps >= Stages && Stages >= 2);
+    static_assert(RowWarps == 1 || RowWarps == 2);
+    static_assert(BN % ColWarps == 0 && WarpColumns % 8 == 0);
+    static_assert(Stages * (kWsStageBytes + Planes * BN * BK * 2) <= 49152,
+                  "wide_shared_mma static SMEM must stay within 48 KiB");
+
+    __shared__ __align__(16) std::uint8_t ws_raw[Stages][kWsStageBytes];
+    __shared__ __align__(16) __nv_bfloat16 xs[Stages][Planes][BN * BK];
+
+    const auto swizzle_bf16 = [](int row, int col) { return col ^ ((row & 7) << 3); };
+    const auto swizzle_fp8  = [](int row, int byte_col) {
+        if constexpr (BK == 128) {
+            return byte_col ^ ((row & 7) << 4);
+        } else {
+            return byte_col;
+        }
+    };
 
     const int lane         = threadIdx.x & 31;
     const int warp         = threadIdx.x >> 5;
-    const int wm           = warp & 1;
-    const int wn           = warp >> 1;
+    const int wm           = (RowWarps == 1) ? 0 : (warp & 1);
+    const int wn           = (RowWarps == 1) ? warp : (warp >> 1);
     const bool shared_only = control && !scores;
-    const int route_blocks = Gate && control ? (shared_only ? 1 : (E + 64) / 64) : 0;
+    const int route_blocks = Gate && control ? (shared_only ? 1 : (E + RouteRows) / RouteRows) : 0;
     const bool route       = static_cast<int>(blockIdx.x) < route_blocks;
     const int row0 =
-        route ? (shared_only ? E : static_cast<int>(blockIdx.x) * 64)
+        route ? (shared_only ? E : static_cast<int>(blockIdx.x) * RouteRows)
               : (static_cast<int>(blockIdx.x) - route_blocks) * Rows;
     const int token0 = static_cast<int>(blockIdx.y) * BN;
 
     auto* h = storage.shared_activation_bf16;
 
     const auto stage = [&](int s, int kt) {
-        for (int task = threadIdx.x; task < 64 * (BK / 8); task += 128) {
-            const int row    = task / (BK / 8);
-            const int k      = (task % (BK / 8)) * 8;
-            const int wr     = row0 + (Gate && !route ? (row < 32 ? row : row - 32 + I) : row);
-            const bool valid = !route || wr < E + 1;
-            auto* dst        = ws[s] + row * BK + common::swizzle_xor_64(row, k);
-            if (route) {
-                const auto* src = control + std::int64_t(valid ? wr : 0) * KDim + kt * BK + k;
+        if (Gate && route) {
+            auto* ws_bf16 = reinterpret_cast<__nv_bfloat16*>(ws_raw[s]);
+            for (int task = threadIdx.x; task < RouteRows * (BK / 8); task += 128) {
+                const int row    = task / (BK / 8);
+                const int k      = (task % (BK / 8)) * 8;
+                const int wr     = row0 + row;
+                const bool valid = wr < E + 1;
+                auto* dst        = ws_bf16 + row * BK + swizzle_bf16(row, k);
+                const auto* src  = control + std::int64_t(valid ? wr : 0) * KDim + kt * BK + k;
                 common::cp_async_zfill<16>(dst, src, valid ? 16 : 0);
-            } else if constexpr (IsBf16) {
+            }
+        } else if constexpr (IsBf16) {
+            auto* ws_bf16 = reinterpret_cast<__nv_bfloat16*>(ws_raw[s]);
+            for (int task = threadIdx.x; task < WeightRows * (BK / 8); task += 128) {
+                const int row   = task / (BK / 8);
+                const int k     = (task % (BK / 8)) * 8;
+                const int wr    = row0 + (Gate ? (row < Rows ? row : row - Rows + I) : row);
+                auto* dst       = ws_bf16 + row * BK + swizzle_bf16(row, k);
                 const auto* src = weights.data + std::int64_t(wr) * KDim + kt * BK + k;
                 common::cp_async_zfill<16>(dst, src, 16);
-            } else {
-                const uint4 widened = weights.load8(wr, kt * BK + k, KDim);
-                common::store_vec(dst, widened);
+            }
+        } else {
+            auto* ws_fp8 = ws_raw[s];
+            for (int task = threadIdx.x; task < WeightRows * (BK / 16); task += 128) {
+                const int row   = task / (BK / 16);
+                const int k     = (task % (BK / 16)) * 16;
+                const int wr    = row0 + (Gate ? (row < Rows ? row : row - Rows + I) : row);
+                auto* dst       = ws_fp8 + row * kFp8Stride + swizzle_fp8(row, k);
+                const auto* src = weights.codes + std::int64_t(wr) * KDim + kt * BK + k;
+                common::cp_async_zfill<16>(dst, src, 16);
             }
         }
+
         for (int task = threadIdx.x; task < BN * (BK / 8); task += 128) {
             const int row   = task / (BK / 8);
             const int k     = (task % (BK / 8)) * 8;
@@ -350,32 +395,69 @@ __global__ __launch_bounds__(128) void wide_shared_mma(
             for (int p = 0; p < Planes; ++p) {
                 const auto* src = Gate ? x : (h + std::int64_t(p) * tokens * I);
                 src += std::int64_t(token < tokens ? token : 0) * KDim + kt * BK + k;
-                common::cp_async_zfill<16>(xs[s][p] + row * BK + common::swizzle_xor_64(row, k),
-                                           src, token < tokens ? 16 : 0);
+                common::cp_async_zfill<16>(xs[s][p] + row * BK + swizzle_bf16(row, k), src,
+                                           token < tokens ? 16 : 0);
             }
         }
         common::cp_commit();
     };
 
-    stage(0, 0);
-    stage(1, 1);
-    float acc[2][NT][4]{};
+#pragma unroll
+    for (int s = 0; s < Stages - 1; ++s) {
+        stage(s, s);
+    }
 
-    for (int kt = 0; kt < KDim / BK; ++kt) {
-        const int s = kt & 1;
-        common::cp_wait<1>();
+    float acc[MPerWarp][NT][4]{};
+
+    for (int kt = 0; kt < kSteps; ++kt) {
+        const int s = kt % Stages;
+        common::cp_wait<Stages - 2>();
         __syncthreads();
 #pragma unroll
         for (int ki = 0; ki < BK / 16; ++ki) {
-            unsigned a[2][4];
+            unsigned a[MPerWarp][4];
+            if constexpr (IsBf16) {
+                const auto* ws_bf16 = reinterpret_cast<const __nv_bfloat16*>(ws_raw[s]);
 #pragma unroll
-            for (int m = 0; m < 2; ++m) {
-                const int row = (Gate ? wm * 16 + m * 32 : wm * 32 + m * 16) + (lane & 7) +
-                                (((lane >> 3) & 1) * 8);
-                const int k = ki * 16 + (lane >> 4) * 8;
-                common::ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3],
-                                    common::smem_addr(ws[s] + row * BK +
-                                                      common::swizzle_xor_64(row, k)));
+                for (int m = 0; m < MPerWarp; ++m) {
+                    const int base_row =
+                        Gate ? (wm * 16 + m * Rows) : (wm * (MPerWarp * 16) + m * 16);
+                    const int row = base_row + (lane & 7) + (((lane >> 3) & 1) * 8);
+                    const int k   = ki * 16 + (lane >> 4) * 8;
+                    common::ldmatrix_x4(
+                        a[m][0], a[m][1], a[m][2], a[m][3],
+                        common::smem_addr(ws_bf16 + row * BK + swizzle_bf16(row, k)));
+                }
+            } else if (Gate && route) {
+                const auto* ws_bf16 = reinterpret_cast<const __nv_bfloat16*>(ws_raw[s]);
+#pragma unroll
+                for (int m = 0; m < MRoute; ++m) {
+                    const int base_row = wm * 16 + m * Rows;
+                    const int row      = base_row + (lane & 7) + (((lane >> 3) & 1) * 8);
+                    const int k        = ki * 16 + (lane >> 4) * 8;
+                    common::ldmatrix_x4(
+                        a[m][0], a[m][1], a[m][2], a[m][3],
+                        common::smem_addr(ws_bf16 + row * BK + swizzle_bf16(row, k)));
+                }
+            } else {
+                const auto* ws_fp8 = ws_raw[s];
+                const int k0       = ki * 16;
+                const int byte_off = (lane & 3) * 2;
+#pragma unroll
+                for (int m = 0; m < MPerWarp; ++m) {
+                    const int base_row =
+                        Gate ? (wm * 16 + m * Rows) : (wm * (MPerWarp * 16) + m * 16);
+                    const int r0   = base_row + (lane >> 2);
+                    const int r1   = r0 + 8;
+                    const auto* p0 = ws_fp8 + r0 * kFp8Stride + swizzle_fp8(r0, k0) + byte_off;
+                    const auto* p1 = ws_fp8 + r1 * kFp8Stride + swizzle_fp8(r1, k0) + byte_off;
+                    a[m][0] = common::fp8_e4m3x2_to_bf16x2_bits(common::load_vec<std::uint16_t>(p0));
+                    a[m][1] = common::fp8_e4m3x2_to_bf16x2_bits(common::load_vec<std::uint16_t>(p1));
+                    a[m][2] =
+                        common::fp8_e4m3x2_to_bf16x2_bits(common::load_vec<std::uint16_t>(p0 + 8));
+                    a[m][3] =
+                        common::fp8_e4m3x2_to_bf16x2_bits(common::load_vec<std::uint16_t>(p1 + 8));
+                }
             }
 #pragma unroll
             for (int n = 0; n < NT; ++n) {
@@ -386,35 +468,43 @@ __global__ __launch_bounds__(128) void wide_shared_mma(
                     unsigned b[2];
                     common::ldmatrix_x2(
                         b[0], b[1],
-                        common::smem_addr(xs[s][p] + row * BK + common::swizzle_xor_64(row, k)));
+                        common::smem_addr(xs[s][p] + row * BK + swizzle_bf16(row, k)));
+                    if (!IsBf16 && Gate && route) {
 #pragma unroll
-                    for (int m = 0; m < 2; ++m) {
-                        common::mma_bf16(acc[m][n][0], acc[m][n][1], acc[m][n][2], acc[m][n][3],
-                                         a[m][0], a[m][1], a[m][2], a[m][3], b[0], b[1]);
+                        for (int m = 0; m < MRoute; ++m) {
+                            common::mma_bf16(acc[m][n][0], acc[m][n][1], acc[m][n][2], acc[m][n][3],
+                                             a[m][0], a[m][1], a[m][2], a[m][3], b[0], b[1]);
+                        }
+                    } else {
+#pragma unroll
+                        for (int m = 0; m < MPerWarp; ++m) {
+                            common::mma_bf16(acc[m][n][0], acc[m][n][1], acc[m][n][2], acc[m][n][3],
+                                             a[m][0], a[m][1], a[m][2], a[m][3], b[0], b[1]);
+                        }
                     }
                 }
             }
         }
         __syncthreads();
-        if (kt + 2 < KDim / BK) {
-            stage(s, kt + 2);
+        if (kt + Stages - 1 < kSteps) {
+            stage((kt + Stages - 1) % Stages, kt + Stages - 1);
         } else {
             common::cp_commit();
         }
     }
     common::cp_wait<0>();
 
+    if constexpr (Gate) {
+        if (route) {
 #pragma unroll
-    for (int n = 0; n < NT; ++n) {
+            for (int n = 0; n < NT; ++n) {
 #pragma unroll
-        for (int v = 0; v < 4; ++v) {
-            const int token = token0 + wn * WarpColumns + n * 8 + (lane & 3) * 2 + (v & 1);
-            if (token >= tokens) continue;
-            if constexpr (Gate) {
-                if (route) {
+                for (int v = 0; v < 4; ++v) {
+                    const int token = token0 + wn * WarpColumns + n * 8 + (lane & 3) * 2 + (v & 1);
+                    if (token >= tokens) continue;
 #pragma unroll
-                    for (int m = 0; m < 2; ++m) {
-                        const int row = row0 + wm * 16 + m * 32 + (lane >> 2) + (v / 2) * 8;
+                    for (int m = 0; m < MRoute; ++m) {
+                        const int row = row0 + wm * 16 + m * Rows + (lane >> 2) + (v / 2) * 8;
                         if (row < E + 1) {
                             if (shared_only) {
                                 shared_gate[token] =
@@ -427,29 +517,87 @@ __global__ __launch_bounds__(128) void wide_shared_mma(
                             }
                         }
                     }
-                    continue;
                 }
-                const int row     = row0 + wm * 16 + (lane >> 2) + (v / 2) * 8;
-                const float g_val = acc[0][n][v] * weights.row_scale(row);
-                const float u_val = acc[1][n][v] * weights.row_scale(row + I);
+            }
+            return;
+        }
+        // Hoist per-row scales once outside the token loop (each lane owns 2 rows: r_lo and r_hi).
+        const int r_lo    = row0 + wm * 16 + (lane >> 2);
+        const int r_hi    = r_lo + 8;
+        const float sg_lo = weights.row_scale(r_lo);
+        const float su_lo = weights.row_scale(r_lo + I);
+        const float sg_hi = weights.row_scale(r_hi);
+        const float su_hi = weights.row_scale(r_hi + I);
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                const int token = token0 + wn * WarpColumns + n * 8 + (lane & 3) * 2 + (v & 1);
+                if (token >= tokens) continue;
+                const bool hi_row = (v >= 2);
+                const int row     = hi_row ? r_hi : r_lo;
+                const float g_val = acc[0][n][v] * (hi_row ? sg_hi : sg_lo);
+                const float u_val = acc[1][n][v] * (hi_row ? su_hi : su_lo);
                 const float value = common::silu(g_val) * u_val;
                 const auto hi     = __float2bfloat16_rn(value);
                 const int index   = token * I + row;
                 h[index]          = hi;
                 h[std::int64_t(tokens) * I + index] =
                     __float2bfloat16_rn(value - __bfloat162float(hi));
-            } else {
-                const bool live = output.is_live(token);
+            }
+        }
+    } else {
+        // Hoist per-row scales once outside the token loop.
+        float scale_lo[MPerWarp], scale_hi[MPerWarp];
 #pragma unroll
-                for (int m = 0; m < 2; ++m) {
-                    const int row        = row0 + wm * 32 + m * 16 + (lane >> 2) + (v / 2) * 8;
-                    const std::int64_t i = std::int64_t(token) * H + row;
-                    const float shared_v = acc[m][n][v] * weights.row_scale(row);
-                    output.store(i,
-                                 output.initial(i, live) +
-                                     routed_sum_deterministic(token, row, storage, coefficients) +
-                                     beta[token] * shared_v,
-                                 live);
+        for (int m = 0; m < MPerWarp; ++m) {
+            const int r_lo = row0 + wm * (MPerWarp * 16) + m * 16 + (lane >> 2);
+            scale_lo[m]    = weights.row_scale(r_lo);
+            scale_hi[m]    = weights.row_scale(r_lo + 8);
+        }
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int token = token0 + wn * WarpColumns + n * 8 + (lane & 3) * 2 + c;
+                if (token >= tokens) continue;
+                const bool live = output.is_live(token);
+                const float bt  = beta[token];
+                // Load this token's K=8 route indices & coefficients ONCE across all owned rows.
+                int inv[K];
+                float coeff[K];
+                if (storage.contributions) {
+#pragma unroll
+                    for (int j = 0; j < K; ++j) {
+                        const int a = token * K + j;
+                        inv[j]      = storage.groups.inverse[a];
+                        coeff[j]    = coefficients[a];
+                    }
+                }
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    const int v = half * 2 + c;
+#pragma unroll
+                    for (int m = 0; m < MPerWarp; ++m) {
+                        const int row =
+                            row0 + wm * (MPerWarp * 16) + m * 16 + (lane >> 2) + half * 8;
+                        const std::int64_t i = std::int64_t(token) * H + row;
+                        float routed         = 0.0F;
+                        if (storage.contributions) {
+#pragma unroll
+                            for (int j = 0; j < K; ++j) {
+                                if (inv[j] >= 0) {
+                                    routed = fmaf(
+                                        coeff[j],
+                                        storage.contributions[std::int64_t(inv[j]) * H + row],
+                                        routed);
+                                }
+                            }
+                        }
+                        const float sc = half ? scale_hi[m] : scale_lo[m];
+                        output.store(i, output.initial(i, live) + routed + bt * (acc[m][n][v] * sc),
+                                     live);
+                    }
                 }
             }
         }

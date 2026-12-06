@@ -282,7 +282,8 @@ __global__ __launch_bounds__(256, 2) void small_vector_gate(
 }
 
 // Regime 2 (T = 2..16) expert-grouped down + parallel-warp shared down + deterministic reduction.
-// Rows = 8 -> H / 8 = 256 CTAs fills ALL 188 PRO 6000 SMs & 170 RTX 5090 SMs in 1 wave!
+// Rows = 4 -> H / 4 = 512 CTAs balances evenly across 188-SM PRO 6000 & 170-SM RTX 5090 and
+// avoids A16 register spills.
 template <bool Packed, int Rows, class Output, class Shared>
 __global__ __launch_bounds__((8 + 2 * !std::is_same_v<Shared, decode::NoShared>) * 32, 2)
 void small_vector_down(const float* product_f32, PackedRows packed_product,

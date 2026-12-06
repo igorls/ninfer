@@ -3,6 +3,7 @@
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
+#include <cstring>
 #include <map>
 #include <numeric>
 #include <stdexcept>
@@ -37,14 +38,19 @@ constexpr ReductionCriterion kA16{0.012, 1e-6, 0.008};
 // Same BF16/FP32 routing budget as the integer MoE suite; probabilities have unit scale.
 constexpr ReductionCriterion kRoute{3e-5, 5e-6, 0};
 
-ops::MoeProfile make_profile(const Geometry& g, bool fp8, bool a16_only = false) {
+ops::MoeProfile make_profile(const Geometry& g, bool fp8, bool a16_only = false,
+                             QType shared_qtype = QType::BF16) {
     const int H = g.hidden, I = g.intermediate;
     const auto type   = fp8 ? QType::FP8_E4M3FN_BLOCK128X128_BF16 : QType::NVFP4;
     const auto layout = fp8 ? QuantLayout::BlockScaleM128K128 : QuantLayout::BlockScaleK16M128x4;
     const auto policy = fp8 ? ops::LinearPolicy::AllowA8
                             : (a16_only ? ops::LinearPolicy::A16Only : ops::LinearPolicy::AllowA4);
+    const auto shared_layout =
+        shared_qtype == QType::FP8_E4M3FN_ROW_BF16   ? QuantLayout::RowScale
+        : shared_qtype == QType::FP8_E4M3FN_ROW_FP32 ? QuantLayout::RowScaleFp32
+                                                     : QuantLayout::Contiguous;
     return {{{H, I, type, type, layout, layout, policy, policy}, g.experts, g.top_k},
-            {H, I, QType::BF16, QType::BF16, QuantLayout::Contiguous, QuantLayout::Contiguous}};
+            {H, I, shared_qtype, shared_qtype, shared_layout, shared_layout}};
 }
 
 Weight dense(const DeviceBuffer& buffer, int rows, int columns) {
@@ -58,6 +64,73 @@ Weight dense(const DeviceBuffer& buffer, int rows, int columns) {
     w.n = w.shape[0] = w.padded_shape[0] = rows;
     w.k = w.shape[1] = w.padded_shape[1] = columns;
     return w;
+}
+
+Weight fp8_row_weight(const DeviceBuffer& buffer, int rows, int columns, QType qtype) {
+    const bool fp32_scale          = qtype == QType::FP8_E4M3FN_ROW_FP32;
+    const std::uint64_t code_bytes = static_cast<std::uint64_t>(rows) * columns;
+    const std::uint64_t scale_off  = (code_bytes + 255) & ~std::uint64_t(255);
+    const std::uint64_t word       = fp32_scale ? 4 : 2;
+    const std::uint64_t scale_bytes = static_cast<std::uint64_t>(rows) * word;
+    Weight w;
+    w.device            = buffer.device();
+    w.payload           = buffer.data();
+    w.payload_bytes     = buffer.size();
+    w.qdata             = buffer.data();
+    w.scales            = static_cast<const std::byte*>(buffer.data()) + scale_off;
+    w.qtype             = qtype;
+    w.layout            = fp32_scale ? QuantLayout::RowScaleFp32 : QuantLayout::RowScale;
+    w.scale_dtype       = fp32_scale ? DType::FP32 : DType::BF16;
+    w.group_size        = static_cast<std::uint32_t>(columns);
+    w.group             = columns;
+    w.ndim              = 2;
+    w.n = w.shape[0] = w.padded_shape[0] = rows;
+    w.k = w.shape[1] = w.padded_shape[1] = columns;
+    w.scale_ne[0] = rows;
+    w.scale_ne[1] = w.scale_ne[2] = w.scale_ne[3] = 1;
+    w.scale_nb[0]                                 = static_cast<std::int64_t>(word);
+    w.scale_nb[1] = w.scale_nb[2] = w.scale_nb[3] = static_cast<std::int64_t>(scale_bytes);
+    return w;
+}
+
+std::pair<DeviceBuffer, std::vector<float>> make_fp8_row_shared(int rows, int cols, unsigned seed,
+                                                                float scale_base, QType qtype) {
+    const bool fp32_scale          = qtype == QType::FP8_E4M3FN_ROW_FP32;
+    const std::size_t code_bytes   = static_cast<std::size_t>(rows) * cols;
+    const std::size_t scale_off    = (code_bytes + 255) & ~std::size_t(255);
+    const std::size_t word         = fp32_scale ? 4 : 2;
+    const std::size_t total_bytes  = scale_off + static_cast<std::size_t>(rows) * word;
+    std::vector<std::uint8_t> payload(total_bytes, 0);
+    std::vector<float> decoded(code_bytes);
+    parallel_elements(code_bytes, [&](std::size_t b) {
+        unsigned code = quantized_weight::detail::mix64(b + seed) & 255u;
+        if ((code & 127u) == 127u) --code;
+        payload[b] = static_cast<std::uint8_t>(code);
+    });
+    std::vector<float> row_scales(rows);
+    for (int r = 0; r < rows; ++r) {
+        const float raw = scale_base * (1.0F + float((r * 5 + seed) % 13) * 0.125F);
+        if (fp32_scale) {
+            row_scales[r] = raw;
+            std::memcpy(payload.data() + scale_off + std::size_t(r) * 4, &raw, 4);
+        } else {
+            const std::uint16_t bits = f32_to_bf16(raw);
+            row_scales[r]            = quantized_weight::detail::bf16_to_f32(bits);
+            quantized_weight::detail::store_u16_le(payload, scale_off + std::size_t(r) * 2, bits);
+        }
+    }
+    parallel_rows(rows, code_bytes, [&](int first, int last) {
+        for (int r = first; r < last; ++r) {
+            const float sc = row_scales[r];
+            for (int c = 0; c < cols; ++c) {
+                const std::size_t idx = std::size_t(r) * cols + c;
+                decoded[idx]          = quantized_weight::detail::decode_e4m3fn(payload[idx]) * sc;
+            }
+        }
+    });
+    DeviceBuffer buf(cuda_environment().context.device(), payload.size());
+    buf.copy_from_host(payload.data(), payload.size());
+    return {std::move(buf), std::move(decoded)};
 }
 
 struct Matrix {
@@ -206,6 +279,7 @@ struct Fixture {
     const Geometry g;
     const bool fp8;
     const bool a16_only;
+    const QType shared_qtype;
     const std::string name;
     const ops::MoeProfile profile;
     Matrix gu, down;
@@ -220,22 +294,35 @@ struct Fixture {
     std::array<std::vector<std::uint8_t>, 4> single_token_rows;
     std::array<std::vector<std::uint8_t>, 4> wide_rows;
 
-    Fixture(const Geometry& geometry, bool is_fp8, bool is_a16_only = false)
-        : g(geometry), fp8(is_fp8), a16_only(is_a16_only),
-          name(geometry_name(geometry) + (is_fp8 ? " fp8" : (is_a16_only ? " nvfp4_a16" : " nvfp4"))),
-          profile(make_profile(geometry, is_fp8, is_a16_only)),
+    Fixture(const Geometry& geometry, bool is_fp8, bool is_a16_only = false,
+            QType shared_type = QType::BF16)
+        : g(geometry), fp8(is_fp8), a16_only(is_a16_only), shared_qtype(shared_type),
+          name(geometry_name(geometry) + (is_fp8 ? " fp8" : (is_a16_only ? " nvfp4_a16" : " nvfp4")) +
+               (shared_type == QType::FP8_E4M3FN_ROW_BF16   ? "_shfp8bf16"
+                : shared_type == QType::FP8_E4M3FN_ROW_FP32 ? "_shfp8fp32"
+                                                            : "")),
+          profile(make_profile(geometry, is_fp8, is_a16_only, shared_type)),
           gu(2 * geometry.intermediate, geometry.hidden, 101, is_fp8, geometry.experts, true),
           down(geometry.hidden, geometry.intermediate, 211, is_fp8, geometry.experts, false),
-          control(random_values(std::size_t(geometry.experts + 1) * geometry.hidden, 303, .0004F)),
-          shared_gu(random_values(std::size_t(2 * geometry.intermediate) * geometry.hidden, 404,
-                                  .012F)),
-          shared_down(random_values(std::size_t(geometry.hidden) * geometry.intermediate, 505,
-                                    .025F)) {
+          control(random_values(std::size_t(geometry.experts + 1) * geometry.hidden, 303, .0004F)) {
         const int H = g.hidden, I = g.intermediate, E = g.experts;
         // Case-generator preconditions: one distinct control coordinate per score row, whole
         // 128x128 FP8 scale blocks, and a duplicate-free hot pool for Routing::HotMix.
         if (E + 33 > H || H % 128 || I % 128 || 2 * g.top_k > E)
             throw std::invalid_argument("unsupported test geometry " + geometry_name(g));
+        if (shared_qtype == QType::BF16) {
+            shared_gu = random_values(std::size_t(2 * I) * H, 404, .012F);
+            shared_down = random_values(std::size_t(H) * I, 505, .025F);
+            shared_gu_d = to_device_bf16(shared_gu);
+            shared_down_d = to_device_bf16(shared_down);
+        } else {
+            auto [gu_buf, gu_dec] = make_fp8_row_shared(2 * I, H, 404, 0.000045F, shared_qtype);
+            auto [dn_buf, dn_dec] = make_fp8_row_shared(H, I, 505, 0.000090F, shared_qtype);
+            shared_gu_d   = std::move(gu_buf);
+            shared_gu     = std::move(gu_dec);
+            shared_down_d = std::move(dn_buf);
+            shared_down   = std::move(dn_dec);
+        }
         for (int p = 0; p < 3; ++p) {
             x.push_back(random_values(H, 1701 + p, .7F));
             if (p == 2) {
@@ -265,10 +352,14 @@ struct Fixture {
                 }
             }
         }
-        control_d     = to_device_bf16(control);
-        shared_gu_d   = to_device_bf16(shared_gu);
-        shared_down_d = to_device_bf16(shared_down);
-        weights       = {
+        control_d = to_device_bf16(control);
+        const Weight sh_gu_w = shared_qtype == QType::BF16
+                                   ? dense(shared_gu_d, 2 * I, H)
+                                   : fp8_row_weight(shared_gu_d, 2 * I, H, shared_qtype);
+        const Weight sh_dn_w = shared_qtype == QType::BF16
+                                   ? dense(shared_down_d, H, I)
+                                   : fp8_row_weight(shared_down_d, H, I, shared_qtype);
+        weights   = {
             dense(control_d, E + 1, H),
             {{gu.view(), down.view(), std::uint32_t(E), control_d.device()},
              (fp8 || a16_only)
@@ -279,8 +370,7 @@ struct Fixture {
                                                     ops::ActivationCalibrationView::broadcast(
                                                         ops::ActivationScaleOperation::Divide,
                                                         313.927002F)}},
-            {{dense(shared_gu_d, 2 * I, H)},
-             {dense(shared_down_d, H, I)}}};
+            {{sh_gu_w}, {sh_dn_w}}};
     }
 
     const std::vector<double>& expert(int p, int e, bool flip) {
@@ -719,9 +809,9 @@ int affine_cases(Fixture& f, CudaExecutionView execution) {
     if (!f.fp8 && f.g.hidden == 2048) {
         // Exercise affine bank (TMA Regime 3 + Regime 1/2) across all target batch widths,
         // including B=1 decode (T=1), MTP verify (T=3,4,8), small batch (T=16), B=8 MTP-2 (T=24),
-        // B=8 DFlash2 (T=64), and prefill TMA tile widths (T=129, 400, 1024).
+        // B=8 DFlash2 (T=64), and prefill TMA tile widths (T=128, 129, 400, 1024).
         f.wide_rows = {};
-        for (int m : {1, 3, 4, 8, 16, 17, 24, 64, 129, 400, 1024}) {
+        for (int m : {1, 3, 4, 8, 16, 17, 24, 64, 128, 129, 400, 1024}) {
             failures += run(f, execution, m, ops::ExpertSubsetKind::All, true, true, DType::BF16,
                             ops::MoeEpilogue::Write, true);
         }
@@ -922,6 +1012,35 @@ int main(int argc, char** argv) {
                 std::cout << (a16_failures ? "FAIL " : "OK ") << a16_name
                           << " block-scaled MoE contracts (" << a16_failures << " failures)\n";
                 total_failures += a16_failures;
+
+                // FP8 row-scaled shared expert (Turbo artifact: FP8_E4M3FN_ROW_BF16 & ROW_FP32)
+                // across all 3 regimes, affine TMA + async FP8 wide_shared_mma, wide-row parity,
+                // identical prefill, shared-only (Subset::None), and AddResidual.
+                for (QType sh_type : {QType::FP8_E4M3FN_ROW_BF16, QType::FP8_E4M3FN_ROW_FP32}) {
+                    int sh_failures = 0;
+                    const std::string sh_name =
+                        geometry_name(geometry) + " nvfp4" +
+                        (sh_type == QType::FP8_E4M3FN_ROW_BF16 ? "_shfp8bf16" : "_shfp8fp32");
+                    try {
+                        Fixture sh_fixture(geometry, false, false, sh_type);
+                        sh_failures += affine_cases(sh_fixture, execution);
+                        using ops::ExpertSubsetKind;
+                        using ops::MoeEpilogue;
+                        for (int m : {1, 8, 24, 64, 129}) {
+                            sh_failures += run(sh_fixture, execution, m, ExpertSubsetKind::None,
+                                               true, false, DType::BF16, MoeEpilogue::Write, true);
+                            sh_failures += run(sh_fixture, execution, m, ExpertSubsetKind::None,
+                                               true, false, DType::BF16, MoeEpilogue::AddResidual,
+                                               false);
+                        }
+                    } catch (const std::exception& e) {
+                        std::cerr << sh_name << ": " << e.what() << '\n';
+                        ++sh_failures;
+                    }
+                    std::cout << (sh_failures ? "FAIL " : "OK ") << sh_name
+                              << " block-scaled MoE contracts (" << sh_failures << " failures)\n";
+                    total_failures += sh_failures;
+                }
             }
         }
         cuda_check(cudaStreamDestroy(stream), "destroy stream");

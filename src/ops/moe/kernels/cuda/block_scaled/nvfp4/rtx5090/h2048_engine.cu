@@ -74,13 +74,16 @@ void launch_small_shared_down_only(const Tensor& x, const ScaledSwiGLUTerm& shar
     });
 }
 
-template <int Columns, class SharedMatrix>
+template <int Columns, int Rows, int BK, int Stages, class SharedMatrix>
 void dispatch_wide_shared_gate(const __nv_bfloat16* input, SharedMatrix matrix, const Storage& s,
-                               int tokens, int route_blocks, const __nv_bfloat16* ctrl_data,
-                               float* scores, float* shared_gate, TokenValidity validity,
+                               int tokens, const __nv_bfloat16* ctrl_data, float* scores,
+                               float* shared_gate, bool routed, TokenValidity validity,
                                cudaStream_t stream) {
-    wide::wide_shared_mma<true, Columns, SharedMatrix, FloatContribution>
-        <<<dim3(I / 32 + route_blocks, (tokens + Columns - 1) / Columns), 128, 0, stream>>>(
+    constexpr bool IsBf16   = std::is_same_v<SharedMatrix, decode::Bf16SharedMatrix>;
+    constexpr int RouteRows = IsBf16 ? (2 * Rows) : Rows;
+    const int route_blocks  = ctrl_data ? (routed ? (E + RouteRows) / RouteRows : 1) : 0;
+    wide::wide_shared_mma<true, Columns, Rows, BK, Stages, SharedMatrix, FloatContribution>
+        <<<dim3(I / Rows + route_blocks, (tokens + Columns - 1) / Columns), 128, 0, stream>>>(
             input, matrix, s, nullptr, nullptr, FloatContribution{}, tokens, ctrl_data, scores,
             shared_gate, validity);
     CUDA_CHECK(cudaGetLastError());
@@ -89,29 +92,33 @@ void dispatch_wide_shared_gate(const __nv_bfloat16* input, SharedMatrix matrix, 
 void launch_wide_shared_gate(const Tensor& x, const ScaledSwiGLUTerm& shared, const Storage& s,
                              const Weight* control, float* scores, float* shared_gate,
                              bool routed, TokenValidity validity, CudaExecutionView execution) {
-    const auto stream      = execution.stream();
-    const int tokens       = x.ne[1];
-    const auto* input      = static_cast<const __nv_bfloat16*>(x.data);
-    const auto* ctrl_data  = control ? static_cast<const __nv_bfloat16*>(control->qdata) : nullptr;
-    const int route_blocks = control ? (routed ? (E + 64) / 64 : 1) : 0;
+    const auto stream     = execution.stream();
+    const int tokens      = x.ne[1];
+    const auto* input     = static_cast<const __nv_bfloat16*>(x.data);
+    const auto* ctrl_data = control ? static_cast<const __nv_bfloat16*>(control->qdata) : nullptr;
 
     with_shared_matrix(shared.weights.gate_up.weight, [&](auto matrix) {
-        if (tokens > 128) {
-            dispatch_wide_shared_gate<64>(input, matrix, s, tokens, route_blocks, ctrl_data, scores,
-                                          shared_gate, validity, stream);
+        constexpr bool IsBf16 = std::is_same_v<decltype(matrix), decode::Bf16SharedMatrix>;
+        if (tokens <= kSingleBlock) {
+            // Small-M high-occupancy tile (M=17..64): Rows=16, BK=128 -> 41 CTAs (BF16, 3-stage)
+            // or 49 CTAs (FP8, 4-stage async cp.async) at M=24, saturating GDDR7 Little's Law.
+            constexpr int Stages = IsBf16 ? 3 : 4;
+            dispatch_wide_shared_gate<32, 16, 128, Stages>(input, matrix, s, tokens, ctrl_data,
+                                                           scores, shared_gate, routed, validity,
+                                                           stream);
         } else {
-            dispatch_wide_shared_gate<32>(input, matrix, s, tokens, route_blocks, ctrl_data, scores,
-                                          shared_gate, validity, stream);
+            dispatch_wide_shared_gate<64, 32, 64, 3>(input, matrix, s, tokens, ctrl_data, scores,
+                                                     shared_gate, routed, validity, stream);
         }
     });
 }
 
-template <int Columns, class SharedMatrix, class Output>
+template <int Columns, int Rows, int BK, int Stages, class SharedMatrix, class Output>
 void dispatch_wide_shared_down(const __nv_bfloat16* input, SharedMatrix matrix, const Storage& s,
                                const float* alpha, const float* beta, Output output, int tokens,
                                cudaStream_t stream) {
-    wide::wide_shared_mma<false, Columns, SharedMatrix, Output>
-        <<<dim3(H / 64, (tokens + Columns - 1) / Columns), 128, 0, stream>>>(
+    wide::wide_shared_mma<false, Columns, Rows, BK, Stages, SharedMatrix, Output>
+        <<<dim3(H / Rows, (tokens + Columns - 1) / Columns), 128, 0, stream>>>(
             input, matrix, s, alpha, beta, output, tokens);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -130,12 +137,14 @@ void launch_wide_shared_down(const Tensor& x, const ScaledSwiGLUTerm& shared,
         with_output(
             destination, mode,
             [&](auto output) {
-                if (tokens > 128) {
-                    dispatch_wide_shared_down<64>(input, matrix, s, alpha, beta, output, tokens,
-                                                  stream);
+                if (tokens <= kSingleBlock) {
+                    // Small-M high-occupancy tile (M=17..64): Rows=16 -> 128 CTAs at M=24 (4x more
+                    // SMs and 4x higher routed-reduction parallelism than Rows=64), 3-stage async.
+                    dispatch_wide_shared_down<32, 16, 64, 3>(input, matrix, s, alpha, beta, output,
+                                                             tokens, stream);
                 } else {
-                    dispatch_wide_shared_down<32>(input, matrix, s, alpha, beta, output, tokens,
-                                                  stream);
+                    dispatch_wide_shared_down<64, 64, 64, 2>(input, matrix, s, alpha, beta, output,
+                                                             tokens, stream);
                 }
             },
             validity);
@@ -207,8 +216,8 @@ void dispatch_small_down_shared(const Storage& s, const ExpertMatrixDeviceView& 
                                 int tokens, float dn_div, Output output,
                                 decode::SharedDownReader<SharedMatrix> reader,
                                 cudaStream_t stream) {
-    constexpr int kDownRows = 8;
-    constexpr int kDownGrid = H / kDownRows; // 256 CTAs -> fills all 188 PRO 6000 SMs!
+    constexpr int kDownRows = 4;
+    constexpr int kDownGrid = H / kDownRows; // 512 CTAs -> balanced across 188 PRO 6000 & 170 5090 SMs
     CUDA_CHECK(pdl::launch_dependent(
         {dim3(kDownGrid), dim3(10 * 32), 0, stream},
         small_batch::small_vector_down<Packed, kDownRows, Output,
@@ -221,7 +230,7 @@ template <bool Packed, class Output>
 void dispatch_small_down_routed(const Storage& s, const ExpertMatrixDeviceView& down_bank,
                                 const float* alpha, ExpertSubsetKind subset, const int* mask,
                                 int tokens, float dn_div, Output output, cudaStream_t stream) {
-    constexpr int kDownRows = 8;
+    constexpr int kDownRows = 4;
     constexpr int kDownGrid = H / kDownRows;
     CUDA_CHECK(pdl::launch_dependent(
         {dim3(kDownGrid), dim3(8 * 32), 0, stream},
@@ -241,7 +250,7 @@ void launch_small_regime_impl(const Tensor& x, const CudaSwiGLUExperts& experts,
     const int sms        = execution.multiprocessor_count();
     constexpr int kRows  = Packed ? 16 : 8;
     const int max_tiles  = std::min(tokens * K, E) * (I / kRows);
-    const int gate_grid  = std::min(max_tiles, 4 * sms);
+    const int gate_grid  = std::min(max_tiles, 2 * sms);
 
     if (programmatic_input) {
         CUDA_CHECK(pdl::launch_dependent(

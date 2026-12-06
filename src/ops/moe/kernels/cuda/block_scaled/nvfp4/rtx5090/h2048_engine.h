@@ -17,11 +17,12 @@ using Shape = SwiGLUH2048I512E256K8;
 inline constexpr int kDecode      = 1;
 inline constexpr int kSmallBatch  = 16;
 inline constexpr int kSingleBlock = 64;
+inline constexpr int kMediumSmall = 128;
 inline constexpr int kMedium      = 513;
 inline constexpr int kLarge       = 3840;
 
 inline constexpr std::array kAllocationBoundaries{
-    kDecode + 1, kSmallBatch + 1, kSingleBlock + 1, kMedium, kLarge};
+    kDecode + 1, kSmallBatch + 1, kSingleBlock + 1, kMediumSmall + 1, kMedium, kLarge};
 
 inline constexpr int kHistogramAssignments = 1024;
 
@@ -32,7 +33,8 @@ inline int histogram_tiles(int assignments) {
 inline int job_columns(int tokens) { return tokens <= kSingleBlock ? 32 : 64; }
 
 inline int tma_columns(int tokens) {
-    if (tokens <= kSingleBlock) return 32;
+    if (tokens <= kSingleBlock) return 16;
+    if (tokens <= kMediumSmall) return 32;
     if (tokens < kMedium) return 64;
     if (tokens < kLarge) return 128;
     return 160;
@@ -133,7 +135,9 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
     }
 
     // Regime 3 (T >= 17).
-    const int min_cols = job_columns(tokens);
+    const int min_cols =
+        allow_a4(profile) ? std::min(job_columns(tokens), tma_columns(tokens))
+                          : job_columns(tokens);
     const int max_jobs = assignments / min_cols + E;
     s.groups.counts      = ints(E);
     s.groups.offsets     = ints(E + 1);

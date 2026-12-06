@@ -4,6 +4,7 @@
 #include "timing.h"
 #include "op_measurement.cuh"
 
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -17,8 +18,9 @@ int H = 2560, I = 640, E = 512, TopK = 10;
 
 struct Options {
     std::vector<int> tokens{1, 2, 3, 4, 8, 16, 24, 32, 64, 128, 256, 512, 1024, 2048, 4096};
-    std::string format       = "nvfp4";
-    std::string policy       = "allow_a4";
+    std::string format        = "nvfp4";
+    std::string shared_format = "bf16";
+    std::string policy        = "allow_a4";
     std::string distribution = "all", operation = "routed", cache = "both";
     int geometry = 2560, warmup = 5, repeat = 30, shared_intermediate = 0;
 };
@@ -29,7 +31,8 @@ Options parse(int argc, char** argv) {
         const std::string key = argv[a];
         if (key == "--help") {
             std::puts(
-                "--format nvfp4|fp8 --policy allow_a4|a16 --geometry 2560|2048 --tokens M[,M...] "
+                "--format nvfp4|fp8 --shared-format bf16|fp8_bf16|fp8_fp32 "
+                "--policy allow_a4|a16 --geometry 2560|2048 --tokens M[,M...] "
                 "--distribution independent|same|mixed|all "
                 "--operation routed|routed-shared|complete|route|shared "
                 "--shared-intermediate 320|640 (geometry 2560) or 512 (geometry 2048) "
@@ -40,6 +43,8 @@ Options parse(int argc, char** argv) {
         const std::string value = argv[a];
         if (key == "--format") {
             o.format = value;
+        } else if (key == "--shared-format") {
+            o.shared_format = value;
         } else if (key == "--policy") {
             o.policy = value;
         } else if (key == "--geometry") {
@@ -71,6 +76,8 @@ Options parse(int argc, char** argv) {
     if (o.geometry == 2048) { H = 2048, I = 512, E = 256, TopK = 8; }
     if (o.shared_intermediate == 0) { o.shared_intermediate = I; }
     if ((o.format != "nvfp4" && o.format != "fp8") ||
+        (o.shared_format != "bf16" && o.shared_format != "fp8_bf16" &&
+         o.shared_format != "fp8_fp32") ||
         (o.policy != "allow_a4" && o.policy != "a16") || o.tokens.empty() ||
         std::any_of(o.tokens.begin(), o.tokens.end(), [](int x) { return x <= 0; }) ||
         o.warmup < 0 || o.repeat <= 0 ||
@@ -160,9 +167,65 @@ Weight dense(const DeviceBuffer& b, int n, int k) {
     return w;
 }
 
+DeviceBuffer make_shared_buffer(int n, int k, unsigned seed, float limit,
+                                const std::string& shared_format) {
+    if (shared_format == "bf16") { return bench::make_bf16(std::size_t(n) * k, seed, -limit, limit); }
+    const bool fp32_scale          = shared_format == "fp8_fp32";
+    const std::size_t code_bytes   = std::size_t(n) * k;
+    const std::size_t scale_off    = (code_bytes + 255) & ~std::size_t(255);
+    const std::size_t word         = fp32_scale ? 4 : 2;
+    std::vector<std::uint8_t> buf(scale_off + std::size_t(n) * word, 0);
+    for (std::size_t i = 0; i < code_bytes; ++i) {
+        unsigned code = static_cast<unsigned>(bench::fixture::bits(i, seed) & 255u);
+        if ((code & 127u) == 127u) --code;
+        buf[i] = static_cast<std::uint8_t>(code);
+    }
+    for (int r = 0; r < n; ++r) {
+        const float sc = (limit / 256.0F) * (1.0F + float((r * 7 + seed) % 13) * 0.125F);
+        if (fp32_scale) {
+            std::memcpy(buf.data() + scale_off + std::size_t(r) * 4, &sc, 4);
+        } else {
+            const std::uint16_t bits = bench::f32_to_bf16(sc);
+            std::memcpy(buf.data() + scale_off + std::size_t(r) * 2, &bits, 2);
+        }
+    }
+    auto dev = bench::make_buffer(buf.size());
+    dev.copy_from_host(buf.data(), buf.size());
+    return dev;
+}
+
+Weight make_shared_weight(const DeviceBuffer& b, int n, int k, const std::string& shared_format) {
+    if (shared_format == "bf16") { return dense(b, n, k); }
+    const bool fp32_scale          = shared_format == "fp8_fp32";
+    const std::uint64_t code_bytes = std::uint64_t(n) * k;
+    const std::uint64_t scale_off  = (code_bytes + 255) & ~std::uint64_t(255);
+    const std::uint64_t word       = fp32_scale ? 4 : 2;
+    const std::uint64_t scale_bytes = std::uint64_t(n) * word;
+    Weight w;
+    w.device            = b.device();
+    w.payload           = b.data();
+    w.payload_bytes     = b.size();
+    w.qdata             = b.data();
+    w.scales            = static_cast<const std::byte*>(b.data()) + scale_off;
+    w.qtype             = fp32_scale ? QType::FP8_E4M3FN_ROW_FP32 : QType::FP8_E4M3FN_ROW_BF16;
+    w.layout            = fp32_scale ? QuantLayout::RowScaleFp32 : QuantLayout::RowScale;
+    w.scale_dtype       = fp32_scale ? DType::FP32 : DType::BF16;
+    w.group_size        = static_cast<std::uint32_t>(k);
+    w.group             = k;
+    w.ndim              = 2;
+    w.n = w.shape[0] = w.padded_shape[0] = n;
+    w.k = w.shape[1] = w.padded_shape[1] = k;
+    w.scale_ne[0] = n;
+    w.scale_ne[1] = w.scale_ne[2] = w.scale_ne[3] = 1;
+    w.scale_nb[0]                                 = static_cast<std::int64_t>(word);
+    w.scale_nb[1] = w.scale_nb[2] = w.scale_nb[3] = static_cast<std::int64_t>(scale_bytes);
+    return w;
+}
+
 struct Fixture {
     Bank gu, down;
     const bool fp8;
+    const std::string shared_format;
     DeviceBuffer control = bench::make_buffer(std::size_t(E + 1) * H * 2);
     DeviceBuffer shared_gu;
     DeviceBuffer shared_down;
@@ -170,10 +233,11 @@ struct Fixture {
     ops::MoeWeights weights;
     ops::MoeProfile profile;
 
-    explicit Fixture(bool is_fp8, int shared_intermediate, bool a16_only)
-        : gu(2 * I, H, 811, is_fp8), down(H, I, 919, is_fp8), fp8(is_fp8),
-          shared_gu(bench::make_bf16(2 * shared_intermediate * H, 991, -.012F, .012F)),
-          shared_down(bench::make_bf16(H * shared_intermediate, 1011, -.025F, .025F)) {
+    explicit Fixture(bool is_fp8, int shared_intermediate, bool a16_only,
+                     const std::string& sh_fmt = "bf16")
+        : gu(2 * I, H, 811, is_fp8), down(H, I, 919, is_fp8), fp8(is_fp8), shared_format(sh_fmt),
+          shared_gu(make_shared_buffer(2 * shared_intermediate, H, 991, .012F, sh_fmt)),
+          shared_down(make_shared_buffer(H, shared_intermediate, 1011, .025F, sh_fmt)) {
         std::vector<std::uint16_t> router(std::size_t(E + 1) * H);
         for (int e = 0; e <= E; ++e) { router[std::size_t(e) * H + e] = bench::f32_to_bf16(2); }
         control.copy_from_host(router.data(), control.size());
@@ -189,8 +253,8 @@ struct Fixture {
                            {{gu.view(), down.view(), static_cast<std::uint32_t>(E),
                              control.device()},
                             activation_calibration},
-                           {{dense(shared_gu, 2 * shared_intermediate, H)},
-                            {dense(shared_down, H, shared_intermediate)}}};
+                           {{make_shared_weight(shared_gu, 2 * shared_intermediate, H, sh_fmt)},
+                            {make_shared_weight(shared_down, H, shared_intermediate, sh_fmt)}}};
         const auto type = fp8 ? QType::FP8_E4M3FN_BLOCK128X128_BF16 : QType::NVFP4;
         const auto layout =
             fp8 ? QuantLayout::BlockScaleM128K128 : QuantLayout::BlockScaleK16M128x4;
@@ -296,10 +360,13 @@ void measure_shared(const Options& options) {
     const auto policy = fp8 ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::AllowA4;
     const ops::RoutedSwiGLUProfile routed{
         {H, I, type, type, layout, layout, policy, policy}, E, TopK};
-    auto gate_up = bench::make_bf16(2 * intermediate * H, 991, -.012F, .012F);
-    auto down    = bench::make_bf16(H * intermediate, 1011, -.025F, .025F);
-    const ops::SwiGLUWeights weights{{dense(gate_up, 2 * intermediate, H)},
-                                     {dense(down, H, intermediate)}};
+    auto gate_up =
+        make_shared_buffer(2 * intermediate, H, 991, .012F, options.shared_format);
+    auto down =
+        make_shared_buffer(H, intermediate, 1011, .025F, options.shared_format);
+    const ops::SwiGLUWeights weights{
+        {make_shared_weight(gate_up, 2 * intermediate, H, options.shared_format)},
+        {make_shared_weight(down, H, intermediate, options.shared_format)}};
     const auto profile   = ops::swiglu_profile(weights);
     const auto execution = bench::device_context().execution_view();
     bench::measurement::Options timing;
@@ -327,13 +394,14 @@ void measure_shared(const Options& options) {
         };
         bench::measurement::Row row;
         row.op              = "routed_swiglu/shared";
-        row.format          = "bf16";
+        row.format          = options.shared_format;
         row.policy          = "a16";
         row.n               = H;
         row.k               = intermediate;
         row.tokens          = tokens;
         row.workspace_bytes = capacity;
-        const auto bytes    = 6ULL * H * intermediate + (4ULL * H + 4) * tokens;
+        const auto sh_bpe   = options.shared_format == "bf16" ? 2ULL : 1ULL;
+        const auto bytes    = 3ULL * sh_bpe * H * intermediate + (4ULL * H + 4) * tokens;
         const double flops  = 6.0 * H * intermediate * tokens;
         for (const auto& cache : bench::measurement::selections(options.cache, "cold", "warm")) {
             const auto result = bench::measurement::measure(
@@ -360,7 +428,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         Fixture fixture(options.format == "fp8", options.shared_intermediate,
-                        options.policy == "a16");
+                        options.policy == "a16", options.shared_format);
         cudaStream_t stream;
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         const auto execution = bench::device_context().execution_view(stream);
@@ -396,8 +464,9 @@ int main(int argc, char** argv) {
                                              (fixture.gu.code_bytes + fixture.gu.scale_bytes +
                                               fixture.down.code_bytes + fixture.down.scale_bytes +
                                               (fixture.fp8 ? 0 : 8));
+                    const double sh_bpe = options.shared_format == "bf16" ? 2.0 : 1.0;
                     if (options.operation == "complete" || options.operation == "routed-shared")
-                        bytes += 6.0 * H * options.shared_intermediate;
+                        bytes += 3.0 * sh_bpe * H * options.shared_intermediate;
                     if (options.operation == "complete") bytes += 2.0 * H * (E + 1);
                     std::printf("%s,%d,%s,%s,%d,%d,%d,%s,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
                                 options.format.c_str(), options.geometry,

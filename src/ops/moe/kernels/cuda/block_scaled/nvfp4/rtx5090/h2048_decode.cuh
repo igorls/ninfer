@@ -50,13 +50,19 @@ struct GroupPair {
     std::uint16_t scales;
 };
 
-template <int Features>
+template <int Features, bool Streaming = false>
 __device__ __forceinline__ GroupPair load_pairs(Matrix weight, int row, int group) {
     GroupPair packed;
     const auto* address = weight.codes + std::int64_t(row) * (Features / 2) + group * 8;
-    asm("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
-        : "=r"(packed.codes.x), "=r"(packed.codes.y), "=r"(packed.codes.z), "=r"(packed.codes.w)
-        : "l"(address));
+    if constexpr (Streaming) {
+        asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+            : "=r"(packed.codes.x), "=r"(packed.codes.y), "=r"(packed.codes.z), "=r"(packed.codes.w)
+            : "l"(address));
+    } else {
+        asm("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+            : "=r"(packed.codes.x), "=r"(packed.codes.y), "=r"(packed.codes.z), "=r"(packed.codes.w)
+            : "l"(address));
+    }
     packed.scales = common::load_vec<std::uint16_t>(
         weight.scales + common::nvfp4_scale_byte_offset(row, group, Features));
     return packed;
@@ -430,8 +436,8 @@ __global__ __launch_bounds__(128, 4) void decode_vector_gate(
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int group = lane * 2 + i * 64;
-        const auto g    = load_pairs<H>(weight, row, group);
-        const auto u    = load_pairs<H>(weight, row + I, group);
+        const auto g    = load_pairs<H, true>(weight, row, group);
+        const auto u    = load_pairs<H, true>(weight, row + I, group);
         const auto* in  = x + group * 16;
         const uint4 x0  = common::load_vec<uint4>(in);
         const uint4 x1  = common::load_vec<uint4>(in + 8);
@@ -492,7 +498,7 @@ __global__ __launch_bounds__((K + !std::is_same_v<Shared, NoShared>) * 32, 2) vo
             for (int r = 0; r < Rows; r += 2) {
                 float value = 0.0F;
                 if (weight.codes) {
-                    const auto encoded = load_pairs<I>(weight, first_row + r + half, group);
+                    const auto encoded = load_pairs<I, true>(weight, first_row + r + half, group);
                     float even = 0.0F, odd = 0.0F;
                     dot_group_f32<0>(encoded, a0, a1, a2, a3, even, odd);
                     dot_group_f32<1>(encoded, b0, b1, b2, b3, even, odd);
@@ -529,14 +535,12 @@ void launch_decode_down(const float* product, const ExpertMatrixDeviceView& bank
                         const float* coefficients, ExpertSubsetKind subset, const int* mask,
                         Output output, CudaExecutionView execution, Shared shared = {}) {
     constexpr bool has_shared = !std::is_same_v<Shared, NoShared>;
-    // Rows=8 -> 256 CTAs fills all 188 PRO 6000 SMs and 170 RTX 5090 SMs in 1 wave.
-    // For routed-only (NoShared), Rows=4 -> 512 CTAs, aligned cleanly to SM count when larger.
-    constexpr int rows   = has_shared ? 8 : 4;
+    // Rows=4 -> 512 CTAs gives ~10% max/avg SM imbalance on 188-SM PRO 6000 (0.4% on 170-SM 5090),
+    // vs 47% imbalance with Rows=8 (256 CTAs), while keeping 2+ CTAs/SM resident.
+    constexpr int rows   = 4;
     constexpr int blocks = H / rows;
-    const int sms        = execution.multiprocessor_count();
-    const int grid       = has_shared || blocks <= 2 * sms ? blocks : (blocks / sms) * sms;
     CUDA_CHECK(pdl::launch_dependent(
-        {dim3(grid), dim3((K + has_shared) * 32), 0, execution.stream()},
+        {dim3(blocks), dim3((K + has_shared) * 32), 0, execution.stream()},
         decode_vector_down<rows, Output, Shared>, product, bank, ids, coefficients, subset, mask,
         output, shared));
 }
