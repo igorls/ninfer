@@ -118,16 +118,25 @@ void launch_wide_shared_gate(const Tensor& x, const ScaledSwiGLUTerm& shared, co
 template <int Columns, int Rows, int BK, int Stages, class SharedMatrix, class Output>
 void dispatch_wide_shared_down(const __nv_bfloat16* input, SharedMatrix matrix, const Storage& s,
                                const float* alpha, const float* beta, Output output, int tokens,
-                               cudaStream_t stream) {
-    wide::wide_shared_mma<false, Columns, Rows, BK, Stages, SharedMatrix, Output>
-        <<<dim3(H / Rows, (tokens + Columns - 1) / Columns), 128, 0, stream>>>(
-            input, matrix, s, alpha, beta, output, tokens);
-    CUDA_CHECK(cudaGetLastError());
+                               bool pdl_dependent, cudaStream_t stream) {
+    const dim3 grid(H / Rows, (tokens + Columns - 1) / Columns);
+    if (pdl_dependent) {
+        CUDA_CHECK(pdl::launch_dependent(
+            {grid, dim3(128), 0, stream},
+            wide::wide_shared_mma<false, Columns, Rows, BK, Stages, SharedMatrix, Output>, input,
+            matrix, s, alpha, beta, output, tokens,
+            static_cast<const __nv_bfloat16*>(nullptr), static_cast<float*>(nullptr),
+            static_cast<float*>(nullptr), TokenValidity{}));
+    } else {
+        wide::wide_shared_mma<false, Columns, Rows, BK, Stages, SharedMatrix, Output>
+            <<<grid, 128, 0, stream>>>(input, matrix, s, alpha, beta, output, tokens);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 void launch_wide_shared_down(const Tensor& x, const ScaledSwiGLUTerm& shared,
                              const ExpertRoutes& routes, MoeEpilogue mode, Tensor& destination,
-                             const Storage& s, TokenValidity validity,
+                             const Storage& s, TokenValidity validity, bool pdl_dependent,
                              CudaExecutionView execution) {
     const auto stream = execution.stream();
     const int tokens  = x.ne[1];
@@ -143,10 +152,10 @@ void launch_wide_shared_down(const Tensor& x, const ScaledSwiGLUTerm& shared,
                     // Small-M high-occupancy tile (M=17..64): Rows=16 -> 128 CTAs at M=24 (4x more
                     // SMs and 4x higher routed-reduction parallelism than Rows=64), 3-stage async.
                     dispatch_wide_shared_down<32, 16, 64, 3>(input, matrix, s, alpha, beta, output,
-                                                             tokens, stream);
+                                                             tokens, pdl_dependent, stream);
                 } else {
                     dispatch_wide_shared_down<64, 64, 64, 2>(input, matrix, s, alpha, beta, output,
-                                                             tokens, stream);
+                                                             tokens, pdl_dependent, stream);
                 }
             },
             validity);
@@ -368,11 +377,13 @@ void launch_wide_route_select_and_group(const float* scores, const ExpertRoutes&
 
     if (num_ctas >= 2 && num_ctas <= 8 &&
         supports_route_group_cluster(execution.device().index(), num_ctas)) {
-        cudaLaunchAttribute attrs[1]{};
+        cudaLaunchAttribute attrs[2]{};
         attrs[0].id               = cudaLaunchAttributeClusterDimension;
         attrs[0].val.clusterDim.x = static_cast<unsigned>(num_ctas);
         attrs[0].val.clusterDim.y = 1;
         attrs[0].val.clusterDim.z = 1;
+        attrs[1].id               = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attrs[1].val.programmaticStreamSerializationAllowed = 1;
 
         cudaLaunchConfig_t config{};
         config.gridDim          = dim3(static_cast<unsigned>(num_ctas));
@@ -380,20 +391,20 @@ void launch_wide_route_select_and_group(const float* scores, const ExpertRoutes&
         config.dynamicSmemBytes = 0;
         config.stream           = stream;
         config.attrs            = attrs;
-        config.numAttrs         = 1;
+        config.numAttrs         = 2;
 
         CUDA_CHECK(cudaLaunchKernelEx(&config, wide::wide_route_select_and_group, scores, ids,
-                                      alpha, beta, subset.kind, mask, s.groups, tokens, columns,
-                                      validity));
+                                      alpha, beta, subset.kind, mask, s.groups, s.gate_work_cursor,
+                                      s.down_work_cursor, tokens, columns, validity));
         return;
     }
 
-    wide::wide_route_selection<<<num_ctas, E, 0, stream>>>(scores, ids, alpha, beta, tokens,
-                                                           validity);
-    CUDA_CHECK(cudaGetLastError());
-    wide::group_small_h2048<<<1, E, 0, stream>>>(ids, subset.kind, mask, s.groups, tokens * K,
-                                                 columns);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_dependent({dim3(num_ctas), dim3(E), 0, stream},
+                                     wide::wide_route_selection, scores, ids, alpha, beta, tokens,
+                                     validity));
+    CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(E), 0, stream}, wide::group_small_h2048, ids,
+                                     subset.kind, mask, s.groups, s.gate_work_cursor,
+                                     s.down_work_cursor, tokens * K, columns));
 }
 
 } // namespace
@@ -455,11 +466,10 @@ void launch_control_shared(const Tensor& x, const SwiGLUProfile& routed_profile,
         launch_wide_route_select_and_group(scores, routes, shared_gate, subset, s, tokens, columns,
                                            validity, execution);
     } else {
-        wide::wide_route_selection<<<(tokens + 7) / 8, 256, 0, stream>>>(
-            scores, static_cast<int*>(routes.ids.data),
-            static_cast<float*>(routes.coefficients.data), static_cast<float*>(shared_gate.data),
-            tokens, validity);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3((tokens + 7) / 8), dim3(256), 0, stream}, wide::wide_route_selection, scores,
+            static_cast<int*>(routes.ids.data), static_cast<float*>(routes.coefficients.data),
+            static_cast<float*>(shared_gate.data), tokens, validity));
     }
 }
 
@@ -485,7 +495,8 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
                 launch_wide_shared_gate(x, *shared, s, nullptr, nullptr, nullptr, false, validity,
                                         execution);
             }
-            launch_wide_shared_down(x, *shared, routes, mode, destination, s, validity, execution);
+            launch_wide_shared_down(x, *shared, routes, mode, destination, s, validity, false,
+                                    execution);
         }
         return;
     }
@@ -574,22 +585,27 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
     const bool use_tma    = is_a4 && tma::supports_bank(experts.bank);
     const int columns     = use_tma ? tma_columns(tokens) : job_columns(tokens);
 
+    bool prep_pdl_dependent = programmatic_input;
     if (tokens <= kSingleBlock) {
         if (!shared_prepared) {
             wide::group_small_h2048<<<1, E, 0, stream>>>(ids, subset.kind, mask, s.groups,
+                                                         s.gate_work_cursor, s.down_work_cursor,
                                                          assignments, columns);
             CUDA_CHECK(cudaGetLastError());
+            prep_pdl_dependent = true;
         }
     } else {
         const int tiles = histogram_tiles(assignments);
         wide::count_tiles<<<tiles, E, 0, stream>>>(ids, subset.kind, mask, s.histograms,
                                                    assignments);
         CUDA_CHECK(cudaGetLastError());
-        wide::scan_tiles<<<1, E, 0, stream>>>(s.groups, s.histograms, tiles, columns);
+        wide::scan_tiles<<<1, E, 0, stream>>>(s.groups, s.gate_work_cursor, s.down_work_cursor,
+                                              s.histograms, tiles, columns);
         CUDA_CHECK(cudaGetLastError());
         wide::index_routes<<<(assignments + 255) / 256, 256, 0, stream>>>(
             ids, subset.kind, mask, s.groups, assignments);
         CUDA_CHECK(cudaGetLastError());
+        prep_pdl_dependent = true;
     }
 
     if (is_a4) {
@@ -597,14 +613,21 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
             const float gu_div = experts.activation_calibration.gate_up.scalar_divisor();
             const float dn_div = experts.activation_calibration.down.scalar_divisor();
             const int max_jobs = std::min(assignments, E) + assignments / columns;
-            wide::prepare_tma_a4_input<<<tokens, H / 16, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(x.data), s.input_codes, s.input_scales, s.groups,
-                gu_div, tokens);
-            CUDA_CHECK(cudaGetLastError());
+            if (prep_pdl_dependent) {
+                CUDA_CHECK(pdl::launch_dependent(
+                    {dim3(tokens), dim3(H / 16), 0, stream}, wide::prepare_tma_a4_input,
+                    static_cast<const __nv_bfloat16*>(x.data), s.input_codes, s.input_scales,
+                    s.groups, gu_div, tokens));
+            } else {
+                wide::prepare_tma_a4_input<<<tokens, H / 16, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(x.data), s.input_codes, s.input_scales,
+                    s.groups, gu_div, tokens);
+                CUDA_CHECK(cudaGetLastError());
+            }
             tma::launch_contract(true, columns, experts.bank.gate_up, gu_div, dn_div, s, max_jobs,
-                                 tokens, execution);
+                                 tokens, true, execution);
             tma::launch_contract(false, columns, experts.bank.down, gu_div, dn_div, s, max_jobs,
-                                 tokens, execution);
+                                 tokens, true, execution);
         } else {
             launch_indexed_grouped_mma(x, experts, routes, s, columns, execution);
         }
@@ -626,17 +649,25 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
             launch_wide_shared_gate(x, *shared, s, nullptr, nullptr, nullptr, false, validity,
                                     execution);
         }
-        launch_wide_shared_down(x, *shared, routes, mode, destination, s, validity, execution);
+        launch_wide_shared_down(x, *shared, routes, mode, destination, s, validity,
+                                shared_prepared && use_tma, execution);
     } else {
         with_output(
             destination, mode,
             [&](auto output) {
                 const int elements = tokens * H;
-                wide::reduce_contributions<<<(elements + 255) / 256, 256, 0, stream>>>(
-                    s, alpha, output, elements);
+                const dim3 grid((elements + 255) / 256);
+                if (use_tma) {
+                    CUDA_CHECK(pdl::launch_dependent({grid, dim3(256), 0, stream},
+                                                     wide::reduce_contributions<decltype(output)>,
+                                                     s, alpha, output, elements));
+                } else {
+                    wide::reduce_contributions<<<grid, 256, 0, stream>>>(s, alpha, output,
+                                                                         elements);
+                    CUDA_CHECK(cudaGetLastError());
+                }
             },
             validity);
-        CUDA_CHECK(cudaGetLastError());
     }
 }
 

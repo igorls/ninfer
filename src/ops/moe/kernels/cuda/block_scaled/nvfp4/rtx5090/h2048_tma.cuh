@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/common/cuda/memory.cuh"
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/pipeline.cuh"
@@ -74,6 +75,7 @@ struct TmaSchedule {
 
 template <class S>
 struct alignas(128) Tile {
+    static constexpr int kTaskRing = 4;
     alignas(128) std::uint8_t input[S::stages][S::columns * S::code_bytes];
     alignas(128) std::uint8_t weights[S::stages][S::branches][S::features * S::code_bytes];
     alignas(128) unsigned input_scales[S::stages][S::columns][4];
@@ -81,7 +83,33 @@ struct alignas(128) Tile {
                                        [S::scale_box_bytes / 4];
     std::uint64_t full[S::stages];
     std::uint64_t empty[S::stages];
+    std::uint64_t task_full[kTaskRing];
+    std::uint64_t task_empty[kTaskRing];
+    int task_ring[kTaskRing];
 };
+
+__device__ __forceinline__ void tma_load_2d_hint(void* destination, const CUtensorMap* map, int c0,
+                                                 int c1, std::uint64_t* barrier,
+                                                 std::uint64_t cache_policy) {
+    asm volatile(
+        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes"
+        ".L2::cache_hint [%0], [%1, {%2, %3}], [%4], %5;"
+        :
+        : "r"(common::smem_addr(destination)), "l"(map), "r"(c0), "r"(c1),
+          "r"(common::smem_addr(barrier)), "l"(cache_policy)
+        : "memory");
+}
+
+template <bool StreamWeights>
+__device__ __forceinline__ void tma_load_weight(void* destination, const CUtensorMap* map, int c0,
+                                                int c1, std::uint64_t* barrier,
+                                                std::uint64_t cache_policy) {
+    if constexpr (StreamWeights) {
+        tma_load_2d_hint(destination, map, c0, c1, barrier, cache_policy);
+    } else {
+        common::tma_load_2d(destination, map, c0, c1, barrier);
+    }
+}
 
 inline std::uint32_t bank_slots(const ExpertMatrixDeviceView& bank) {
     return bank.physical_count ? bank.physical_count : static_cast<std::uint32_t>(kE);
@@ -160,11 +188,14 @@ __device__ __forceinline__ Job get_job(block_scaled::Groups groups, ExpertMatrix
             bank.expert_indices ? bank.expert_indices[e] : static_cast<unsigned>(e)};
 }
 
-template <class S>
+template <class S, bool StreamWeights>
 __device__ void produce(Tile<S>& tile, const Maps& maps, int input_begin, int code_row,
-                        int scale_row, int row_begin, int epoch) {
-    constexpr int bytes = (S::columns + S::branches * S::features) * S::code_bytes +
-                          S::branches * S::scale_tiles * S::scale_box_bytes;
+                        int scale_row, int row_begin, int epoch, std::uint64_t weight_policy,
+                        bool& pdl_waited) {
+    constexpr int input_bytes  = S::columns * S::code_bytes;
+    constexpr int weight_bytes = S::branches * S::features * S::code_bytes +
+                                 S::branches * S::scale_tiles * S::scale_box_bytes;
+    constexpr int total_bytes  = input_bytes + weight_bytes;
 #pragma unroll 1
     for (int kt = 0; kt < S::steps; ++kt) {
         const int step         = (S::persistent ? epoch * S::steps : 0) + kt;
@@ -173,19 +204,52 @@ __device__ void produce(Tile<S>& tile, const Maps& maps, int input_begin, int co
         const int phase        = 1 ^ ((step / S::stages) & 1);
         common::cta_mbarrier_wait(&tile.empty[stage], phase);
         const bool read_scales = (kt % S::scale_pack_steps) == 0;
+        const int scale_bytes  = read_scales ? S::columns * 16 : 0;
         auto* full             = &tile.full[stage];
-        common::cta_mbarrier_arrive_expect_tx(full, bytes + (read_scales ? S::columns * 16 : 0));
+
+        if (!pdl_waited) {
+            // Overlap Stage-0 read-only weight TMA loads with the predecessor kernel's tail
+            // before waiting on PDL for dependent activation inputs (input_codes/product_codes).
+            common::cta_mbarrier_expect_tx(full, weight_bytes);
+#pragma unroll
+            for (int b = 0; b < S::branches; ++b) {
+                const int row = row_begin + b * S::rows;
+                tma_load_weight<StreamWeights>(tile.weights[stage][b], &maps.weights,
+                                               kt * S::code_bytes, code_row + row, full,
+                                               weight_policy);
+#pragma unroll
+                for (int m = 0; m < S::scale_tiles; ++m) {
+                    const int scale = ((row / 128 + m) * (S::k / 64) + kt * S::scale_step) * 32;
+                    tma_load_weight<StreamWeights>(tile.weight_scales[stage][b][m],
+                                                   &maps.weight_scales, 0, scale_row + scale, full,
+                                                   weight_policy);
+                }
+            }
+            pdl::wait_for_dependencies();
+            pdl_waited = true;
+            common::cta_mbarrier_arrive_expect_tx(full, input_bytes + scale_bytes);
+            common::tma_load_2d(tile.input[stage], &maps.codes, kt * S::code_bytes, input_begin,
+                                full);
+            if (read_scales) {
+                common::tma_load_2d(tile.input_scales[scale_slot], &maps.input_scales,
+                                    (kt / S::scale_pack_steps) * 16, input_begin, full);
+            }
+            continue;
+        }
+
+        common::cta_mbarrier_arrive_expect_tx(full, total_bytes + scale_bytes);
         common::tma_load_2d(tile.input[stage], &maps.codes, kt * S::code_bytes, input_begin, full);
 #pragma unroll
         for (int b = 0; b < S::branches; ++b) {
             const int row = row_begin + b * S::rows;
-            common::tma_load_2d(tile.weights[stage][b], &maps.weights, kt * S::code_bytes,
-                                code_row + row, full);
+            tma_load_weight<StreamWeights>(tile.weights[stage][b], &maps.weights,
+                                           kt * S::code_bytes, code_row + row, full, weight_policy);
 #pragma unroll
             for (int m = 0; m < S::scale_tiles; ++m) {
                 const int scale = ((row / 128 + m) * (S::k / 64) + kt * S::scale_step) * 32;
-                common::tma_load_2d(tile.weight_scales[stage][b][m], &maps.weight_scales, 0,
-                                    scale_row + scale, full);
+                tma_load_weight<StreamWeights>(tile.weight_scales[stage][b][m],
+                                               &maps.weight_scales, 0, scale_row + scale, full,
+                                               weight_policy);
             }
         }
         if (read_scales) {
@@ -398,19 +462,27 @@ __device__ void emit_down_deterministic(
     }
 }
 
-template <class S, int MinBlocks = 1>
+template <class S, bool StreamWeights = false, int MinBlocks = 1>
 __global__ __launch_bounds__(S::threads, MinBlocks) void persistent_tma_kernel(
     const __grid_constant__ Maps maps, ExpertMatrixDeviceView bank, block_scaled::Groups groups,
-    float input_divisor, float product_divisor, std::uint8_t* product_codes,
+    int* work_cursor, float input_divisor, float product_divisor, std::uint8_t* product_codes,
     std::uint8_t* product_scales, float* contributions, int tokens, bool allow_broadcast) {
     extern __shared__ __align__(128) std::uint8_t smem_raw[];
     auto& tile = *reinterpret_cast<Tile<S>*>(smem_raw);
 
     constexpr int row_tiles = S::rows / S::features;
     const int tasks         = *groups.jobs * row_tiles;
-    if (tasks <= 0) return;
+    if (tasks <= 0) {
+        pdl::wait_for_dependencies();
+        if (!threadIdx.x) pdl::trigger_dependents();
+        return;
+    }
     if constexpr (!S::persistent) {
-        if (static_cast<int>(blockIdx.x) >= tasks) return;
+        if (static_cast<int>(blockIdx.x) >= tasks) {
+            pdl::wait_for_dependencies();
+            if (!threadIdx.x) pdl::trigger_dependents();
+            return;
+        }
     }
 
     if (!threadIdx.x) {
@@ -419,34 +491,63 @@ __global__ __launch_bounds__(S::threads, MinBlocks) void persistent_tma_kernel(
             common::cta_mbarrier_init(&tile.full[s], 1);
             common::cta_mbarrier_init(&tile.empty[s], S::warps * 32);
         }
+        if constexpr (S::persistent) {
+#pragma unroll
+            for (int q = 0; q < Tile<S>::kTaskRing; ++q) {
+                common::cta_mbarrier_init(&tile.task_full[q], 1);
+                common::cta_mbarrier_init(&tile.task_empty[q], S::warps * 32);
+            }
+        }
         common::cta_mbarrier_fence_init();
     }
     __syncthreads();
 
     const bool broadcast = S::gate && allow_broadcast && groups.load_range &&
                            groups.load_range[0] == tokens && groups.load_range[1] == tokens;
-    const auto task_at = [](int i) {
-        return static_cast<int>(blockIdx.x) + i * static_cast<int>(gridDim.x);
-    };
 
     if (threadIdx.x < S::producer_warps * 32) {
         if constexpr (S::redistribute_regs) {
             asm volatile("setmaxnreg.dec.sync.aligned.u32 24;" : : : "memory");
         }
         if (!threadIdx.x) {
-            const int code_stride_rows  = static_cast<int>(bank.code_stride / (S::k / 2));
-            const int scale_stride_rows = static_cast<int>(bank.scale_stride / 16);
-            int epoch                   = 0;
-            for (int i = 0, task; (task = task_at(i)) < tasks; ++i) {
-                const auto job = get_job<S>(groups, bank, task);
-                if (job.physical != UINT32_MAX) {
-                    produce<S>(tile, maps, broadcast ? job.relative : job.packed,
-                               static_cast<int>(job.physical) * code_stride_rows,
-                               static_cast<int>(job.physical) * scale_stride_rows, job.row_begin,
-                               epoch++);
+            const int code_stride_rows   = static_cast<int>(bank.code_stride / (S::k / 2));
+            const int scale_stride_rows  = static_cast<int>(bank.scale_stride / 16);
+            const std::uint64_t w_policy = StreamWeights ? common::l2_streaming_policy() : 0ull;
+            bool pdl_waited              = false;
+            int epoch                    = 0;
+            if constexpr (S::persistent) {
+                int job_idx = 0;
+                for (;;) {
+                    const int q           = job_idx & (Tile<S>::kTaskRing - 1);
+                    const int empty_phase = 1 ^ ((job_idx / Tile<S>::kTaskRing) & 1);
+                    common::cta_mbarrier_wait(&tile.task_empty[q], empty_phase);
+                    const int task    = atomicAdd(work_cursor, 1);
+                    tile.task_ring[q] = (task < tasks) ? task : -1;
+                    common::cta_mbarrier_arrive(&tile.task_full[q]);
+                    ++job_idx;
+                    if (task >= tasks) break;
+                    const auto job = get_job<S>(groups, bank, task);
+                    if (job.physical != UINT32_MAX) {
+                        produce<S, StreamWeights>(
+                            tile, maps, broadcast ? job.relative : job.packed,
+                            static_cast<int>(job.physical) * code_stride_rows,
+                            static_cast<int>(job.physical) * scale_stride_rows, job.row_begin,
+                            epoch++, w_policy, pdl_waited);
+                    }
                 }
-                if constexpr (!S::persistent) break;
+            } else {
+                const auto job = get_job<S>(groups, bank, static_cast<int>(blockIdx.x));
+                if (job.physical != UINT32_MAX) {
+                    produce<S, StreamWeights>(tile, maps, broadcast ? job.relative : job.packed,
+                                              static_cast<int>(job.physical) * code_stride_rows,
+                                              static_cast<int>(job.physical) * scale_stride_rows,
+                                              job.row_begin, epoch++, w_policy, pdl_waited);
+                }
             }
+            if (!pdl_waited) pdl::wait_for_dependencies();
+            // Signal dependents once all TMA stages of this CTA's final job have been issued
+            // so Down / wide_shared_mma<Down> overlaps with our consumer tail.
+            pdl::trigger_dependents();
         }
         return;
     }
@@ -458,7 +559,7 @@ __global__ __launch_bounds__(S::threads, MinBlocks) void persistent_tma_kernel(
     const int warp = (threadIdx.x >> 5) - S::producer_warps;
     int epoch      = 0;
 
-    for (int i = 0, task; (task = task_at(i)) < tasks; ++i) {
+    const auto run_task = [&](int task) {
         const auto job = get_job<S>(groups, bank, task);
         if (job.physical != UINT32_MAX) {
             float acc[S::mmas_tokens][S::branches][S::mmas_rows][4]{};
@@ -481,15 +582,31 @@ __global__ __launch_bounds__(S::threads, MinBlocks) void persistent_tma_kernel(
                 product_scales[std::int64_t(c) * (kI / 16) + r] = 0;
             }
         }
-        if constexpr (!S::persistent) break;
+    };
+
+    if constexpr (S::persistent) {
+        int job_idx = 0;
+        for (;;) {
+            const int q          = job_idx & (Tile<S>::kTaskRing - 1);
+            const int full_phase = (job_idx / Tile<S>::kTaskRing) & 1;
+            common::cta_mbarrier_wait(&tile.task_full[q], full_phase);
+            const int task = tile.task_ring[q];
+            common::cta_mbarrier_arrive(&tile.task_empty[q]);
+            ++job_idx;
+            if (task < 0) break;
+            run_task(task);
+        }
+    } else {
+        run_task(static_cast<int>(blockIdx.x));
     }
 }
 
-template <class S, CUtensorMapL2promotion WeightPromotion = CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+template <class S, bool StreamWeights = false,
+          CUtensorMapL2promotion WeightPromotion = CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
           int BlocksPerSm = 2>
 void launch_tma_schedule(const ExpertMatrixDeviceView& bank, float input_divisor,
                          float product_divisor, const Storage& storage, int max_jobs, int tokens,
-                         bool allow_broadcast, CudaExecutionView execution) {
+                         bool allow_broadcast, bool pdl_dependent, CudaExecutionView execution) {
     constexpr int k       = S::k;
     constexpr int rows    = S::rows * S::branches;
     const std::uint32_t s = bank_slots(bank) - 1;
@@ -511,20 +628,33 @@ void launch_tma_schedule(const ExpertMatrixDeviceView& bank, float input_divisor
                  16, S::scale_box_rows, CU_TENSOR_MAP_SWIZZLE_NONE, WeightPromotion)};
 
     const int shared =
-        common::prepare_shared<sizeof(Tile<S>), persistent_tma_kernel<S, BlocksPerSm>, true>();
+        common::prepare_shared<sizeof(Tile<S>),
+                               persistent_tma_kernel<S, StreamWeights, BlocksPerSm>, true>();
     const int max_tasks = max_jobs * (S::rows / S::features);
     // Size persistent CTA grid natively from device SM count (188 PRO 6000 / 170 RTX 5090).
-    const int sms    = execution.multiprocessor_count();
-    const int blocks = S::persistent ? std::min(max_tasks, BlocksPerSm * sms) : max_tasks;
-    persistent_tma_kernel<S, BlocksPerSm><<<blocks, S::threads, shared, execution.stream()>>>(
-        maps, bank, storage.groups, input_divisor, product_divisor, storage.product_codes,
-        storage.product_scales, storage.contributions, tokens, allow_broadcast);
-    CUDA_CHECK(cudaGetLastError());
+    const int sms      = execution.multiprocessor_count();
+    const int blocks   = S::persistent ? std::min(max_tasks, BlocksPerSm * sms) : max_tasks;
+    int* work_cursor   = S::gate ? storage.gate_work_cursor : storage.down_work_cursor;
+    const auto stream  = execution.stream();
+    if (pdl_dependent) {
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(blocks), dim3(S::threads), static_cast<std::size_t>(shared), stream},
+            persistent_tma_kernel<S, StreamWeights, BlocksPerSm>, maps, bank, storage.groups,
+            work_cursor, input_divisor, product_divisor, storage.product_codes,
+            storage.product_scales, storage.contributions, tokens, allow_broadcast));
+    } else {
+        persistent_tma_kernel<S, StreamWeights, BlocksPerSm>
+            <<<blocks, S::threads, shared, stream>>>(
+                maps, bank, storage.groups, work_cursor, input_divisor, product_divisor,
+                storage.product_codes, storage.product_scales, storage.contributions, tokens,
+                allow_broadcast);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 bool supports_bank(const ExpertBankDeviceView& bank);
 void launch_contract(bool gate, int columns, const ExpertMatrixDeviceView& bank,
                      float input_divisor, float product_divisor, const Storage& storage,
-                     int max_jobs, int tokens, CudaExecutionView execution);
+                     int max_jobs, int tokens, bool pdl_dependent, CudaExecutionView execution);
 
 } // namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048::tma

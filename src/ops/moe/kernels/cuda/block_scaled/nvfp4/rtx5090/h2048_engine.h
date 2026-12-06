@@ -70,8 +70,10 @@ struct Storage {
     // Regime 1 (T=1) & A16 paths store exact FP32 SwiGLU intermediates.
     float* vector_product = nullptr;
 
-    // Regime 3 (T>=17) grouping, deterministic contributions, and A4 buffers.
+    // Regime 3 (T>=17) grouping, dynamic TMA work cursors, deterministic contributions, and A4 buffers.
     block_scaled::Groups groups{};
+    int* gate_work_cursor         = nullptr;
+    int* down_work_cursor         = nullptr;
     int* histograms               = nullptr;
     float* contributions          = nullptr;
     std::uint8_t* input_codes     = nullptr;
@@ -148,6 +150,8 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
     s.groups.assignments = ints(assignments);
     s.groups.inverse     = ints(assignments);
     s.groups.load_range  = ints(3);
+    s.gate_work_cursor   = ints(1);
+    s.down_work_cursor   = ints(1);
     if (tokens > kSingleBlock) {
         s.histograms = ints(histogram_tiles(assignments) * E);
     }

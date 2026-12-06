@@ -25,8 +25,10 @@ using decode::H;
 using decode::I;
 using decode::K;
 
-// Publish expert counts, load_range, offsets, optional cursors, and job metadata (1 CTA of 256).
-__device__ __forceinline__ void publish_groups(block_scaled::Groups g, int count, int columns) {
+// Publish expert counts, load_range, offsets, optional cursors, job metadata, and zero TMA cursors.
+__device__ __forceinline__ void publish_groups(block_scaled::Groups g, int count, int columns,
+                                               int* gate_cursor = nullptr,
+                                               int* down_cursor = nullptr) {
     __shared__ int scan[E / 32];
     const int e  = threadIdx.x;
     g.counts[e]  = count;
@@ -44,23 +46,30 @@ __device__ __forceinline__ void publish_groups(block_scaled::Groups g, int count
         g.job_experts[first + j] = e;
         g.job_columns[first + j] = j * columns;
     }
-    if (e == E - 1) *g.jobs = end_job;
+    if (e == E - 1) {
+        *g.jobs = end_job;
+        if (gate_cursor) *gate_cursor = 0;
+        if (down_cursor) *down_cursor = 0;
+    }
 }
 
 // Single-CTA grouping for T = 17..64 (<= 512 assignments).
 __global__ void group_small_h2048(const int* ids, ExpertSubsetKind subset, const int* mask,
-                                  block_scaled::Groups g, int assignments, int columns) {
+                                  block_scaled::Groups g, int* gate_cursor, int* down_cursor,
+                                  int assignments, int columns) {
     __shared__ int counts[E];
     __shared__ int ranks[kSingleBlock * K];
     const int tid = threadIdx.x;
     counts[tid]   = 0;
     __syncthreads();
+    pdl::wait_for_dependencies();
+    if (!tid) pdl::trigger_dependents();
     for (int a = tid; a < assignments; a += E) {
         const int e = ids[a];
         ranks[a]    = expert_in_subset(subset, mask, e) ? atomicAdd(counts + e, 1) : -1;
     }
     __syncthreads();
-    publish_groups(g, counts[tid], columns);
+    publish_groups(g, counts[tid], columns, gate_cursor, down_cursor);
     __syncthreads();
     const int tokens   = assignments / K;
     const bool ordered = g.load_range[0] == tokens && g.load_range[1] == tokens;
@@ -89,16 +98,18 @@ __global__ void count_tiles(const int* ids, ExpertSubsetKind subset, const int* 
     histograms[static_cast<std::int64_t>(blockIdx.x) * E + tid] = counts[tid];
 }
 
-__global__ void scan_tiles(block_scaled::Groups g, const int* histograms, int tiles, int columns) {
+__global__ void scan_tiles(block_scaled::Groups g, int* gate_cursor, int* down_cursor,
+                           const int* histograms, int tiles, int columns) {
     int count = 0;
     for (int t = 0; t < tiles; ++t) {
         count += histograms[static_cast<std::int64_t>(t) * E + threadIdx.x];
     }
-    publish_groups(g, count, columns);
+    publish_groups(g, count, columns, gate_cursor, down_cursor);
 }
 
 __global__ void index_routes(const int* ids, ExpertSubsetKind subset, const int* mask,
                              block_scaled::Groups g, int assignments) {
+    if (!threadIdx.x) pdl::trigger_dependents();
     const int a = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
     if (a >= assignments) return;
     const int e = ids[a];
@@ -113,16 +124,17 @@ __global__ void index_routes(const int* ids, ExpertSubsetKind subset, const int*
     g.inverse[a]          = packed;
 }
 
-// Quantize BF16 x -> NVFP4 once per token and scatter to packed TMA input rows (or broadcast
-// token-major when every active expert covers all tokens).
+// Quantize BF16 x -> NVFP4 BEFORE pdl::wait_for_dependencies(), hiding quantization behind
+// route+group; trigger Gate PDL only after wait so groups & work_cursor are visible.
 __global__ void prepare_tma_a4_input(const __nv_bfloat16* x, std::uint8_t* input_codes,
                                      std::uint8_t* input_scales, block_scaled::Groups g,
                                      float divisor, int tokens) {
-    const int token      = blockIdx.x;
-    const int group      = threadIdx.x;
+    const int token = blockIdx.x;
+    const int group = threadIdx.x;
+    const auto q    = common::quantize_nvfp4_k16(x + std::int64_t(token) * H + group * 16, divisor);
+    pdl::wait_for_dependencies();
+    if (!threadIdx.x) pdl::trigger_dependents();
     const bool broadcast = g.load_range[0] == tokens && g.load_range[1] == tokens;
-    const auto q         = common::quantize_nvfp4_k16(x + std::int64_t(token) * H + group * 16,
-                                                      divisor);
     const auto store     = [&](int packed) {
         const std::int64_t idx = std::int64_t(packed) * (H / 16) + group;
         common::store_vec(input_codes + idx * 8, make_uint2(q.codes_lo, q.codes_hi));
@@ -280,6 +292,8 @@ __device__ __forceinline__ float routed_sum_deterministic(int token, int row, co
 template <class Output>
 __global__ void reduce_contributions(Storage s, const float* coefficients, Output output,
                                      int elements) {
+    pdl::wait_for_dependencies();
+    if (!threadIdx.x) pdl::trigger_dependents();
     const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
     if (i < elements) {
         const int token = i / H;
@@ -353,6 +367,10 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
     const int token0 = static_cast<int>(blockIdx.y) * BN;
 
     auto* h = storage.shared_activation_bf16;
+
+    if constexpr (Gate) {
+        if (!threadIdx.x) pdl::trigger_dependents();
+    }
 
     const auto stage = [&](int s, int kt) {
         if (Gate && route) {
@@ -566,6 +584,11 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
             }
         }
     } else {
+        // Shared-down GEMM mainloop ran before PDL wait (using shared_activation_bf16 from
+        // Kernel 1); now wait for routed Down TMA to finish writing storage.contributions and
+        // trigger downstream HC!
+        pdl::wait_for_dependencies();
+        if (!threadIdx.x) pdl::trigger_dependents();
         // Hoist per-row scales once outside the token loop.
         float scale_lo[MPerWarp], scale_hi[MPerWarp];
 #pragma unroll
@@ -626,6 +649,8 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
 __global__ void wide_route_selection(const float* scores, int* ids, float* alpha, float* beta,
                                      int tokens, TokenValidity validity) {
     __shared__ float logits[8][K];
+    pdl::wait_for_dependencies();
+    if (!threadIdx.x) pdl::trigger_dependents();
     const int warp  = threadIdx.x >> 5;
     const int token = static_cast<int>(blockIdx.x) * 8 + warp;
     if (token < tokens) {
@@ -637,9 +662,11 @@ __global__ void wide_route_selection(const float* scores, int* ids, float* alpha
 
 // Fused Blackwell multi-CTA DSMEM cluster route selection + expert grouping for T = 17..64.
 // Launches clusterDim = (tokens + 7) / 8 (3..8 CTAs), 256 threads (8 warps = 8 tokens) per CTA.
+// Zeroes local_counts before PDL wait, then triggers prepare_tma_a4_input after PDL wait!
 __global__ __launch_bounds__(E, 1) void wide_route_select_and_group(
     const float* scores, int* ids, float* alpha, float* beta, ExpertSubsetKind subset,
-    const int* mask, block_scaled::Groups g, int tokens, int columns, TokenValidity validity) {
+    const int* mask, block_scaled::Groups g, int* gate_cursor, int* down_cursor, int tokens,
+    int columns, TokenValidity validity) {
     namespace cg = cooperative_groups;
     const auto cluster = cg::this_cluster();
     const int rank     = static_cast<int>(cluster.block_rank());
@@ -657,6 +684,8 @@ __global__ __launch_bounds__(E, 1) void wide_route_select_and_group(
 
     local_counts[tid] = 0;
     __syncthreads();
+    pdl::wait_for_dependencies();
+    if (!tid) pdl::trigger_dependents();
 
     const int token = rank * 8 + warp;
     if (token < tokens) {
@@ -684,7 +713,7 @@ __global__ __launch_bounds__(E, 1) void wide_route_select_and_group(
     // Wait for every peer CTA to finish DSMEM reads before any CTA exits or reuses SMEM.
     cluster.sync();
 
-    if (rank == 0) { publish_groups(g, total_count, columns); }
+    if (rank == 0) { publish_groups(g, total_count, columns, gate_cursor, down_cursor); }
     const int end               = small_batch::inclusive_scan_256(total_count, scan);
     const int base              = end - total_count;
     expert_offsets[tid]         = base;
