@@ -11,6 +11,7 @@
 #include "ops/dflash2/common/weight_mma.cuh"
 #include "ops/rope/kernels/phase.cuh"
 
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -102,41 +103,45 @@ __device__ __forceinline__ void reduce_sliced_k(float (&acc)[ColTiles][4],
 }
 
 // ============================================================================
-// 1. Plain RMSNorm stage (with PDL trigger for dependent conv projection)
+// 1. Plain RMSNorm stage (PDL-dependent + hoisted norm_weight + PDL trigger)
 // ============================================================================
 template <int Threads>
 __global__ __launch_bounds__(Threads) void rmsnorm_stage_kernel(
     const __nv_bfloat16* __restrict__ input, const __nv_bfloat16* __restrict__ norm_weight,
     __nv_bfloat16* __restrict__ output, int hidden, float eps) {
-    const int col = blockIdx.x;
-    const int tid = threadIdx.x;
+    const int col  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int vecs = hidden >> 3;
+
+    // Hoist read-only norm_weight load before PDL dependency wait (exact 1 uint4/thread for H=2048).
+    uint4 preloaded_w = make_uint4(0, 0, 0, 0);
+    if (vecs == Threads) {
+        preloaded_w = __ldg(reinterpret_cast<const uint4*>(norm_weight) + tid);
+    }
+
+    pdl::wait_for_dependencies();
+
     const auto* x = input + std::int64_t(col) * hidden;
     auto* y       = output + std::int64_t(col) * hidden;
 
-    const int vecs = hidden >> 3;
-    float sum_sq   = 0.0f;
-    for (int v = tid; v < vecs; v += Threads) {
-        const uint4 raw = reinterpret_cast<const uint4*>(x)[v];
-        const auto pack = load_vec<Bf16x8Pack>(&raw);
+    __shared__ float smem_sums[Threads / 32];
+    __shared__ float smem_inv_rms;
+
+    if (vecs == Threads) {
+        const uint4 raw_x = reinterpret_cast<const uint4*>(x)[tid];
+        const auto px     = load_vec<Bf16x8Pack>(&raw_x);
+        float sum_sq      = 0.0f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float2 f = __bfloat1622float2(pack.pair[i]);
+            const float2 f = __bfloat1622float2(px.pair[i]);
             sum_sq         = fmaf(f.x, f.x, sum_sq);
             sum_sq         = fmaf(f.y, f.y, sum_sq);
         }
-    }
-    __shared__ float smem_sums[Threads / 32];
-    __shared__ float smem_inv_rms;
-    const float total_sq = block_reduce_sum<Threads>(sum_sq, smem_sums);
-    if (tid == 0) smem_inv_rms = rsqrtf(total_sq / float(hidden) + eps);
-    __syncthreads();
-    const float inv_rms = smem_inv_rms;
-
-    for (int v = tid; v < vecs; v += Threads) {
-        const uint4 raw_x = reinterpret_cast<const uint4*>(x)[v];
-        const uint4 raw_w = reinterpret_cast<const uint4*>(norm_weight)[v];
-        const auto px     = load_vec<Bf16x8Pack>(&raw_x);
-        const auto pw     = load_vec<Bf16x8Pack>(&raw_w);
+        const float total_sq = block_reduce_sum<Threads>(sum_sq, smem_sums);
+        if (tid == 0) smem_inv_rms = rsqrtf(total_sq / float(hidden) + eps);
+        __syncthreads();
+        const float inv_rms = smem_inv_rms;
+        const auto pw       = load_vec<Bf16x8Pack>(&preloaded_w);
         Bf16x8Pack out{};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -144,7 +149,39 @@ __global__ __launch_bounds__(Threads) void rmsnorm_stage_kernel(
             const float2 fw = __bfloat1622float2(pw.pair[i]);
             out.pair[i]     = __floats2bfloat162_rn(fx.x * inv_rms * fw.x, fx.y * inv_rms * fw.y);
         }
-        reinterpret_cast<uint4*>(y)[v] = load_vec<uint4>(&out);
+        reinterpret_cast<uint4*>(y)[tid] = load_vec<uint4>(&out);
+    } else {
+        float sum_sq = 0.0f;
+        for (int v = tid; v < vecs; v += Threads) {
+            const uint4 raw = reinterpret_cast<const uint4*>(x)[v];
+            const auto pack = load_vec<Bf16x8Pack>(&raw);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 f = __bfloat1622float2(pack.pair[i]);
+                sum_sq         = fmaf(f.x, f.x, sum_sq);
+                sum_sq         = fmaf(f.y, f.y, sum_sq);
+            }
+        }
+        const float total_sq = block_reduce_sum<Threads>(sum_sq, smem_sums);
+        if (tid == 0) smem_inv_rms = rsqrtf(total_sq / float(hidden) + eps);
+        __syncthreads();
+        const float inv_rms = smem_inv_rms;
+
+        for (int v = tid; v < vecs; v += Threads) {
+            const uint4 raw_x = reinterpret_cast<const uint4*>(x)[v];
+            const uint4 raw_w = __ldg(reinterpret_cast<const uint4*>(norm_weight) + v);
+            const auto px     = load_vec<Bf16x8Pack>(&raw_x);
+            const auto pw     = load_vec<Bf16x8Pack>(&raw_w);
+            Bf16x8Pack out{};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 fx = __bfloat1622float2(px.pair[i]);
+                const float2 fw = __bfloat1622float2(pw.pair[i]);
+                out.pair[i] =
+                    __floats2bfloat162_rn(fx.x * inv_rms * fw.x, fx.y * inv_rms * fw.y);
+            }
+            reinterpret_cast<uint4*>(y)[v] = load_vec<uint4>(&out);
+        }
     }
     if (tid == 0) pdl::trigger_dependents();
 }
@@ -254,6 +291,16 @@ __global__ __launch_bounds__(Threads) void conv_apply_input_kernel(
     const int i      = col % width;
     const int groups = hidden >> 4;
     const int d_rows = 4 * groups;
+    const int vecs   = hidden >> 3;
+
+    // Hoist read-only base_kernel loads ahead of PDL wait when H=2048 (vecs == Threads).
+    uint4 preload_b0 = make_uint4(0, 0, 0, 0);
+    uint4 preload_b1 = make_uint4(0, 0, 0, 0);
+    if (vecs == Threads) {
+        const int h0 = tid << 3;
+        preload_b0   = __ldg(reinterpret_cast<const uint4*>(base_kernel + h0));
+        if (i > 0) preload_b1 = __ldg(reinterpret_cast<const uint4*>(base_kernel + hidden + h0));
+    }
 
     pdl::wait_for_dependencies();
 
@@ -269,7 +316,6 @@ __global__ __launch_bounds__(Threads) void conv_apply_input_kernel(
         reinterpret_cast<uint4*>(fd_out)[v] = reinterpret_cast<const uint4*>(fd_in)[v];
     }
 
-    const int vecs = hidden >> 3;
     for (int v = tid; v < vecs; v += Threads) {
         const int g    = v >> 1;
         const int h0   = v << 3;
@@ -277,14 +323,17 @@ __global__ __launch_bounds__(Threads) void conv_apply_input_kernel(
         const float d1 = i > 0 ? __bfloat162float(d_col[groups + g]) : 0.0f;
 
         const uint4 raw_nc = reinterpret_cast<const uint4*>(n_cur)[v];
-        const uint4 raw_b0 = reinterpret_cast<const uint4*>(base_kernel + h0)[0];
-        const auto pnc     = load_vec<Bf16x8Pack>(&raw_nc);
-        const auto pb0     = load_vec<Bf16x8Pack>(&raw_b0);
+        const uint4 raw_b0 =
+            (vecs == Threads) ? preload_b0 : __ldg(reinterpret_cast<const uint4*>(base_kernel + h0));
+        const auto pnc = load_vec<Bf16x8Pack>(&raw_nc);
+        const auto pb0 = load_vec<Bf16x8Pack>(&raw_b0);
 
         Bf16x8Pack out{};
         if (i > 0) {
             const uint4 raw_np = reinterpret_cast<const uint4*>(n_prv)[v];
-            const uint4 raw_b1 = reinterpret_cast<const uint4*>(base_kernel + hidden + h0)[0];
+            const uint4 raw_b1 =
+                (vecs == Threads) ? preload_b1
+                                  : __ldg(reinterpret_cast<const uint4*>(base_kernel + hidden + h0));
             const auto pnp     = load_vec<Bf16x8Pack>(&raw_np);
             const auto pb1     = load_vec<Bf16x8Pack>(&raw_b1);
 #pragma unroll
@@ -588,6 +637,140 @@ __global__ __launch_bounds__(KWarps * 32) void fused_linear_conv_finish_multibat
     if (tid == 0) pdl::trigger_dependents();
 }
 
+// 256-CTA Blackwell 2-CTA DSMEM Cluster Split-K fused conv_finish + residual add for W=8 & W=4.
+// Keeps exact 1x weight reads across B=1..8 (including Adaptive W=4!) while doubling CTA grid
+// from 128 -> 256 to saturate 188-SM PRO 6000 and 170-SM RTX 5090 with zero global workspace.
+template <WeightKind Kind, int KWarps, int ColTiles, int Width, int Cluster>
+__global__ __launch_bounds__(KWarps * 32) void fused_linear_conv_finish_cluster_kernel(
+    const __nv_bfloat16* __restrict__ x, const void* __restrict__ qdata,
+    const void* __restrict__ scales, const __nv_bfloat16* __restrict__ base_kernel,
+    const __nv_bfloat16* __restrict__ finish_delta, __nv_bfloat16* __restrict__ residual,
+    int hidden, int cols_k, int batch) {
+    static_assert(Width == 8 || Width == 4);
+    static_assert(Cluster == 2);
+    constexpr int kBatchesPerTile = (Width == 4) ? 2 : 1;
+    constexpr int kBatchesPerCta  = ColTiles * kBatchesPerTile;
+
+    __shared__ __align__(16) float smem_red[KWarps][ColTiles][32][4];
+
+    const int tid        = threadIdx.x;
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    const auto cluster   = cooperative_groups::this_cluster();
+    const int rank       = static_cast<int>(cluster.block_rank());
+    const int row_base   = (static_cast<int>(blockIdx.x) / Cluster) * 16;
+    const int batch_base = static_cast<int>(blockIdx.y) * kBatchesPerCta;
+    const int col_base   = batch_base * Width;
+    const int total_toks = batch * Width;
+
+    int k_begin = 0, k_end = 0;
+    compute_warp_k_slice(cols_k, rank * KWarps + warp, Cluster * KWarps, k_begin, k_end);
+
+    WarpMmaDirect<Kind, ColTiles> mma;
+    mma.zero();
+    if (row_base < hidden) {
+        run_k_slice(mma, qdata, scales, row_base, hidden, k_begin, k_end, cols_k, x, col_base,
+                    total_toks);
+    }
+
+#pragma unroll
+    for (int c = 0; c < ColTiles; ++c) {
+        smem_red[warp][c][lane][0] = mma.acc[c][0];
+        smem_red[warp][c][lane][1] = mma.acc[c][1];
+        smem_red[warp][c][lane][2] = mma.acc[c][2];
+        smem_red[warp][c][lane][3] = mma.acc[c][3];
+    }
+    __syncthreads();
+
+    // Local CTA reduction across KWarps into smem_red[0][c][lane][0..3] (parallel across warps).
+    for (int c = warp; c < ColTiles; c += KWarps) {
+        float v0 = smem_red[0][c][lane][0];
+        float v1 = smem_red[0][c][lane][1];
+        float v2 = smem_red[0][c][lane][2];
+        float v3 = smem_red[0][c][lane][3];
+#pragma unroll
+        for (int w = 1; w < KWarps; ++w) {
+            v0 += smem_red[w][c][lane][0];
+            v1 += smem_red[w][c][lane][1];
+            v2 += smem_red[w][c][lane][2];
+            v3 += smem_red[w][c][lane][3];
+        }
+        smem_red[0][c][lane][0] = v0;
+        smem_red[0][c][lane][1] = v1;
+        smem_red[0][c][lane][2] = v2;
+        smem_red[0][c][lane][3] = v3;
+    }
+    __syncthreads();
+    cluster.sync();
+
+    const int work_idx = warp * Cluster + rank;
+    if (work_idx < ColTiles && row_base < hidden) {
+        const int gid          = lane >> 2;
+        const int t            = lane & 3;
+        const int r0           = row_base + gid;
+        const int r1           = r0 + 8;
+        const int g            = row_base >> 4;
+        const int groups       = hidden >> 4;
+        const int src_lane_prv = gid * 4 + (t > 0 ? t - 1 : 0);
+
+        float s0 = 1.0f, s1 = 1.0f;
+        if constexpr (Kind == WeightKind::Fp8RowBf16) {
+            const auto* sc = static_cast<const __nv_bfloat16*>(scales);
+            if (r0 < hidden) s0 = __bfloat162float(__ldg(sc + r0));
+            if (r1 < hidden) s1 = __bfloat162float(__ldg(sc + r1));
+        } else if constexpr (Kind == WeightKind::Fp8RowFp32) {
+            const auto* sc = static_cast<const float*>(scales);
+            if (r0 < hidden) s0 = __ldg(sc + r0);
+            if (r1 < hidden) s1 = __ldg(sc + r1);
+        }
+
+        const float b0_r0 = __bfloat162float(__ldg(base_kernel + 2 * hidden + r0));
+        const float b1_r0 = __bfloat162float(__ldg(base_kernel + 3 * hidden + r0));
+        const float b0_r1 = __bfloat162float(__ldg(base_kernel + 2 * hidden + r1));
+        const float b1_r1 = __bfloat162float(__ldg(base_kernel + 3 * hidden + r1));
+        const float* peer = cluster.map_shared_rank(&smem_red[0][0][0][0], rank ^ 1);
+
+        for (int c = work_idx; c < ColTiles; c += Cluster * KWarps) {
+            const int peer_off = (c * 32 + lane) * 4;
+            const float v0     = (smem_red[0][c][lane][0] + peer[peer_off + 0]) * s0;
+            const float v1     = (smem_red[0][c][lane][1] + peer[peer_off + 1]) * s0;
+            const float v2     = (smem_red[0][c][lane][2] + peer[peer_off + 2]) * s1;
+            const float v3     = (smem_red[0][c][lane][3] + peer[peer_off + 3]) * s1;
+
+            const float prev_r0_c0 = __shfl_sync(kFullWarpMask, v1, src_lane_prv);
+            const float prev_r1_c0 = __shfl_sync(kFullWarpMask, v3, src_lane_prv);
+
+            const int batch_b = (Width == 4) ? (batch_base + c * 2 + (t >> 1)) : (batch_base + c);
+            if (batch_b < batch) {
+                const int col_off = batch_b * Width;
+                const int w0      = (Width == 4) ? ((2 * t) & 3) : (2 * t);
+                const int w1      = w0 + 1;
+
+                const auto apply_one = [&](int w_idx, float z_cur, float z_prv, int r, float b0,
+                                           float b1) {
+                    const std::int64_t gcol = std::int64_t(col_off + w_idx);
+                    const auto* fd          = finish_delta + gcol * (2 * groups);
+                    const float d0          = __bfloat162float(__ldg(fd + g));
+                    const float r_in        = __bfloat162float(residual[gcol * hidden + r]);
+                    float val               = fmaf(b0 + d0, z_cur, r_in);
+                    if (w_idx > 0) {
+                        const float d1 = __bfloat162float(__ldg(fd + groups + g));
+                        val            = fmaf(b1 + d1, z_prv, val);
+                    }
+                    residual[gcol * hidden + r] = __float2bfloat16_rn(val);
+                };
+
+                apply_one(w0, v0, prev_r0_c0, r0, b0_r0, b1_r0);
+                apply_one(w1, v1, v0, r0, b0_r0, b1_r0);
+                apply_one(w0, v2, prev_r1_c0, r1, b0_r1, b1_r1);
+                apply_one(w1, v3, v2, r1, b0_r1, b1_r1);
+            }
+        }
+    }
+    cluster.sync();
+    if (tid == 0) pdl::trigger_dependents();
+}
+
 // ============================================================================
 // 6. Fused rmsnorm_pack_tail (skips anchor w=0, norms & packs w=1..W-1)
 // ============================================================================
@@ -833,6 +1016,122 @@ __global__ __launch_bounds__(KWarps * 32) void mma_swiglu_sliced_k_kernel(
     if (tid == 0) pdl::trigger_dependents();
 }
 
+// 8-warp gate/up split SwiGLU for wide token blocks (ColTiles=4..8):
+// Warps 0..KWarps-1 compute gate, warps KWarps..2*KWarps-1 compute up -> halves accumulator
+// registers (64 -> 32 FP32 regs/thread), keeps exact 1x weight read, and reduces/writes all
+// ColTiles in parallel with a single CTA barrier.
+template <WeightKind Kind, int KWarps, int ColTiles>
+__global__ __launch_bounds__(2 * KWarps * 32) void mma_swiglu_split_warps_kernel(
+    const __nv_bfloat16* __restrict__ x, const void* __restrict__ qdata,
+    const void* __restrict__ scales, __nv_bfloat16* __restrict__ out, int inter_rows, int cols_k,
+    int tokens) {
+    static_assert(ColTiles <= 2 * KWarps);
+    __shared__ float smem_red[2][KWarps][ColTiles][32][4];
+
+    const int tid        = threadIdx.x;
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    const int is_up      = warp >= KWarps ? 1 : 0;
+    const int kw         = warp - (is_up ? KWarps : 0);
+    const int row_base   = blockIdx.x * 16;
+    const int col_base   = blockIdx.y * (ColTiles * 8);
+    const int total_rows = 2 * inter_rows;
+
+    pdl::wait_for_dependencies();
+
+    int k_begin = 0, k_end = 0;
+    compute_warp_k_slice(cols_k, kw, KWarps, k_begin, k_end);
+
+    WarpMmaDirect<Kind, ColTiles> mma;
+    mma.zero();
+    if (row_base < inter_rows) {
+        const int target_row = is_up ? (inter_rows + row_base) : row_base;
+        run_k_slice(mma, qdata, scales, target_row, total_rows, k_begin, k_end, cols_k, x, col_base,
+                    tokens);
+    }
+
+#pragma unroll
+    for (int c = 0; c < ColTiles; ++c) {
+        smem_red[is_up][kw][c][lane][0] = mma.acc[c][0];
+        smem_red[is_up][kw][c][lane][1] = mma.acc[c][1];
+        smem_red[is_up][kw][c][lane][2] = mma.acc[c][2];
+        smem_red[is_up][kw][c][lane][3] = mma.acc[c][3];
+    }
+    __syncthreads();
+
+    if (warp < ColTiles && row_base < inter_rows) {
+        const int c   = warp;
+        const int gid = lane >> 2;
+        const int t   = lane & 3;
+        const int r0  = row_base + gid;
+        const int r1  = r0 + 8;
+
+        float g0 = smem_red[0][0][c][lane][0], g1 = smem_red[0][0][c][lane][1];
+        float g2 = smem_red[0][0][c][lane][2], g3 = smem_red[0][0][c][lane][3];
+        float u0 = smem_red[1][0][c][lane][0], u1 = smem_red[1][0][c][lane][1];
+        float u2 = smem_red[1][0][c][lane][2], u3 = smem_red[1][0][c][lane][3];
+#pragma unroll
+        for (int w = 1; w < KWarps; ++w) {
+            g0 += smem_red[0][w][c][lane][0];
+            g1 += smem_red[0][w][c][lane][1];
+            g2 += smem_red[0][w][c][lane][2];
+            g3 += smem_red[0][w][c][lane][3];
+            u0 += smem_red[1][w][c][lane][0];
+            u1 += smem_red[1][w][c][lane][1];
+            u2 += smem_red[1][w][c][lane][2];
+            u3 += smem_red[1][w][c][lane][3];
+        }
+
+        if constexpr (Kind == WeightKind::Fp8RowBf16 || Kind == WeightKind::Fp8RowFp32) {
+            float gs0 = 1.0f, gs1 = 1.0f, us0 = 1.0f, us1 = 1.0f;
+            if constexpr (Kind == WeightKind::Fp8RowBf16) {
+                const auto* sc = static_cast<const __nv_bfloat16*>(scales);
+                if (r0 < inter_rows) {
+                    gs0 = __bfloat162float(__ldg(sc + r0));
+                    us0 = __bfloat162float(__ldg(sc + inter_rows + r0));
+                }
+                if (r1 < inter_rows) {
+                    gs1 = __bfloat162float(__ldg(sc + r1));
+                    us1 = __bfloat162float(__ldg(sc + inter_rows + r1));
+                }
+            } else {
+                const auto* sc = static_cast<const float*>(scales);
+                if (r0 < inter_rows) {
+                    gs0 = __ldg(sc + r0);
+                    us0 = __ldg(sc + inter_rows + r0);
+                }
+                if (r1 < inter_rows) {
+                    gs1 = __ldg(sc + r1);
+                    us1 = __ldg(sc + inter_rows + r1);
+                }
+            }
+            g0 *= gs0;
+            g1 *= gs0;
+            g2 *= gs1;
+            g3 *= gs1;
+            u0 *= us0;
+            u1 *= us0;
+            u2 *= us1;
+            u3 *= us1;
+        }
+
+        const auto silu_mul = [](float g, float u) -> __nv_bfloat16 {
+            return __float2bfloat16_rn((g / (1.0f + __expf(-g))) * u);
+        };
+        const int c0 = col_base + c * 8 + 2 * t;
+        const int c1 = c0 + 1;
+        if (r0 < inter_rows) {
+            if (c0 < tokens) out[std::int64_t(c0) * inter_rows + r0] = silu_mul(g0, u0);
+            if (c1 < tokens) out[std::int64_t(c1) * inter_rows + r0] = silu_mul(g1, u1);
+        }
+        if (r1 < inter_rows) {
+            if (c0 < tokens) out[std::int64_t(c0) * inter_rows + r1] = silu_mul(g2, u2);
+            if (c1 < tokens) out[std::int64_t(c1) * inter_rows + r1] = silu_mul(g3, u3);
+        }
+    }
+    if (tid == 0) pdl::trigger_dependents();
+}
+
 template <WeightKind Kind, int RowWarps, int ColTiles>
 __global__ __launch_bounds__(RowWarps * 32) void mma_swiglu_wide_kernel(
     const __nv_bfloat16* __restrict__ x, const void* __restrict__ qdata,
@@ -1016,12 +1315,65 @@ void launch_conv_finish_multibatch(const Tensor& x, const MatrixWeightView& w,
         static_cast<__nv_bfloat16*>(residual.data), hidden, input_rows, batch));
 }
 
+template <WeightKind Kind, int KWarps, int ColTiles, int Width, int Cluster>
+void launch_conv_finish_cluster(const Tensor& x, const MatrixWeightView& w,
+                                const Tensor& base_kernel, const Tensor& finish_delta,
+                                Tensor& residual, int hidden, int input_rows, int batch,
+                                cudaStream_t stream) {
+    constexpr int kBatchesPerCta = ColTiles * ((Width == 4) ? 2 : 1);
+    const dim3 grid(((hidden + 15) / 16) * Cluster, (batch + kBatchesPerCta - 1) / kBatchesPerCta,
+                    1U);
+    const dim3 block(KWarps * 32);
+    cudaLaunchAttribute attrs[1]{};
+    attrs[0].id               = cudaLaunchAttributeClusterDimension;
+    attrs[0].val.clusterDim.x = Cluster;
+    attrs[0].val.clusterDim.y = 1;
+    attrs[0].val.clusterDim.z = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim          = grid;
+    config.blockDim         = block;
+    config.dynamicSmemBytes = 0;
+    config.stream           = stream;
+    config.attrs            = attrs;
+    config.numAttrs         = 1;
+    CUDA_CHECK(cudaLaunchKernelEx(
+        &config, &fused_linear_conv_finish_cluster_kernel<Kind, KWarps, ColTiles, Width, Cluster>,
+        static_cast<const __nv_bfloat16*>(x.data), w.qdata, w.scales,
+        static_cast<const __nv_bfloat16*>(base_kernel.data),
+        static_cast<const __nv_bfloat16*>(finish_delta.data),
+        static_cast<__nv_bfloat16*>(residual.data), hidden, input_rows, batch));
+}
+
 template <WeightKind Kind>
 void dispatch_linear_conv_finish(const Tensor& x, const MatrixWeightView& w,
                                  const Tensor& base_kernel, const Tensor& finish_delta,
                                  Tensor& residual, int hidden, int input_rows, int width, int batch,
                                  cudaStream_t stream) {
-    if (width == 8 && batch >= 2 && input_rows >= 512) {
+    const bool can_cluster = ((input_rows % 512) == 0) && batch <= 8;
+    if (width == 8 && can_cluster) {
+        if (batch == 1)
+            launch_conv_finish_cluster<Kind, 4, 1, 8, 2>(x, w, base_kernel, finish_delta, residual,
+                                                         hidden, input_rows, batch, stream);
+        else if (batch <= 2)
+            launch_conv_finish_cluster<Kind, 4, 2, 8, 2>(x, w, base_kernel, finish_delta, residual,
+                                                         hidden, input_rows, batch, stream);
+        else if (batch <= 4)
+            launch_conv_finish_cluster<Kind, 4, 4, 8, 2>(x, w, base_kernel, finish_delta, residual,
+                                                         hidden, input_rows, batch, stream);
+        else
+            launch_conv_finish_cluster<Kind, 4, 8, 8, 2>(x, w, base_kernel, finish_delta, residual,
+                                                         hidden, input_rows, batch, stream);
+    } else if (width == 4 && can_cluster) {
+        if (batch <= 2)
+            launch_conv_finish_cluster<Kind, 4, 1, 4, 2>(x, w, base_kernel, finish_delta, residual,
+                                                         hidden, input_rows, batch, stream);
+        else if (batch <= 4)
+            launch_conv_finish_cluster<Kind, 4, 2, 4, 2>(x, w, base_kernel, finish_delta, residual,
+                                                         hidden, input_rows, batch, stream);
+        else
+            launch_conv_finish_cluster<Kind, 4, 4, 4, 2>(x, w, base_kernel, finish_delta, residual,
+                                                         hidden, input_rows, batch, stream);
+    } else if (width == 8 && batch >= 2 && input_rows >= 512) {
         if (batch <= 4)
             launch_conv_finish_multibatch<Kind, 8, 4>(x, w, base_kernel, finish_delta, residual,
                                                       hidden, input_rows, batch, stream);
@@ -1118,6 +1470,17 @@ void launch_swiglu_wide(const Tensor& x, const MatrixWeightView& w, Tensor& outp
         static_cast<__nv_bfloat16*>(output.data), inter_rows, cols_k, tokens));
 }
 
+template <WeightKind Kind, int KWarps, int ColTiles>
+void launch_swiglu_split_warps(const Tensor& x, const MatrixWeightView& w, Tensor& output,
+                               int inter_rows, int cols_k, int tokens, cudaStream_t stream) {
+    const dim3 grid((inter_rows + 15) / 16, (tokens + ColTiles * 8 - 1) / (ColTiles * 8));
+    CUDA_CHECK(pdl::launch_dependent(
+        {grid, dim3(2 * KWarps * 32), 0, stream},
+        &mma_swiglu_split_warps_kernel<Kind, KWarps, ColTiles>,
+        static_cast<const __nv_bfloat16*>(x.data), w.qdata, w.scales,
+        static_cast<__nv_bfloat16*>(output.data), inter_rows, cols_k, tokens));
+}
+
 template <WeightKind Kind>
 void dispatch_swiglu(const Tensor& x, const MatrixWeightView& w, Tensor& output, int inter_rows,
                      int cols_k, int tokens, cudaStream_t stream) {
@@ -1127,9 +1490,9 @@ void dispatch_swiglu(const Tensor& x, const MatrixWeightView& w, Tensor& output,
     else if (tokens <= 16 && cols_k >= 512)
         launch_swiglu_sliced<Kind, 8, 2>(x, w, output, inter_rows, cols_k, tokens, stream);
     else if (tokens <= 32 && cols_k >= 512)
-        launch_swiglu_sliced<Kind, 4, 4>(x, w, output, inter_rows, cols_k, tokens, stream);
+        launch_swiglu_split_warps<Kind, 4, 4>(x, w, output, inter_rows, cols_k, tokens, stream);
     else if (tokens <= 64 && cols_k >= 512)
-        launch_swiglu_sliced<Kind, 4, 8>(x, w, output, inter_rows, cols_k, tokens, stream);
+        launch_swiglu_split_warps<Kind, 4, 8>(x, w, output, inter_rows, cols_k, tokens, stream);
     else
         launch_swiglu_wide<Kind, 2, 8>(x, w, output, inter_rows, cols_k, tokens, stream);
 }
@@ -1185,11 +1548,11 @@ void rmsnorm_conv_prepare(const Tensor& residual, const Tensor& norm_weight, flo
     Tensor delta_raw  = workspace.alloc(DType::BF16, {4 * groups, tokens});
     const auto stream = execution.stream();
 
-    rmsnorm_stage_kernel<256><<<tokens, 256, 0, stream>>>(
+    CUDA_CHECK(pdl::launch_dependent(
+        {dim3(tokens), dim3(256), 0, stream}, &rmsnorm_stage_kernel<256>,
         static_cast<const __nv_bfloat16*>(residual.data),
         static_cast<const __nv_bfloat16*>(norm_weight.data),
-        static_cast<__nv_bfloat16*>(norm_buf.data), hidden, eps);
-    CUDA_CHECK(cudaGetLastError());
+        static_cast<__nv_bfloat16*>(norm_buf.data), hidden, eps));
 
     switch (w.kind) {
     case WeightKind::Bf16:

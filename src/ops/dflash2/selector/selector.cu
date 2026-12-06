@@ -27,7 +27,7 @@ using ninfer::ops::sampling_detail::sampling_uniform;
 
 constexpr int kCandidates = kSelectorTopK; // 16
 constexpr int kRank       = kSelectorRank; // 256
-constexpr int kWarps      = 4;             // 128 threads / CTA, 1 CTA per batch row
+constexpr int kWarps      = 16;            // 512 threads / CTA = 1 warp per candidate (16-way parallel!)
 
 struct SelectorArgs {
     const std::int32_t* candidate_ids;
@@ -62,6 +62,7 @@ __device__ __forceinline__ void load_codebook_row_product(
     const void* pred_qdata, const void* pred_scales, int token,
     const __nv_bfloat16* __restrict__ hidden_col, float* __restrict__ product_smem) {
     const int tid = threadIdx.x;
+    if (tid >= 128) return;
     if constexpr (!IsQ8) {
         const auto* pred = static_cast<const __nv_bfloat16*>(pred_qdata) + std::int64_t(token) * kRank;
         // 128 threads x 2 elements = 256 elements in 1 coalesced 32-bit pass!
@@ -205,13 +206,12 @@ __global__ __launch_bounds__(kWarps * 32) void candidate_selector_kernel(Selecto
                                         shared.product);
         __syncthreads();
 
-        // 2. Score all 16 candidates in parallel across 4 warps (4 candidates/warp, 1 load/lane!)
-#pragma unroll
-        for (int c = warp; c < kCandidates; c += kWarps) {
-            const int cand_id = ids[c];
+        // 2. Score all 16 candidates simultaneously across 16 warps (1 warp per candidate!).
+        if (warp < kCandidates) {
+            const int cand_id = ids[warp];
             const float dot   = dot_successor_row<IsQ8>(a.succ_qdata, a.succ_scales, cand_id,
                                                         shared.product);
-            if (lane == 0) shared.edge[c] = unary[c] + dot;
+            if (lane == 0) shared.edge[warp] = unary[warp] + dot;
         }
         __syncthreads();
 
