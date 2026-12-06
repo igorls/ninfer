@@ -1,6 +1,7 @@
 #include "models/qwen4_exp/program/internal.h"
 
 #include "core/nvtx.h"
+#include "ninfer/ops/indexing.h"
 #include "ninfer/ops/sequence.h"
 
 #include <algorithm>
@@ -53,11 +54,13 @@ ReadoutCapture bind_mtp_step(RankProgramImpl& p, ops::ContextBucketRange buckets
 }
 
 void prepare_verify_ids(RankProgramImpl& p, int batch, int width) {
-    auto& r        = p.resources;
-    const auto& io = r.buffers();
-    auto ids       = r.main_batch(width, batch, 1).ids;
-    ops::prepare_verify_ids(r.tensor(io.anchors).slice(0, 0, batch), p.draft_proposals(batch),
-                            r.tensor(io.mtp->extents).slice(0, 0, batch), ids, p.cuda);
+    auto& r          = p.resources;
+    const auto& io   = r.buffers();
+    auto ids         = r.main_batch(width, batch, 1).ids;
+    const auto& ext  = io.dflash2 ? io.dflash2->extents : io.mtp->extents;
+    ops::prepare_verify_ids(r.tensor(io.anchors).slice(0, 0, batch),
+                            p.draft_proposals(batch, width - 1),
+                            r.tensor(ext).slice(0, 0, batch), ids, p.cuda);
 }
 
 ProposalCapture bind_proposal(RankProgramImpl& p, ops::ContextBucketRange buckets,
@@ -69,6 +72,15 @@ ProposalCapture bind_proposal(RankProgramImpl& p, ops::ContextBucketRange bucket
         p.install_decode(batch);
         if (!p.host_ple) p.gpu_timer.begin_draft(true);
     };
+    if (p.parameters.dflash2_drafter) {
+        capture.before_readback = [&p] { p.gpu_timer.end_draft(true); };
+        auto& binding           = capture.steps.emplace_back();
+        binding.forward.body    = [&p, batch, width](const ReadoutRecorder&) {
+            p.dflash2_propose(batch, width, ops::ContextBucket::K2);
+        };
+        capture.verify_ids = [&p, batch, width] { prepare_verify_ids(p, batch, width); };
+        return capture;
+    }
     if (p.host_ple)
         capture.handoff_stream = p.resources.ple_transfer().stream();
     else
@@ -92,6 +104,13 @@ execution::TextRun main_run(RankProgramImpl& p, execution::BatchView batch, Cuda
                             moe::Schedule* experts = nullptr) {
     auto& r            = p.resources;
     const auto records = r.main_records(batch.tokens, batch.batch);
+    Tensor dflash2_features;
+    if (p.parameters.dflash2_drafter && r.buffers().dflash2) {
+        dflash2_features =
+            r.packed(r.buffers().dflash2->pending_features,
+                     {dimension(p.parameters.dflash2_drafter->config().feature_width()),
+                      batch.tokens * batch.batch});
+    }
     const execution::TextExecution execution{r.workspace,
                                              *r.states,
                                              *r.main,
@@ -101,7 +120,9 @@ execution::TextRun main_run(RankProgramImpl& p, execution::BatchView batch, Cuda
                                              records.ple,
                                              p.route_trace ? &*p.route_trace : nullptr,
                                              p.parallel ? &*p.parallel : nullptr,
-                                             p.parallel && !p.host_ple ? &p.ple_ready : nullptr};
+                                             p.parallel && !p.host_ple ? &p.ple_ready : nullptr,
+                                             {},
+                                             dflash2_features};
     execution::StateUpdate update = execution::StepUpdate{};
     if (batch.tokens > 1) update.emplace<execution::VerifyRecords>(r.replay(batch.tokens).records);
     return execution::TextRun(p.parameters, execution, batch, update, cuda);
@@ -138,23 +159,38 @@ void consume_host_ple(RankProgramImpl& p, execution::TextRun& run, execution::Ba
     ple.consumed.record_external(stream);
 }
 
-void forward_resident(RankProgramImpl& p, execution::TextRun& run, execution::TextOutputs output,
-                      const execution::QsaSubmit& submit, const GraphBody& ple,
-                      const GraphBody& head) {
+void forward_resident(RankProgramImpl& p, execution::TextRun& run, execution::BatchView batch,
+                      execution::TextOutputs output, const execution::QsaSubmit& submit,
+                      const GraphBody& ple, const GraphBody& head,
+                      const SectionRecorder& gdn_policy = {}) {
     run.stem();
     for (std::uint32_t layer = 0; layer < p.parameters.text.layers.size(); ++layer) {
         if (layer == p.parameters.profile->config.text.ple.layer) ple();
-        run.mixer(layer, submit);
+        if (gdn_policy && std::holds_alternative<execution::GdnParameters>(
+                              p.parameters.text.layers[layer].mixer))
+            gdn_policy([&] { run.mixer(layer, submit); });
+        else
+            run.mixer(layer, submit);
         run.resident_moe(layer);
         run.combine(layer);
     }
     run.finish(output);
+    if (!p.parameters.mtp && !p.parameters.dflash2_drafter && batch.tokens == 1) {
+        auto sample = output.sample.view({output.sample.ne[0], batch.batch});
+        ops::scatter(sample, p.resources.states->sample_hidden(batch.destination_offsets),
+                     batch.live_rows, p.cuda);
+    }
     head();
 }
 
 ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange buckets,
                                     execution::BatchView batch) {
     ResidentTargetCapture capture;
+    // Do not mutate captured kernel nodes via cudaGraphExecUpdate at replay time: on Windows WDDM
+    // CUDA 13.3 updating graphs that contain switchable sections / conditional nodes breaks
+    // batch<=2 replay (egress stops updating). Stream-level L2 persistence is still applied in
+    // prepare_main() via apply_gdn_l2_persistence().
+    auto gdn_policy = std::make_shared<SectionRecorder>();
     std::vector<execution::QsaReadout> expected;
     {
         // The fused proposal and target reuse workspace. Bind the target without holding its
@@ -176,7 +212,7 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
         };
     const auto output = main_outputs(p, batch);
     capture.head      = bind_head(p, batch, output.sample);
-    capture.body      = [&p, batch, output, expected = std::move(expected)](
+    capture.body      = [&p, batch, output, gdn_policy, expected = std::move(expected)](
                        const ReadoutRecorder& record, const GraphBody& handoff,
                        const GraphBody& head, const StreamSectionRecorder& readback) {
         const bool verify = batch.tokens > 1;
@@ -188,7 +224,7 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
         auto run         = main_run(p, batch, p.cuda);
         std::size_t next = 0;
         forward_resident(
-            p, run, output,
+            p, run, batch, output,
             [&](const execution::QsaReadout& actual) {
                 record_qsa(record, expected.at(next++), actual);
             },
@@ -200,7 +236,7 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
                     run.consume_ple(p.device_embedding(batch.tokens, batch.batch));
                 }
             },
-            head);
+            head, *gdn_policy);
         if (!p.host_ple) p.gpu_timer.end_target(true);
     };
     return capture;
@@ -301,7 +337,7 @@ void warmup_target(RankProgramImpl& p, execution::BatchView batch) {
         run.finish(output);
         head();
     } else {
-        forward_resident(p, run, output, {}, ple, head);
+        forward_resident(p, run, batch, output, {}, ple, head);
     }
     if (!p.host_ple) p.gpu_timer.end_target();
 }
@@ -316,11 +352,16 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
         return initialize_graphs(GraphPreparationMode::Capture);
     }
     nvtx::ScopedRange range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
+    apply_gdn_l2_persistence(std::nullopt);
     GraphPreparation observation(device, mode);
     graph_inputs = std::make_unique<GraphInputs>(*this);
     graph_inputs->prepare();
     const auto speculative =
-        parameters.mtp && shape.draft_tokens ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
+        shape.draft_tokens
+            ? (parameters.dflash2_drafter ? SpeculativeBackend::DFlash2
+               : parameters.mtp           ? SpeculativeBackend::Mtp
+                                          : SpeculativeBackend::None)
+            : SpeculativeBackend::None;
     graphs = std::make_unique<models::DecodeGraphSuite>(
         device, resources.workspace, speculative, host_ple != nullptr,
         parallel ? &*parallel : nullptr, resources.experts.get());
@@ -330,16 +371,17 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     std::vector<ops::ContextBucket> draft_buckets;
     DecodeGraphBindings bindings;
     bindings.stage = [&](const speculative::RoundRoute& route) {
-        const auto rows = route.shape.rows, width = route.width;
+        const auto rows   = route.shape.rows, width = route.width;
         const bool verify = width > 1;
+        const auto depth  = route.mtp_steps ? route.mtp_steps : route.head_columns;
         resources.select_batch(rows);
-        if (!observation.capturing() && (!verify || route.mtp_steps + 1 == width))
+        if (!observation.capturing() && (!verify || depth + 1 == width))
             warmup_readouts(*this, *graph_inputs, buckets, route);
         main              = resources.main_batch(width, rows, shape.max_context);
         const auto active = resources.plan.batches->minimum_rows(rows);
         if (verify) {
-            graph_inputs->stage_proposal(rows, width, route.mtp_steps, shape.max_context);
-            main.active_tokens = active * (std::min(route.mtp_steps, shape.max_context - 1) + 1);
+            graph_inputs->stage_proposal(rows, width, depth, shape.max_context);
+            main.active_tokens = active * (std::min(depth, shape.max_context - 1) + 1);
         } else {
             if (speculative == SpeculativeBackend::Mtp)
                 graph_inputs->batch(resources.mtp_batch(resources.buffers().mtp->draft_steps[0], 1,
@@ -349,10 +391,12 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
             graph_inputs->stage();
             main.active_tokens = active;
         }
-        if (speculative == SpeculativeBackend::Mtp &&
-            (!verify || route.mtp_steps + 1 == width))
+        if (speculative != SpeculativeBackend::None && (!verify || depth + 1 == width))
             graph_inputs->stage_commit(rows, width);
-        draft_buckets.assign(route.mtp_steps, buckets.last);
+        if (speculative == SpeculativeBackend::DFlash2)
+            draft_buckets.assign(verify ? 1U : 0U, ops::ContextBucket::K2);
+        else
+            draft_buckets.assign(route.mtp_steps, buckets.last);
         const auto slot = host_ple ? std::optional<std::uint32_t>{0} : std::nullopt;
         return TargetReplay{.bucket        = buckets.last,
                             .slot          = slot,
@@ -363,8 +407,12 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     bindings.warmup_proposal = [&](const speculative::RoundRoute& route) {
         install_decode(main.batch);
         if (!host_ple) gpu_timer.begin_draft();
-        for (std::uint32_t step = 0; step < route.mtp_steps; ++step)
-            draft_forward(step, main.batch, shape.max_context);
+        if (speculative == SpeculativeBackend::DFlash2) {
+            dflash2_propose(main.batch, main.tokens, ops::ContextBucket::K2);
+        } else {
+            for (std::uint32_t step = 0; step < route.mtp_steps; ++step)
+                draft_forward(step, main.batch, shape.max_context);
+        }
         if (!host_ple) gpu_timer.end_draft();
         prepare_verify_ids(*this, main.batch, main.tokens);
     };
@@ -383,8 +431,18 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     bindings.target = [&](const speculative::RoundRoute& route) -> TargetCapture {
         if (resources.experts) return bind_offloaded(*this, buckets, main);
         auto capture = bind_resident(*this, buckets, main);
-        if (!host_ple && !parallel)
+        if (!host_ple && !parallel) {
             capture.decision = [&, route] { bindings.decision(route); };
+            if (speculative == SpeculativeBackend::Mtp) {
+                capture.optimistic_commit = [this, b = main.batch, w = main.tokens] {
+                    execute_optimistic_mtp_commit(b, w);
+                };
+            } else if (speculative == SpeculativeBackend::DFlash2) {
+                capture.optimistic_commit = [this, b = main.batch, w = main.tokens] {
+                    execute_optimistic_dflash2_commit(b, w);
+                };
+            }
+        }
         return capture;
     };
     if (speculative == SpeculativeBackend::Mtp)
@@ -392,9 +450,15 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
                               const SectionRecorder& counts) {
             execute_mtp_commit(main.batch, main.tokens, true, true, repair, counts);
         };
+    else if (speculative == SpeculativeBackend::DFlash2)
+        bindings.commit = [&](const speculative::RoundRoute&, const SectionRecorder&,
+                              const SectionRecorder& counts) {
+            execute_dflash2_commit(main.batch, main.tokens, true, counts);
+        };
     graphs->prepare(*resources.plan.batches, *resources.plan.decode_routes, observation, bindings);
     observation.checkpoint();
     graph_inputs.reset();
+    initialize_shortlist();
     const auto result = observation.sample();
     if (!graph_memory) graph_memory.emplace();
     if (observation.capturing()) {

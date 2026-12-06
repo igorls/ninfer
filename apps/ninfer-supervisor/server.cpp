@@ -101,11 +101,19 @@ nlohmann::json DashboardServer::config_json() const {
     nlohmann::json values = nlohmann::json::object();
     for (const auto& param : parsed.params) { values[param.key] = param.value; }
 
+    nlohmann::json lookup_backends = nlohmann::json::array();
+    for (const auto* candidate : {"mtp", "dflash2"}) {
+        if (model_accepts_lookup_draft(candidate, identity, positions.architecture)) {
+            lookup_backends.push_back(candidate);
+        }
+    }
+
     return {
         {"config_path", cfg_.source_path},
         {"model_identity", identity},
         {"mtp_max_drafts", positions.architecture == "Qwen4ExpForCausalLM" ? 7 : 5},
         {"lookup_draft_backend", lookup_draft_backend(identity, positions.architecture)},
+        {"lookup_draft_backends", std::move(lookup_backends)},
         // The page recomputes the context ceiling as the YaRN choice changes.
         {"context_limits",
          {{"native", positions.text},

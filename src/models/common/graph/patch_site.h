@@ -23,6 +23,7 @@ public:
     void select(moe::LayerGraphExecutable&, std::size_t slice, ops::ContextBucket);
 
     [[nodiscard]] std::size_t variant_count() const noexcept { return patches_.size(); }
+    void reset_installed_cache() noexcept { installed_ = 0; }
 
 private:
     friend class GraphPatchCalibration;
@@ -46,6 +47,7 @@ public:
     void select(DecodeGraphExecutable&, std::uint32_t);
 
     [[nodiscard]] bool appended() const noexcept { return child_.node != nullptr; }
+    void reset_installed_cache() noexcept { installed_slot_ = 0; }
 
 private:
     std::array<DecodeGraphDefinition, 2> definitions_;

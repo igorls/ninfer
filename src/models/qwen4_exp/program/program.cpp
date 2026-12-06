@@ -2,6 +2,8 @@
 #include "core/startup.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <type_traits>
 
 namespace ninfer::models::qwen4_exp::detail {
@@ -30,7 +32,11 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
       draft_output(resources.plan.pinned_draft_bytes), shape(resources.plan.shape),
       prefill_timer(d), gpu_timer(d, shape.gpu_timing), compute_done(d), context_done(d),
       bindings(shape.max_concurrency), input_rows(shape.max_concurrency),
-      mtp_rows(shape.max_concurrency), valid_rows(shape.max_concurrency) {
+      mtp_rows(shape.max_concurrency), valid_rows(shape.max_concurrency),
+      lane_shortlist(shape.max_concurrency) {
+    if (const char* env = std::getenv("NINFER_L2_PERSIST");
+        env != nullptr && std::string_view(env) == "1")
+        l2_persistence_enabled = true;
     if (binding.group) parallel.emplace(binding);
     if (parameters.profile->local.size != (parallel ? parallel->size() : 1))
         throw std::logic_error("Qwen4Exp Program communication differs from its weight partition");

@@ -118,6 +118,17 @@ const CommunicationGraphWork* ProposalBody::select(DecodeGraphExecutable& execut
     return work;
 }
 
+void ProposalBody::reset_installed_cache() noexcept {
+    draft_readback_.reset_enabled_cache();
+    first_neural_step_.reset_enabled_cache();
+    lookup_.reset_enabled_cache();
+    gates_.reset_installed_cache();
+    for (auto& step : steps_) {
+        for (auto& site : step.sites) site.reset_installed_cache();
+        if (step.handoff) step.handoff->reset_installed_cache();
+    }
+}
+
 void ResidentBody::prepare(DeviceContext& device, ParallelExecution* parallel,
                            GraphPreparation& preparation, const ResidentTargetCapture& capture,
                            const ProposalCapture* proposal, bool gate_steps) {
@@ -127,6 +138,8 @@ void ResidentBody::prepare(DeviceContext& device, ParallelExecution* parallel,
     if (proposal) proposal_.emplace(device, *proposal);
     main_sites_ = prepare_readouts(cuda, capture.readouts);
     if (capture.handoff) handoff_.emplace(cuda, capture.handoff);
+    const auto recorder = [&](const GraphBody& body) { access_policy_.capture(stream, body); };
+    if (capture.access_policy_recorder) *capture.access_policy_recorder = recorder;
     graph_.prepare(
         cuda,
         [&] {
@@ -146,8 +159,10 @@ void ResidentBody::prepare(DeviceContext& device, ParallelExecution* parallel,
                     });
             });
             if (capture.decision) decision_.capture(stream, capture.decision);
+            if (capture.optimistic_commit) capture.optimistic_commit();
         },
         parallel);
+    if (capture.access_policy_recorder) *capture.access_policy_recorder = {};
     if (handoff_ && !handoff_->appended())
         throw std::logic_error("target handoff was not recorded");
     if (proposal_) proposal_->finish(graph_.communication);
@@ -161,6 +176,15 @@ void ResidentBody::prepare(DeviceContext& device, ParallelExecution* parallel,
 void ResidentBody::start(CudaExecutionView cuda, const TargetReplay& replay,
                          std::uint32_t active_steps) {
     auto& executable = graph_.executable;
+    if (replay.access_policy_window &&
+        access_policy_.apply(graph_.definition, executable, *replay.access_policy_window)) {
+        if (proposal_) proposal_->reset_installed_cache();
+        for (auto& site : main_sites_) site.reset_installed_cache();
+        if (handoff_) handoff_->reset_installed_cache();
+        head_.reset_enabled_cache();
+        readback_.reset_enabled_cache();
+        decision_.reset_enabled_cache();
+    }
     const auto* work =
         proposal_ ? proposal_->select(executable, replay.proposal, active_steps) : nullptr;
     select_readouts(executable, main_sites_, replay.bucket);

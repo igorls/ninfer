@@ -112,6 +112,11 @@ $S_m$ 与对同一 $S_0$ 依次做 $m$ 次单 token 更新的结果逐位相同�
 发布同一 State；`gdn_fold/decode_equivalence` 守护这一性质。BF16 state 下 decode 每 token 舍入
 一次，二者不要求逐位相同。DGX Spark 的 GDN fold 与 KDA fold 仍按闭式计算，尚未提供该保证。
 
+在 RTX 5090 / RTX PRO 6000 的 `Qwen4Exp` Turbo 产物上，`AllowA4`/`AllowA8` 激活量化路径
+（`h2048_engine` 在 `T>=2` 切换 W4A4、`gated_rmsnorm_linear` 在 `M>=4` 切换 FP8 A8，以及
+`split/fp8/shapes/n640_k2048.cu` 按列宽切换 schedule）为吞吐量主动放宽了跨轮次列宽的逐位一致；
+需要严格保持单 token 激活语义等价时请使用 `A16Only` 策略产物。
+
 卷积 history 按 BF16 words 精确取 `tail_3(source.conv || conv_record[0:m])`。Verify 的无效输出
 列写入 BF16 `+0`，transition record 的无效后缀和源 State 保持原样；卷积 record 只定义有效前缀。
 零长度 verify 不读 State selector 或字段，零采用 fold 不访问 State 或 records。Fold 仅读取采用

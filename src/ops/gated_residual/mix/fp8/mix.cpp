@@ -15,6 +15,14 @@ Plan plan(LinearPolicy, LinearPolicy, int) { return {}; }
 int up_token_tile(UpSchedule) { return 0; }
 
 Layout layout(Geometry, int, Plan, bool) { return {}; }
+
+std::size_t fused_h2048_capacity(LinearPolicy, LinearPolicy, bool, int, int) {
+    throw std::invalid_argument("hc_combine_norm_mix FP8: unsupported backend");
+}
+
+void launch_fused_h2048(Weights, hc::Operands, Tensor&, Tensor*, MemoryArena&, CudaExecutionView) {
+    throw std::invalid_argument("hc_combine_norm_mix FP8: unsupported backend");
+}
 #endif
 namespace {
 constexpr const char* kOp = "hc_mix FP8";
@@ -130,6 +138,89 @@ void execute(Weights w, const Tensor& z, MemoryArena& arena, Tensor& out, Tensor
     if (l.partials.bytes) s.encoded.partials = static_cast<float*>(l.partials.bind(mem).data);
     launch(g, w, z, out, j, s, p, e);
 }
+
+std::size_t fused_capacity(LinearProfile d, LinearProfile u, const LinearProfile* j, int first,
+                           int last) {
+    const auto g = profile(d, u, j, first, last);
+    if (g == kH2048) return fused_h2048_capacity(d.policy, u.policy, j != nullptr, first, last);
+    LayoutBuilder b;
+    (void)b.add(common::operand::bytes(std::uint64_t(g.total()) * last, 2, "hc_combine_norm_mix"),
+                256, "HC z");
+    (void)b.add(capacity(d, u, j, first, last), 256, "HC mix");
+    return b.finish(1);
+}
+
+void execute_fused(const Tensor& residual, const Tensor& block, const Tensor* prev_inj,
+                   const Tensor& norm_weight, float eps, Weights w, MemoryArena& arena,
+                   Tensor& updated, Tensor& out, Tensor* next_inj, CudaExecutionView e) {
+    const auto form = prev_inj ? hc::Form::CombineNorm : hc::Form::AddNorm;
+    auto o          = hc::validate(form, residual, &block, prev_inj, &norm_weight, eps, &updated,
+                                   nullptr, e, "hc_combine_norm_mix");
+    const auto jp   = w.injection ? injection_profile(*w.injection) : LinearProfile{};
+    const auto g = profile(linear_profile(w.down), linear_profile(w.up), w.injection ? &jp : nullptr,
+                           o.columns, o.columns);
+    require(o.width == g.width, "width mismatch between residual and FP8 mix weights");
+    common::operand::device(arena.device(), e.device(), kOp, "workspace");
+    for (const auto* p : {&w.down.weight, &w.up.weight, w.injection})
+        if (p) common::operand::device(p->device, e.device(), kOp, "weight");
+    const auto x   = tensor(out, DType::BF16, g.width, o.columns, 1, e.device());
+    const auto upd = common::operand::range(updated.data, updated.bytes(), kOp);
+    const auto ins = inputs(g, w, updated);
+    // ins[0] is updated; verify output/weight/residual disjointness cleanly.
+    for (const auto* t :
+         {&residual, &block, prev_inj, &norm_weight, static_cast<const Tensor*>(&updated)}) {
+        if (!t) continue;
+        const auto r = common::operand::range(t->data, t->bytes(), kOp);
+        common::operand::disjoint(x, r, kOp);
+    }
+    for (std::size_t idx = 1; idx < ins.size(); ++idx) {
+        common::operand::disjoint(x, ins[idx], kOp);
+        common::operand::disjoint(upd, ins[idx], kOp);
+    }
+    common::operand::Range jr{};
+    if (next_inj) {
+        jr = tensor(*next_inj, DType::FP32, kStreams, o.columns, 1, e.device());
+        common::operand::disjoint(x, jr, kOp);
+        for (const auto* t :
+             {&residual, &block, prev_inj, &norm_weight, static_cast<const Tensor*>(&updated)}) {
+            if (!t) continue;
+            common::operand::disjoint(jr, common::operand::range(t->data, t->bytes(), kOp), kOp);
+        }
+        for (std::size_t idx = 1; idx < ins.size(); ++idx) common::operand::disjoint(jr, ins[idx], kOp);
+    }
+    const auto need = fused_capacity(linear_profile(w.down), linear_profile(w.up),
+                                     w.injection ? &jp : nullptr, o.columns, o.columns);
+    auto scope      = arena.scope();
+    auto storage    = arena.alloc_bytes(need, 256);
+    const auto work = common::operand::range(storage.data, storage.bytes, kOp);
+    common::operand::disjoint(work, x, kOp);
+    common::operand::disjoint(work, jr, kOp);
+    for (const auto* t :
+         {&residual, &block, prev_inj, &norm_weight, static_cast<const Tensor*>(&updated)}) {
+        if (!t) continue;
+        common::operand::disjoint(work, common::operand::range(t->data, t->bytes(), kOp), kOp);
+    }
+    for (std::size_t idx = 1; idx < ins.size(); ++idx) common::operand::disjoint(work, ins[idx], kOp);
+
+    MemoryArena local(storage);
+    if (g == kH2048) {
+        launch_fused_h2048(w, o, out, next_inj, local, e);
+        return;
+    }
+    auto z       = local.alloc(DType::BF16, {g.width, kStreams, o.columns}, 256);
+    o.normalized = z.data;
+    hc::launch_norm_combine(form, o, e);
+    const auto p = plan(w.down.policy, w.up.policy, o.columns);
+    const auto l = layout(g, o.columns, p, w.injection != nullptr);
+    auto mem     = local.alloc_bytes(l.bytes, 256);
+    Scratch s{static_cast<__nv_bfloat16*>(l.u.bind(mem).data), {}};
+    if (l.codes.bytes) {
+        s.encoded.codes  = static_cast<std::uint8_t*>(l.codes.bind(mem).data);
+        s.encoded.scales = static_cast<float*>(l.scales.bind(mem).data);
+    }
+    if (l.partials.bytes) s.encoded.partials = static_cast<float*>(l.partials.bind(mem).data);
+    launch(g, w, z, out, next_inj, s, p, e);
+}
 } // namespace
 } // namespace ninfer::ops::detail::hc::mix::fp8
 
@@ -163,6 +254,70 @@ std::size_t hc_mix_workspace_capacity_bytes(const HcFp8MixWeights& w, int first,
 
 std::size_t hc_mix_workspace_capacity_bytes(const HcFp8FinalMixWeights& w, int first, int last) {
     return hc_mix_workspace_capacity_bytes(
+        HcFp8FinalMixProfile{linear_profile(w.down), linear_profile(w.up)}, first, last);
+}
+
+void hc_combine_norm_mix(const Tensor& residual, const Tensor& block_output,
+                         const Tensor& previous_injection, const Tensor& next_norm_weight,
+                         float epsilon, const HcFp8MixWeights& weights, MemoryArena& workspace,
+                         Tensor& updated_residual, Tensor& block_input, Tensor& next_injection,
+                         CudaExecutionView execution) {
+    f::execute_fused(residual, block_output, &previous_injection, next_norm_weight, epsilon,
+                     {weights.down, weights.up, &weights.injection}, workspace, updated_residual,
+                     block_input, &next_injection, execution);
+}
+
+void hc_combine_norm_mix(const Tensor& residual, const Tensor& block_output,
+                         const Tensor& next_norm_weight, float epsilon,
+                         const HcFp8MixWeights& weights, MemoryArena& workspace,
+                         Tensor& updated_residual, Tensor& block_input, Tensor& next_injection,
+                         CudaExecutionView execution) {
+    f::execute_fused(residual, block_output, nullptr, next_norm_weight, epsilon,
+                     {weights.down, weights.up, &weights.injection}, workspace, updated_residual,
+                     block_input, &next_injection, execution);
+}
+
+void hc_combine_norm_mix(const Tensor& residual, const Tensor& block_output,
+                         const Tensor& previous_injection, const Tensor& next_norm_weight,
+                         float epsilon, const HcFp8FinalMixWeights& weights, MemoryArena& workspace,
+                         Tensor& updated_residual, Tensor& sample_hidden,
+                         CudaExecutionView execution) {
+    f::execute_fused(residual, block_output, &previous_injection, next_norm_weight, epsilon,
+                     {weights.down, weights.up, nullptr}, workspace, updated_residual,
+                     sample_hidden, nullptr, execution);
+}
+
+void hc_combine_norm_mix(const Tensor& residual, const Tensor& block_output,
+                         const Tensor& next_norm_weight, float epsilon,
+                         const HcFp8FinalMixWeights& weights, MemoryArena& workspace,
+                         Tensor& updated_residual, Tensor& sample_hidden,
+                         CudaExecutionView execution) {
+    f::execute_fused(residual, block_output, nullptr, next_norm_weight, epsilon,
+                     {weights.down, weights.up, nullptr}, workspace, updated_residual,
+                     sample_hidden, nullptr, execution);
+}
+
+std::size_t hc_combine_norm_mix_workspace_capacity_bytes(const HcFp8MixProfile& p, int first,
+                                                         int last) {
+    return f::fused_capacity(p.down, p.up, &p.injection, first, last);
+}
+
+std::size_t hc_combine_norm_mix_workspace_capacity_bytes(const HcFp8FinalMixProfile& p, int first,
+                                                         int last) {
+    return f::fused_capacity(p.down, p.up, nullptr, first, last);
+}
+
+std::size_t hc_combine_norm_mix_workspace_capacity_bytes(const HcFp8MixWeights& w, int first,
+                                                         int last) {
+    return hc_combine_norm_mix_workspace_capacity_bytes(
+        HcFp8MixProfile{linear_profile(w.down), linear_profile(w.up),
+                        f::injection_profile(w.injection)},
+        first, last);
+}
+
+std::size_t hc_combine_norm_mix_workspace_capacity_bytes(const HcFp8FinalMixWeights& w, int first,
+                                                         int last) {
+    return hc_combine_norm_mix_workspace_capacity_bytes(
         HcFp8FinalMixProfile{linear_profile(w.down), linear_profile(w.up)}, first, last);
 }
 } // namespace ninfer::ops

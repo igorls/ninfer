@@ -17,10 +17,11 @@ constexpr int kLast = std::numeric_limits<int>::max();
 
 // Wide prefill keeps four K partitions across window sizes. Changing this reduction
 // order at the former wave boundaries changed the observable BF16 low-rank state.
-// Decode and target verification share one low-rank reduction and up schedule.
+// Decode M=1..3 stays on 1-pass SIMT; M=4..64 uses fixed 8-way split-K BF16 MMA (1 pass).
 constexpr std::array block_routes{
-    Route{1, 48, {Down::Simt, Up::Folded16x16}},
-    Route{49, 64, {Down::Split8x32, Up::Folded32x32}},
+    Route{1, 3, {Down::Simt, Up::Folded16x16}},
+    Route{4, 16, {Down::Split8x32, Up::Folded16x16}},
+    Route{17, 64, {Down::Split8x32, Up::Folded32x32}},
     Route{65, 96, {Down::Split8x32, Up::TmaFolded32x64}},
     Route{97, 128, {Down::TmaSplit4, Up::TmaFolded32x64}},
     Route{129, 160, {Down::Split8x32, Up::TmaFolded32x64}},
@@ -32,8 +33,9 @@ constexpr std::array block_routes{
     Route{449, kLast, {Down::Tma96Split4, Up::TmaFolded16x64}},
 };
 constexpr std::array final_routes{
-    Route{1, 48, {Down::Simt, Up::Folded16x16}},
-    Route{49, 64, {Down::Split8x32, Up::Folded32x32}},
+    Route{1, 3, {Down::Simt, Up::Folded16x16}},
+    Route{4, 16, {Down::Split8x32, Up::Folded16x16}},
+    Route{17, 64, {Down::Split8x32, Up::Folded32x32}},
     Route{65, 128, {Down::Split8x32, Up::TmaFolded32x64}},
     Route{129, 192, {Down::Tma96Split8, Up::TmaFolded16x64}},
     Route{193, 256, {Down::TmaSplit4, Up::TmaFolded32x64}},

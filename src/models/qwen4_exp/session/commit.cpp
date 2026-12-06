@@ -291,7 +291,7 @@ CommitResult Session::commit(PendingBatch&& batch,
         auto& s              = p.sequence(tx.members[b]);
         const auto& decision = decisions[b];
         auto& row            = result.rows[b];
-        if (batch.decode_ && p.definition->options().mtp()) {
+        if (batch.decode_ && (p.definition->options().mtp() || p.definition->options().dflash2())) {
             const auto& output = tx.result->rows[b];
             auto* feedback =
                 p.shape.length_policy == SpeculativeLengthPolicy::Adaptive && !tx.used_lookup
@@ -301,15 +301,20 @@ CommitResult Session::commit(PendingBatch&& batch,
                 s.speculative, feedback, decision, tx.could_speculate[b], output.drafts,
                 output.drafts, output.accepted_drafts, output.draft_confidences,
                 output.target_top1_probability);
-            if (tx.used_lookup && output.drafts && !decision.cancelled && !decision.failed) {
+            const std::uint32_t row_lookup =
+                tx.used_lookup
+                    ? output.drafts
+                    : (b < tx.row_lookup_lengths.size() ? tx.row_lookup_lengths[b] : 0U);
+            if (row_lookup && output.drafts && !decision.cancelled && !decision.failed) {
                 ++s.speculative.lookup_rounds;
-                s.speculative.lookup_drafted_tokens += output.drafts;
-                s.speculative.lookup_accepted_tokens += output.accepted_drafts;
+                s.speculative.lookup_drafted_tokens += std::min(row_lookup, output.drafts);
+                s.speculative.lookup_accepted_tokens += std::min(row_lookup, output.accepted_drafts);
             }
         }
         row.speculative = s.speculative;
 
         if (decision.cancelled || decision.failed) {
+            s.shortlist_synced_generation = 0;
             row.disposition = decision.cancelled ? runtime::CommitDisposition::CancelledReleased
                                                  : runtime::CommitDisposition::FailedReleased;
         } else {
@@ -322,6 +327,36 @@ CommitResult Session::commit(PendingBatch&& batch,
                     s.capture && s.captures[s.next_capture].frontier == completed[b].main_frontier;
             const auto tokens =
                 std::span<const TokenId>(tx.result->rows[b].tokens).first(decision.accepted_tokens);
+            const bool shortlist_tracked =
+                s.shortlist_synced_generation != 0 &&
+                s.shortlist_synced_generation == s.binding_generation &&
+                s.shortlist_synced_lane == s.lane &&
+                s.shortlist_synced_frontier == tx.rows[b].main_frontier + 1;
+            if ((tx.kind == detail::ComputeTransaction::Kind::Mtp ||
+                 tx.kind == detail::ComputeTransaction::Kind::Ordinary) &&
+                !decision.terminal &&
+                decision.accepted_tokens == tx.result->rows[b].tokens.size() &&
+                shortlist_tracked) {
+                s.shortlist_synced_frontier += decision.accepted_tokens;
+            } else if (shortlist_tracked) {
+                s.shortlist_synced_generation = 0;
+            }
+            if (tx.kind == detail::ComputeTransaction::Kind::Mtp && decision.terminal &&
+                decision.accepted_tokens < tx.result->rows[b].tokens.size() &&
+                !s.write_destination.valid() && p.shape.cuda_graph) {
+                const auto eos       = p.definition->config().text.ple.eos;
+                const auto& produced = tx.result->rows[b].tokens;
+                bool had_control_stop = false;
+                for (std::size_t j = 0; j + 1 < produced.size(); ++j) {
+                    const auto id = produced[j];
+                    if (id == eos ||
+                        (id >= shortlist::control_first && id <= shortlist::control_last)) {
+                        had_control_stop = true;
+                        break;
+                    }
+                }
+                if (!had_control_stop) s.skip_continuation_publish = true;
+            }
             s.ledger.append(tokens);
             s.prefix.commit(std::move(prefixes[b]));
             s.phase         = !batch.row_sampled(b) ? detail::Phase::Prefill
@@ -342,6 +377,8 @@ DiscardResult Session::discard(PendingBatch&& batch) noexcept {
         p.compute->committed)
         return {};
     try {
+        for (const auto member : p.compute->members)
+            p.sequence(member).shortlist_synced_generation = 0;
         p.executor->discard(p.compute->ticket);
         p.compute->discarded = true;
         p.compute->committed = true;
@@ -356,7 +393,7 @@ FinishResult Session::finish(SequenceHandle handle) {
     auto& s = p.sequence(handle);
     if (s.phase != detail::Phase::Finished) return {};
     FinishResult result{runtime::ConsumeStatus::Consumed, s.speculative, {}};
-    if (s.request->summary.publish_continuation)
+    if (s.request->summary.publish_continuation && !s.skip_continuation_publish)
         result.checkpoint = p.detach(s, runtime::CheckpointRole::Continuation);
     const auto lane = s.lane;
     p.clear(s);

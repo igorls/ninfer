@@ -27,12 +27,21 @@ public:
     }
 
     HcParameters hc(const HcWeights& w) const {
+        const auto down      = linear({w.down});
+        const auto injection = linear({w.injection.value()});
+        const auto up        = linear({w.up});
+        if (down.weight.qtype == QType::FP8_E4M3FN_ROW_BF16)
+            return {hc_norm(w.norm), ops::HcFp8MixWeights{down, up, injection.weight}};
         return {hc_norm(w.norm),
-                {linear({w.down}).weight, linear({w.injection.value()}).weight, linear({w.up}).weight}};
+                ops::HcBf16MixWeights{down.weight, injection.weight, up.weight}};
     }
 
     FinalHcParameters final_hc(const HcWeights& w) const {
-        return {hc_norm(w.norm), {linear({w.down}).weight, linear({w.up}).weight}};
+        const auto down = linear({w.down});
+        const auto up   = linear({w.up});
+        if (down.weight.qtype == QType::FP8_E4M3FN_ROW_BF16)
+            return {hc_norm(w.norm), ops::HcFp8FinalMixWeights{down, up}};
+        return {hc_norm(w.norm), ops::HcBf16FinalMixWeights{down.weight, up.weight}};
     }
 
     ops::QsaKvPrepareParameters kv_prepare(const QsaWeights& q) const {
@@ -45,7 +54,12 @@ public:
     MtpHistoryParameters history(const BlockWeights& w, const BlockProfile& profile) const {
         const auto& q = std::get<QsaWeights>(w.mixer);
         MtpHistoryParameters out;
-        out.mix = {linear({w.attention_hc.down}).weight, linear({w.attention_hc.up}).weight};
+        const auto down = linear({w.attention_hc.down});
+        const auto up   = linear({w.attention_hc.up});
+        if (down.weight.qtype == QType::FP8_E4M3FN_ROW_BF16)
+            out.mix = ops::HcFp8FinalMixWeights{down, up};
+        else
+            out.mix = ops::HcBf16FinalMixWeights{down.weight, up.weight};
         if (std::holds_alternative<PackedQsaProjectionProfile>(std::get<QsaProfile>(profile.mixer).input))
             out.attention.input = PackedQsaProjection{
                 linear({q.query, q.gate, q.key, q.value}), linear({q.index_query, q.index_key})};
@@ -136,5 +150,9 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
                          p.history(m.layer, this->profile->mtp.value().layer)};
     }
     if (w.vision) vision = qwen::prepare_vision(model.weight_data(), *w.vision);
+    if (const auto* companion = model.dflash2_companion()) {
+        dflash2_drafter.emplace(
+            companion->build_drafter(text.embedding, text.head.weight, this->profile->public_tokens));
+    }
 }
 } // namespace ninfer::models::qwen4_exp::execution

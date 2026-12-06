@@ -4,10 +4,13 @@
 #include "ninfer/ops/gdn_control.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/gated_delta_net.h"
+#include "ninfer/ops/gated_rmsnorm_linear.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_indexed_gather.h"
+#include "ninfer/ops/linear_topk.h"
 #include "models/qwen4_exp/shortlist.h"
 #include "ninfer/ops/linear_split.h"
+#include "ninfer/ops/ple.h"
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/target_logprobs.h"
@@ -23,6 +26,20 @@ SequenceParallelPolicy sequence_parallel_policy(std::uint32_t ranks) {
 namespace {
 std::size_t linear(const ops::LinearProfile& p, int first, int last) {
     return ops::linear_workspace_capacity_bytes(p.qtype, p.n, p.k, p.policy, first, last);
+}
+
+std::size_t hc_workspace(const HcMixProfile& p, int lo, int hi) {
+    if (const auto* fp8 = std::get_if<ops::HcFp8MixProfile>(&p))
+        return std::max(ops::hc_mix_workspace_capacity_bytes(*fp8, lo, hi),
+                        ops::hc_combine_norm_mix_workspace_capacity_bytes(*fp8, lo, hi));
+    return ops::hc_mix_workspace_capacity_bytes(std::get<ops::HcBf16MixProfile>(p), lo, hi);
+}
+
+std::size_t hc_final_workspace(const HcFinalMixProfile& p, int lo, int hi) {
+    if (const auto* fp8 = std::get_if<ops::HcFp8FinalMixProfile>(&p))
+        return std::max(ops::hc_mix_workspace_capacity_bytes(*fp8, lo, hi),
+                        ops::hc_combine_norm_mix_workspace_capacity_bytes(*fp8, lo, hi));
+    return ops::hc_mix_workspace_capacity_bytes(std::get<ops::HcBf16FinalMixProfile>(p), lo, hi);
 }
 
 std::size_t body(const ModelProfile& p, const EngineOptions& options, int first, int last,
@@ -54,16 +71,21 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
         scratch(linear(p.mtp->fc_hidden,
                        dimension(std::uint64_t(p.config.text.hc.streams) * minimum),
                        dimension(std::uint64_t(p.config.text.hc.streams) * columns)));
+        scratch(hc_workspace(p.mtp->layer.attention_hc, minimum, columns));
     } else {
         auto scope = a.scope();
-        (void)workspace::ple(a, p.config.text, columns, prefill);
+        (void)workspace::ple(a, p.config.text, columns, ragged);
         scratch(linear(p.text.ple.first, minimum, columns));
         if (p.text.ple.second) scratch(linear(*p.text.ple.second, minimum, columns));
+        if (!ragged) {
+            scratch(ops::ple_gate_conv_add_workspace_capacity_bytes(
+                dimension(p.config.text.hidden), last, batch, prefill || last == 1));
+        }
     }
     const auto layer = [&](const BlockProfile& layer, bool local) {
         const int lo = local ? local_minimum : minimum;
         const int hi = local ? partition.count : columns;
-        scratch(ops::hc_mix_workspace_capacity_bytes(layer.attention_hc, lo, hi));
+        scratch(hc_workspace(layer.attention_hc, lo, hi));
         {
             auto scope = a.scope();
             if (const auto* g = std::get_if<GdnProfile>(&layer.mixer)) {
@@ -86,7 +108,9 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
                     scratch(ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
                         g->input, batch, first, last));
                 }
-                scratch(linear(g->output, minimum, columns));
+                scratch(ops::gated_rmsnorm_linear_workspace_capacity_bytes(
+                    g->output.qtype, g->output.n, g->output.k, dimension(p.local.gdn.value_dim),
+                    g->output.policy, minimum, columns));
             } else {
                 const auto& q = std::get<QsaProfile>(layer.mixer);
                 (void)workspace::qsa(a, p.local.qsa, columns, (prefill || mtp) && !ragged);
@@ -110,7 +134,7 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
                 scratch(linear(q.output, minimum, columns));
             }
         }
-        scratch(ops::hc_mix_workspace_capacity_bytes(layer.moe_hc, lo, hi));
+        scratch(hc_workspace(layer.moe_hc, lo, hi));
         scratch(moe::workspace_bytes(layer.moe.math, ops::MoeEpilogue::Write, minimum, columns,
                                      layer.moe.subset));
         if (!mtp && offload) {
@@ -122,8 +146,8 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
     else
         for (std::size_t i = 0; i < p.text.layers.size(); ++i)
             layer(p.text.layers[i], partition.split() && i >= p.config.text.ple.layer);
-    scratch(ops::hc_mix_workspace_capacity_bytes(mtp ? p.mtp->final_hc : p.text.final_hc,
-                                                 local_minimum, partition.count));
+    scratch(hc_final_workspace(mtp ? p.mtp->final_hc : p.text.final_hc, local_minimum,
+                               partition.count));
     if (!mtp && !prefill && options.purpose == EnginePurpose::Generation)
         scratch(linear(p.text.head, minimum, columns));
     return a.peak_bytes();
@@ -150,8 +174,9 @@ std::size_t history(const ModelProfile& p, int first, int last, int batch, bool 
         scratch(linear(mtp.fc_hidden,
                        dimension(std::uint64_t(p.config.text.hc.streams) * local_minimum),
                        dimension(std::uint64_t(p.config.text.hc.streams) * partition.count)));
+        scratch(hc_final_workspace(mtp.history.mix, local_minimum, partition.count));
     }
-    scratch(ops::hc_mix_workspace_capacity_bytes(mtp.history.mix, local_minimum, partition.count));
+    scratch(hc_final_workspace(mtp.history.mix, local_minimum, partition.count));
     {
         auto scope = a.scope();
         const auto* packed = std::get_if<PackedQsaProjectionProfile>(&mtp.history.input);
@@ -188,7 +213,21 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
                                                     false, false, sm_count, offload));
             out.mtp     = std::max(out.mtp, body(p, o, 1, 1, b, false, true, sm_count, nullptr));
             out.history = std::max(out.history, history(p, 1, o.speculative.draft_tokens, b));
+        } else if (p.dflash2) {
+            out.verify = std::max(out.verify, body(p, o, 2, o.speculative.draft_tokens + 1, b,
+                                                   false, false, sm_count, offload));
         }
+    }
+    if (p.dflash2) {
+        out.mtp = std::max(out.mtp,
+                           dflash2::Qwen4DFlash2Drafter::workspace_capacity_bytes(
+                               *p.dflash2, dimension(o.speculative.draft_tokens + 1),
+                               dimension(o.max_concurrency), o.max_context, sm_count, false));
+        out.history = std::max(out.history,
+                               dflash2::Qwen4DFlash2Drafter::context_workspace_capacity_bytes(
+                                   *p.dflash2, dimension(o.max_concurrency),
+                                   dimension(std::min(chunk, p.dflash2->config.sliding_window)),
+                                   dimension(o.speculative.draft_tokens)));
     }
     if (p.mtp) {
         const auto policy    = sequence_parallel_policy(p.local.size);
@@ -218,14 +257,23 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
             {
                 auto scope = shortlist.scope();
                 (void)shortlist.alloc(DType::FP32, {kRows, batch});
-                (void)shortlist.alloc(DType::I32, {16, batch});
-                (void)shortlist.alloc(DType::FP32, {16, batch});
-                (void)shortlist.alloc_bytes(
-                    ops::linear_indexed_gather_topk_workspace_capacity_bytes(kRows, batch));
             }
             out.finish = std::max(out.finish, shortlist.peak_bytes());
         } else {
             out.finish = std::max(out.finish, linear(p.mtp->head, 1, o.max_concurrency));
+            if (p.mtp->head.qtype == QType::FP8_E4M3FN_ROW_BF16 && p.mtp->head.n == 248320 &&
+                p.mtp->head.k == 2048 && p.public_tokens == 248077 && p.local.size == 1) {
+                const int batch = dimension(o.max_concurrency);
+                WorkspaceLayoutBuilder topk;
+                {
+                    auto scope = topk.scope();
+                    (void)topk.alloc(DType::I32, {16, batch});
+                    (void)topk.alloc(DType::FP32, {16, batch});
+                    (void)topk.alloc_bytes(ops::linear_topk_workspace_capacity_bytes(
+                        p.mtp->head.qtype, p.mtp->head.n, p.mtp->head.k, 1, batch));
+                }
+                out.finish = std::max(out.finish, topk.peak_bytes());
+            }
         }
     }
     if (o.purpose == EnginePurpose::Generation) {

@@ -34,7 +34,8 @@ GraphPreparationPlan describe_graph_preparation(const EngineOptions& options,
         for (const auto& layer : plan->description().layers) {
             out.ordinary.push_back(
                 plan->graph_plan(layer.bank, moe::decode_geometry(batches, batch, 1)));
-            if (options.speculative.backend == SpeculativeBackend::Mtp)
+            if (options.speculative.backend == SpeculativeBackend::Mtp ||
+                options.speculative.backend == SpeculativeBackend::DFlash2)
                 out.verify.push_back(plan->graph_plan(
                     layer.bank,
                     moe::decode_geometry(batches, batch, options.speculative.draft_tokens + 1)));

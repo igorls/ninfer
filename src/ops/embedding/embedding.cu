@@ -149,8 +149,8 @@ void require_q8_metadata(const Weight& table, const Tensor& out) {
 
 void require_fp8_metadata(const Weight& table, const Tensor& out) {
     constexpr std::int32_t kVocabulary = 248320;
-    constexpr std::int32_t kHidden     = 5120;
-    if (table.n != kVocabulary || table.k != kHidden || out.ne[0] != kHidden) {
+    const bool valid_hidden            = table.k == 5120 || table.k == 2048;
+    if (table.n != kVocabulary || !valid_hidden || out.ne[0] != table.k) {
         throw std::invalid_argument("embedding: unsupported FP8 table shape");
     }
     if ((reinterpret_cast<std::uintptr_t>(out.data) &
@@ -296,16 +296,20 @@ EmbeddingLaunch select_q8(const Weight& table, const Tensor& out) {
     return launch_q8_scalar;
 }
 
-template <int Blocks>
+template <int D, int Blocks>
 void launch_fp8(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
     constexpr int threads = 128;
-    kernels::embed_gather_fp8_kernel<Blocks, threads><<<ids.ne[0] * Blocks, threads, 0, stream>>>(
-        static_cast<const std::int32_t*>(ids.data), static_cast<const std::uint8_t*>(table.qdata),
-        static_cast<const __nv_bfloat16*>(table.scales), static_cast<__nv_bfloat16*>(out.data));
+    kernels::embed_gather_fp8_kernel<D, Blocks, threads>
+        <<<ids.ne[0] * Blocks, threads, 0, stream>>>(
+            static_cast<const std::int32_t*>(ids.data),
+            static_cast<const std::uint8_t*>(table.qdata),
+            static_cast<const __nv_bfloat16*>(table.scales),
+            static_cast<__nv_bfloat16*>(out.data));
 }
 
 EmbeddingLaunch select_fp8(const Tensor& out) {
-    return out.ne[1] <= 176 ? launch_fp8<10> : launch_fp8<5>;
+    if (out.ne[0] == 2048) return out.ne[1] <= 176 ? launch_fp8<2048, 4> : launch_fp8<2048, 2>;
+    return out.ne[1] <= 176 ? launch_fp8<5120, 10> : launch_fp8<5120, 5>;
 }
 
 } // namespace

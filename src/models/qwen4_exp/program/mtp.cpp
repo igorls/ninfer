@@ -6,17 +6,18 @@
 #include "ninfer/ops/indexing.h"
 
 #include "ninfer/ops/linear_indexed_gather.h"
+#include "ninfer/ops/linear_topk.h"
 #include "models/qwen4_exp/shortlist.h"
-#include "core/transfer.h"
+#include "models/qwen4_exp/program/graph_kernels.h"
 
 #include <algorithm>
 
 namespace ninfer::models::qwen4_exp::detail {
 void RankProgramImpl::initialize_shortlist() {
-    const auto& region = resources.buffers().shortlist_ids;
-    if (!region) return;
-    auto host       = host_tensor(*region);
-    auto device_ids = device_tensor(*region);
+    const auto& buffers = resources.buffers();
+    if (!buffers.shortlist_ids) return;
+    auto host       = host_tensor(*buffers.shortlist_ids);
+    auto device_ids = device_tensor(*buffers.shortlist_ids);
     auto* ids       = static_cast<TokenId*>(host.data);
     for (int lane = 0; lane < host.ne[1]; ++lane) {
         auto* row = ids + lane * shortlist::rows;
@@ -26,26 +27,59 @@ void RankProgramImpl::initialize_shortlist() {
     }
     copy_bytes_async({device_ids.data, host.bytes(), cuda.device()},
                      {host.data, host.bytes(), Device::cpu(), true}, cuda);
+    if (buffers.shortlist_lane_tails) {
+        const auto public_tokens = static_cast<std::int32_t>(parameters.profile->public_tokens);
+        const auto seen_words    = (public_tokens + 31) / 32;
+        auto* tails = static_cast<std::int32_t*>(device_tensor(*buffers.shortlist_lane_tails).data);
+        auto* seen  = static_cast<std::uint32_t*>(device_tensor(*buffers.shortlist_lane_seen).data);
+        auto* meta  = static_cast<std::int32_t*>(device_tensor(*buffers.shortlist_lane_meta).data);
+        for (std::uint32_t lane = 0; lane < shape.max_concurrency; ++lane) {
+            launch_shortlist_sync_lane(tails + static_cast<std::size_t>(lane) * shortlist::capacity,
+                                       seen + static_cast<std::size_t>(lane) * seen_words,
+                                       meta + static_cast<std::size_t>(lane) * 2, 0, public_tokens,
+                                       seen_words, cuda);
+            lane_shortlist[lane] = {};
+        }
+    }
     CUDA_CHECK(cudaStreamSynchronize(cuda.stream()));
 }
 
 void RankProgramImpl::stage_shortlist(const MtpWork& work) {
-    const auto& region = resources.buffers().shortlist_ids;
-    if (!region) return;
+    const auto& buffers = resources.buffers();
+    if (!buffers.shortlist_ids || !buffers.shortlist_lane_tails) return;
     if (work.shortlist_tails.size() != work.rows.size())
         throw std::invalid_argument("Qwen4Exp MTP shortlist requires a tail per active row");
-    auto* host   = static_cast<TokenId*>(host_tensor(*region).data);
-    auto* target = static_cast<TokenId*>(device_tensor(*region).data);
+    const auto public_tokens = static_cast<std::int32_t>(parameters.profile->public_tokens);
+    const auto seen_words    = (public_tokens + 31) / 32;
+    auto* host_staging = static_cast<TokenId*>(host_tensor(*buffers.shortlist_ids).data);
+    auto* lane_tails =
+        static_cast<std::int32_t*>(device_tensor(*buffers.shortlist_lane_tails).data);
+    auto* lane_seen = static_cast<std::uint32_t*>(device_tensor(*buffers.shortlist_lane_seen).data);
+    auto* lane_meta = static_cast<std::int32_t*>(device_tensor(*buffers.shortlist_lane_meta).data);
     for (std::size_t b = 0; b < work.rows.size(); ++b) {
-        const auto& tail = work.shortlist_tails[b];
-        if (tail.size() > shortlist::capacity)
-            throw std::invalid_argument("Qwen4Exp MTP shortlist exceeds capacity");
-        const auto offset = b * shortlist::rows + shortlist::fixed;
-        std::copy(tail.begin(), tail.end(), host + offset);
-        std::fill(host + offset + tail.size(), host + offset + shortlist::capacity, -1);
-        constexpr auto bytes = shortlist::capacity * sizeof(TokenId);
-        copy_bytes_async({target + offset, bytes, cuda.device()},
-                         {host + offset, bytes, Device::cpu(), true}, cuda);
+        const auto& row      = work.rows[b];
+        const auto lane      = row.member.residency.lane.value;
+        const auto expected  = row.main_frontier + 1;
+        const auto& tail     = work.shortlist_tails[b];
+        auto& state          = lane_shortlist[lane];
+        const auto action    = resolve_shortlist_stage(
+            state, row.member.sequence.value, row.member.sequence.generation,
+            row.member.residency.generation, expected, tail);
+        if (action == ShortlistStageAction::ReuseDevice) continue;
+        auto* dst_tail = lane_tails + static_cast<std::size_t>(lane) * shortlist::capacity;
+        if (!tail.empty()) {
+            auto* staging = host_staging + b * shortlist::rows + shortlist::fixed;
+            std::copy(tail.begin(), tail.end(), staging);
+            const auto bytes = tail.size() * sizeof(TokenId);
+            copy_bytes_async({dst_tail, bytes, cuda.device()},
+                             {staging, bytes, Device::cpu(), true}, cuda);
+        }
+        launch_shortlist_sync_lane(dst_tail, lane_seen + static_cast<std::size_t>(lane) * seen_words,
+                                   lane_meta + static_cast<std::size_t>(lane) * 2,
+                                   static_cast<std::int32_t>(tail.size()), public_tokens,
+                                   seen_words, cuda);
+        state = {row.member.sequence.value, row.member.sequence.generation,
+                 row.member.residency.generation, expected, true};
     }
 }
 
@@ -165,20 +199,30 @@ void RankProgramImpl::draft_forward(std::uint32_t step, std::int32_t batch, std:
         constexpr int kRows = shortlist::rows;
         auto scope          = resources.workspace.scope();
         auto gathered       = resources.workspace.alloc(DType::FP32, {kRows, batch});
-        auto top_ids        = resources.workspace.alloc(DType::I32, {16, batch});
-        auto top_scores     = resources.workspace.alloc(DType::FP32, {16, batch});
         auto candidate_ids  = device_tensor(*buffers.shortlist_ids).slice(1, 0, batch);
         ops::linear_indexed_gather(sample, parameters.mtp->head.weight, candidate_ids, gathered,
                                    resources.workspace, cuda);
-        ops::linear_indexed_gather_topk(gathered, candidate_ids, top_ids, top_scores,
-                                        resources.workspace, cuda);
         auto valid = device_tensor(frame.draft_steps[step].valid_columns).slice(0, 0, batch);
-        ops::linear_indexed_gather_confidence(gathered, candidate_ids, top_ids, top_scores, &valid,
-                                              ids, confidences, cuda);
+        ops::linear_indexed_gather_greedy(gathered, candidate_ids, &valid, ids, confidences, cuda);
         if (route_trace) route_trace->download_proposal(step, batch, cuda.stream());
         return;
     }
     const bool indexed_proposal = parameters.mtp->proposal_token_ids.has_value();
+    if (!indexed_proposal && !parallel &&
+        parameters.mtp->head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+        parameters.mtp->head.weight.n == 248320 && parameters.mtp->head.weight.k == 2048 &&
+        parameters.profile->public_tokens == 248077) {
+        auto scope      = resources.workspace.scope();
+        auto top_ids    = resources.workspace.alloc(DType::I32, {16, batch});
+        auto top_scores = resources.workspace.alloc(DType::FP32, {16, batch});
+        ops::linear_topk(sample, parameters.mtp->head.weight,
+                         static_cast<std::int32_t>(parameters.profile->public_tokens), top_ids,
+                         top_scores, resources.workspace, cuda);
+        auto valid = device_tensor(frame.draft_steps[step].valid_columns).slice(0, 0, batch);
+        ops::linear_indexed_gather_greedy(top_scores, top_ids, &valid, ids, confidences, cuda);
+        if (route_trace) route_trace->download_proposal(step, batch, cuda.stream());
+        return;
+    }
     const auto logit_rows =
         dimension(indexed_proposal ? parameters.mtp->proposal_rows
                                    : parameters.profile->local.vocabulary);
@@ -199,8 +243,13 @@ void RankProgramImpl::draft_forward(std::uint32_t step, std::int32_t batch, std:
     }
 }
 
-Tensor RankProgramImpl::draft_proposals(std::int32_t batch) {
-    return device_tensor(resources.buffers().mtp->drafts).slice(0, 0, batch).permute({1, 0, 2, 3});
+Tensor RankProgramImpl::draft_proposals(std::int32_t batch, std::int32_t steps) {
+    const auto& io = resources.buffers();
+    if (io.dflash2) {
+        const auto k = steps > 0 ? steps : std::max<std::int32_t>(1, dimension(shape.draft_tokens));
+        return packed_tensor(io.dflash2->drafts, {k, batch});
+    }
+    return device_tensor(io.mtp->drafts).slice(0, 0, batch).permute({1, 0, 2, 3});
 }
 
 Tensor RankProgramImpl::draft_output_ids(std::uint32_t step, std::int32_t batch) {
@@ -256,6 +305,14 @@ void RankProgramImpl::install_decode(std::int32_t batch) {
         ops::StateGather{tail.raw_keys, live, packed_tensor(mtp.tail_keys, {key_count, batch})},
         ops::StateGather{tail.first_rope, live, packed_tensor(mtp.tail_coordinates, {3, batch})}};
     ops::gather_state_fields(fields, cuda);
+    if (io.shortlist_ids && io.shortlist_lane_tails) {
+        launch_shortlist_gather(
+            static_cast<const std::int32_t*>(device_tensor(*io.shortlist_lane_tails).data),
+            static_cast<const std::int32_t*>(device_tensor(io.batch.live_rows).data),
+            static_cast<const std::int32_t*>(device_tensor(io.batch.count_slots).data),
+            static_cast<std::int32_t*>(device_tensor(*io.shortlist_ids).data), batch,
+            static_cast<std::int32_t>(shape.max_concurrency), cuda);
+    }
 }
 
 void RankProgramImpl::align_mtp(std::span<const WorkRow> rows, std::uint32_t tokens,
@@ -470,18 +527,94 @@ void RankProgramImpl::align_packed_mtp() {
         resources.workspace, cuda, parallel ? &*parallel : nullptr);
 }
 
+void RankProgramImpl::stage_dflash2_lookup(const MtpWork& work) {
+    const auto& df       = *resources.buffers().dflash2;
+    const auto src_steps = std::max<std::int32_t>(1, dimension(shape.draft_tokens));
+    const auto dst_steps =
+        std::max<std::int32_t>(1, static_cast<std::int32_t>(work.speculative->verify_width) - 1);
+    const auto batch = static_cast<std::int32_t>(compute->physical.rows);
+    auto* lengths    = static_cast<std::int32_t*>(host_tensor(df.lookup_lengths).data);
+    auto* ids        = static_cast<TokenId*>(host_tensor(df.lookup_ids).data);
+    std::fill_n(lengths, batch, 0);
+    std::fill_n(ids, static_cast<std::size_t>(dst_steps) * batch,
+                parameters.profile->config.text.ple.eos);
+    if (work.lookup_drafts.empty()) return;
+    for (std::size_t b = 0; b < work.rows.size(); ++b) {
+        const auto* src  = work.lookup_drafts.data() + b * src_steps;
+        std::int32_t len = 0;
+        const auto limit =
+            std::min<std::int32_t>(dst_steps, static_cast<std::int32_t>(work.draft_extents[b]));
+        while (len < limit && src[len] >= 0) {
+            ids[static_cast<std::size_t>(b) * dst_steps + len] = src[len];
+            ++len;
+        }
+        lengths[b] = len;
+    }
+}
+
+void RankProgramImpl::dflash2_propose(std::int32_t batch, std::int32_t width,
+                                      ops::ContextBucket bucket) {
+    const auto& io   = resources.buffers();
+    const auto& df   = *io.dflash2;
+    const auto steps = width - 1;
+    const auto top_k = dimension(parameters.dflash2_drafter->config().selector_top_k);
+    const auto row   = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
+    auto source      = row(io.batch.source_offsets);
+    dflash2::DraftStepInputs inputs{
+        .anchors        = row(io.anchors),
+        .frontiers      = row(io.batch.base_positions),
+        .valid_columns  = row(io.batch.valid_columns),
+        .live_rows      = row(io.batch.live_rows),
+        .sampling       = static_cast<const ops::SamplingConfig*>(device_tensor(*io.sampling).data),
+        .bucket         = bucket,
+        .context_layers = resources.states->dflash2_const_layers(source),
+    };
+    dflash2::DraftStepOutputs outputs{
+        .ids           = packed_tensor(df.block_ids, {width, batch}),
+        .positions     = packed_tensor(df.block_positions, {width, batch}),
+        .drafts        = packed_tensor(df.drafts, {steps, batch}),
+        .candidate_ids = packed_tensor(df.candidate_ids, {top_k, steps, batch}),
+        .proposal_q    = packed_tensor(df.proposal_q, {top_k, steps, batch}),
+        .confidences   = packed_tensor(*io.draft_confidences, {steps, batch}),
+    };
+    std::optional<dflash2::LookupAssistInputs> lookup;
+    if (shape.lookup_min_match) {
+        lookup.emplace(dflash2::LookupAssistInputs{
+            .lookup_ids           = packed_tensor(df.lookup_ids, {steps, batch}),
+            .lookup_lengths       = row(df.lookup_lengths),
+            .mode                 = ops::dflash2::LookupAssistMode::FallbackWhenLowConfidence,
+            .confidence_threshold = 0.5f,
+        });
+    }
+    parameters.dflash2_drafter->propose(inputs, outputs, lookup ? &*lookup : nullptr,
+                                        resources.workspace, cuda);
+}
+
 void RankProgramImpl::accept_forward(std::int32_t batch, std::int32_t width) {
-    const auto& io  = resources.buffers();
-    const auto& mtp = *io.mtp;
+    const auto& io = resources.buffers();
     auto logits =
         packed_tensor(*io.logits, {dimension(parameters.profile->local.vocabulary), width, batch});
-    auto drafts        = draft_proposals(batch);
     const auto configs = device_tensor(*io.sampling);
     const auto row     = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
-    auto extents       = row(mtp.extents);
     auto positions     = row(io.batch.sampling_positions);
     auto licensed      = packed_tensor(*io.sampled_ids, {width, batch});
     auto counts        = row(*io.output_counts);
+    if (io.dflash2) {
+        const auto& df   = *io.dflash2;
+        const auto steps = width - 1;
+        const auto top_k = dimension(parameters.dflash2_drafter->config().selector_top_k);
+        auto drafts      = draft_proposals(batch, steps);
+        auto cand_ids    = packed_tensor(df.candidate_ids, {top_k, steps, batch});
+        auto proposal_q  = packed_tensor(df.proposal_q, {top_k, steps, batch});
+        auto extents     = row(df.extents);
+        vocabulary().accept_sparse(logits, static_cast<const ops::SamplingConfig*>(configs.data),
+                                   row(io.batch.valid_columns), row(io.batch.live_rows), drafts,
+                                   cand_ids, proposal_q, extents, positions, licensed, counts);
+        return;
+    }
+    const auto& mtp = *io.mtp;
+    auto drafts     = draft_proposals(batch);
+    auto extents    = row(mtp.extents);
     vocabulary().accept(logits, static_cast<const ops::SamplingConfig*>(configs.data),
                         row(io.batch.valid_columns), row(io.batch.live_rows), drafts, extents,
                         positions, licensed, counts);
@@ -491,9 +624,41 @@ void RankProgramImpl::prepare_mtp() {
     auto& f             = *compute;
     const auto& work    = std::get<MtpWork>(f.request.work.operation);
     const auto& buffers = resources.buffers();
-    const auto& frame   = *buffers.mtp;
     const auto batch    = static_cast<std::int32_t>(f.physical.rows);
     const auto width    = work.speculative->verify_width;
+    if (parameters.dflash2_drafter) {
+        if (host_ple) throw std::logic_error("Qwen4Exp DFlash2 requires Resident Device PLE");
+        f.verify.emplace();
+        auto& round   = *f.verify;
+        round.width   = width;
+        round.extents = work.draft_extents;
+        f.tokens      = width;
+        f.sequence    = false;
+        prepare_main_inputs(f.rows, width);
+        stage_dflash2_lookup(work);
+        if (f.graph_route) {
+            f.draft_buckets = {ops::ContextBucket::K2};
+            prepare_main();
+            return;
+        }
+        install_decode(batch);
+        gpu_timer.begin_draft();
+        {
+            const nvtx::ScopedRange range(nvtx::Name::DecodeMtpDraft, nvtx::Category::Mtp);
+            dflash2_propose(batch, static_cast<std::int32_t>(width), ops::ContextBucket::K2);
+        }
+        gpu_timer.end_draft();
+        const auto row_tensor = [&](const TensorRegion& region) {
+            return device_tensor(region).slice(0, 0, batch);
+        };
+        ops::prepare_verify_ids(row_tensor(buffers.anchors),
+                                draft_proposals(batch, static_cast<std::int32_t>(width) - 1),
+                                row_tensor(buffers.dflash2->extents), f.batch.ids, cuda);
+        prepare_device_ple(f.batch, std::ranges::any_of(f.rows, &WorkRow::constrained));
+        prepare_main();
+        return;
+    }
+    const auto& frame   = *buffers.mtp;
     auto& inputs        = input_rows;
     for (std::size_t b = 0; b < f.rows.size(); ++b) {
         const auto& row = f.rows[b];

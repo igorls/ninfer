@@ -22,12 +22,20 @@ public:
         return ops::describe_linear_weight(inputs);
     }
 
-    ops::HcBf16MixProfile hc(const HcWeights& w) const {
-        return {linear({w.down}), linear({w.injection.value()}), linear({w.up})};
+    HcMixProfile hc(const HcWeights& w) const {
+        const auto down      = linear({w.down});
+        const auto injection = linear({w.injection.value()});
+        const auto up        = linear({w.up});
+        if (down.qtype == QType::FP8_E4M3FN_ROW_BF16)
+            return ops::HcFp8MixProfile{down, up, injection};
+        return ops::HcBf16MixProfile{down, injection, up};
     }
 
-    ops::HcBf16FinalMixProfile final_hc(const HcWeights& w) const {
-        return {linear({w.down}), linear({w.up})};
+    HcFinalMixProfile final_hc(const HcWeights& w) const {
+        const auto down = linear({w.down});
+        const auto up   = linear({w.up});
+        if (down.qtype == QType::FP8_E4M3FN_ROW_BF16) return ops::HcFp8FinalMixProfile{down, up};
+        return ops::HcBf16FinalMixProfile{down, up};
     }
 
     ops::ProjectionProfile projection(std::initializer_list<WeightId> ids) const {
@@ -151,6 +159,11 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
         out->mtp      = {d.linear({m.fc_embedding}), d.linear({m.fc_hidden}), d.linear({m.head}),
                          d.block(m.layer, true),     d.final_hc(m.final_hc),  d.history(m.layer),
                          m.runtime_shortlist};
+    }
+    if (const auto* manifest = source.dflash2_manifest()) {
+        out->dflash2 = dflash2::DrafterProfile{manifest->config, manifest->context_weight_qtype,
+                                               out->text.head.qtype, out->text.head.n,
+                                               out->text.head.k};
     }
     if (w.vision)
         out->vision = qwen::describe_vision(*w.vision,

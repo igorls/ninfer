@@ -26,7 +26,7 @@ constexpr SyncSchedule kSyncSchedules[] = {
 // wait holds with no measured prefill or decode cost (docs/maintainer/upstream-ports.md).
 unsigned int sync_schedule_from_environment() {
     const char* value = std::getenv("NINFER_CUDA_SYNC");
-    if (value == nullptr) { return cudaDeviceScheduleBlockingSync; }
+    if (value == nullptr || value[0] == '\0') { return cudaDeviceScheduleBlockingSync; }
     for (const auto& schedule : kSyncSchedules) {
         if (schedule.name == value) { return schedule.flags; }
     }
@@ -41,6 +41,32 @@ void log_cuda_error(const char* op, cudaError_t err) noexcept {
     if (err != cudaSuccess) {
         std::fprintf(stderr, "CUDA cleanup failed during %s: %s: %s\n", op, cudaGetErrorName(err),
                      cudaGetErrorString(err));
+    }
+}
+
+bool same_access_policy_window(const cudaAccessPolicyWindow& a,
+                               const cudaAccessPolicyWindow& b) noexcept {
+    return a.base_ptr == b.base_ptr && a.num_bytes == b.num_bytes && a.hitRatio == b.hitRatio &&
+           a.hitProp == b.hitProp && a.missProp == b.missProp;
+}
+
+constexpr cudaAccessPolicyWindow kEmptyAccessPolicyWindow{
+    nullptr, 0, 0.0F, cudaAccessPropertyNormal, cudaAccessPropertyNormal};
+
+void reset_l2_persistence_noexcept(cudaStream_t stream, std::size_t& active_limit,
+                                   cudaAccessPolicyWindow& active_window) noexcept {
+    if (stream != nullptr && active_window.num_bytes != 0) {
+        cudaStreamAttrValue attr{};
+        attr.accessPolicyWindow = kEmptyAccessPolicyWindow;
+        log_cuda_error("cudaStreamSetAttribute(resetAccessPolicyWindow)",
+                       cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr));
+        active_window = kEmptyAccessPolicyWindow;
+    }
+    if (active_limit != 0) {
+        log_cuda_error("cudaCtxResetPersistingL2Cache", cudaCtxResetPersistingL2Cache());
+        log_cuda_error("cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0)",
+                       cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0));
+        active_limit = 0;
     }
 }
 
@@ -93,6 +119,19 @@ DeviceContext::DeviceContext(int device_id) : device_(Device::cuda(device_id)) {
         throw std::runtime_error(cuda_error_message("cudaGetDeviceProperties failed", err));
     }
 
+    int persisting_l2_max = 0;
+    if (cudaDeviceGetAttribute(&persisting_l2_max, cudaDevAttrMaxPersistingL2CacheSize,
+                               device_id) == cudaSuccess &&
+        persisting_l2_max > 0) {
+        max_persisting_l2_cache_size_ = static_cast<std::size_t>(persisting_l2_max);
+    }
+    int max_window_bytes = 0;
+    if (cudaDeviceGetAttribute(&max_window_bytes, cudaDevAttrMaxAccessPolicyWindowSize,
+                               device_id) == cudaSuccess &&
+        max_window_bytes > 0) {
+        max_access_policy_window_size_ = static_cast<std::size_t>(max_window_bytes);
+    }
+
     cudaStream_t compute = nullptr;
     cudaStream_t load    = nullptr;
     err                  = cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking);
@@ -114,32 +153,87 @@ DeviceContext::DeviceContext(int device_id) : device_(Device::cuda(device_id)) {
 
 DeviceContext::~DeviceContext() {
     if (stream_ != nullptr || transfer_stream_ != nullptr) { bind_to_current_thread_noexcept(); }
+    reset_l2_persistence_noexcept(stream_, active_persisting_l2_size_, active_access_policy_window_);
     destroy_stream(transfer_stream_);
     destroy_stream(stream_);
 }
 
 DeviceContext::DeviceContext(DeviceContext&& other) noexcept
     : device_(other.device_), stream_(other.stream_), transfer_stream_(other.transfer_stream_),
-      props_(other.props_) {
-    other.stream_          = nullptr;
-    other.transfer_stream_ = nullptr;
+      props_(other.props_), max_persisting_l2_cache_size_(other.max_persisting_l2_cache_size_),
+      max_access_policy_window_size_(other.max_access_policy_window_size_),
+      active_persisting_l2_size_(other.active_persisting_l2_size_),
+      active_access_policy_window_(other.active_access_policy_window_) {
+    other.stream_                       = nullptr;
+    other.transfer_stream_              = nullptr;
+    other.active_persisting_l2_size_    = 0;
+    other.active_access_policy_window_  = kEmptyAccessPolicyWindow;
 }
 
 DeviceContext& DeviceContext::operator=(DeviceContext&& other) noexcept {
     if (this == &other) { return *this; }
 
     if (stream_ != nullptr || transfer_stream_ != nullptr) { bind_to_current_thread_noexcept(); }
+    reset_l2_persistence_noexcept(stream_, active_persisting_l2_size_, active_access_policy_window_);
     destroy_stream(transfer_stream_);
     destroy_stream(stream_);
 
-    device_          = other.device_;
-    props_           = other.props_;
-    stream_          = other.stream_;
-    transfer_stream_ = other.transfer_stream_;
+    device_                        = other.device_;
+    props_                         = other.props_;
+    stream_                        = other.stream_;
+    transfer_stream_               = other.transfer_stream_;
+    max_persisting_l2_cache_size_  = other.max_persisting_l2_cache_size_;
+    max_access_policy_window_size_ = other.max_access_policy_window_size_;
+    active_persisting_l2_size_     = other.active_persisting_l2_size_;
+    active_access_policy_window_   = other.active_access_policy_window_;
 
-    other.stream_          = nullptr;
-    other.transfer_stream_ = nullptr;
+    other.stream_                      = nullptr;
+    other.transfer_stream_             = nullptr;
+    other.active_persisting_l2_size_   = 0;
+    other.active_access_policy_window_ = kEmptyAccessPolicyWindow;
     return *this;
+}
+
+void DeviceContext::set_persisting_l2_cache_size(std::size_t bytes) {
+    if (max_persisting_l2_cache_size_ == 0) { return; }
+    if (bytes > max_persisting_l2_cache_size_) { bytes = max_persisting_l2_cache_size_; }
+    if (bytes == active_persisting_l2_size_) { return; }
+    bind_to_current_thread();
+    if (bytes == 0 && active_persisting_l2_size_ != 0) {
+        CUDA_CHECK(cudaCtxResetPersistingL2Cache());
+    }
+    const cudaError_t err = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, bytes);
+    if (err != cudaSuccess) {
+        throw std::runtime_error(
+            cuda_error_message("cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize) failed", err));
+    }
+    active_persisting_l2_size_ = bytes;
+}
+
+void DeviceContext::set_stream_access_policy_window(const cudaAccessPolicyWindow& window) {
+    if (max_persisting_l2_cache_size_ == 0 || max_access_policy_window_size_ == 0 ||
+        stream_ == nullptr) {
+        return;
+    }
+    if (window.num_bytes > max_access_policy_window_size_) {
+        throw std::invalid_argument("accessPolicyWindow num_bytes exceeds device maximum");
+    }
+    if (same_access_policy_window(window, active_access_policy_window_)) { return; }
+    bind_to_current_thread();
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow = window;
+    const cudaError_t err =
+        cudaStreamSetAttribute(stream_, cudaStreamAttributeAccessPolicyWindow, &attr);
+    if (err != cudaSuccess) {
+        throw std::runtime_error(
+            cuda_error_message("cudaStreamSetAttribute(AccessPolicyWindow) failed", err));
+    }
+    active_access_policy_window_ = window;
+}
+
+void DeviceContext::reset_stream_access_policy_window() {
+    set_stream_access_policy_window(kEmptyAccessPolicyWindow);
+    set_persisting_l2_cache_size(0);
 }
 
 void DeviceContext::bind_to_current_thread() const {

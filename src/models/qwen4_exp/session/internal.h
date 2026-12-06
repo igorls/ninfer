@@ -97,6 +97,10 @@ struct Sequence {
     std::shared_ptr<const RequestPlan> request;
     context::RequestLedger ledger;
     shortlist::History proposal_history;
+    std::uint32_t shortlist_synced_frontier   = 0;
+    std::uint32_t shortlist_synced_lane       = 0;
+    std::uint64_t shortlist_synced_generation = 0;
+    bool skip_continuation_publish            = false;
     std::optional<speculative::SuffixLookup> lookup;
     context::PrefixBuilder prefix;
     Continuation continuation;
@@ -241,7 +245,8 @@ struct ComputeTransaction {
     std::vector<std::uint8_t> could_speculate;
     std::optional<speculative::CostQuery> cost_query;
     bool record_online_cost = true;
-    bool used_lookup = false;
+    bool used_lookup        = false;
+    std::vector<std::uint32_t> row_lookup_lengths;
     std::optional<ComputeResult> result;
     ExecutionSample observed_result;
     std::vector<runtime::CommitDecision> decisions;

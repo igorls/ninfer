@@ -1,42 +1,24 @@
 #include "ops/moe/topk_softmax_swiglu_moe/dispatch.h"
+#include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_engine.h"
 
 namespace ninfer::ops::detail::moe_complete {
 namespace {
-Plan select_plan(int tokens, int, ExpertSubsetKind) {
+Plan select_plan(int, int, ExpertSubsetKind) {
     Plan plan;
-    plan.implementation = kernel::ExpertImplementation::BlockScaled;
-    // Through 48 tokens every row keeps the single-token A16 vector arithmetic, so its output
-    // does not depend on the batch width. Wider batches quantize activations and use tiles.
-    // Above the vector limit a row's arithmetic must not depend on the launch width either: a
-    // prompt's prefill chunking must not change its scores. The routed sum therefore keeps the
-    // fixed expert-rank order (atomic accumulation follows CTA scheduling) and the shared
-    // activation keeps its residual plane at every width. Only tile widths follow the count.
-    const int columns   = tokens <= 512 ? 32 : 64;
-    plan.block_scaled   = {.format                = QType::NVFP4,
-                           .hidden                = 2048,
-                           .intermediate          = 512,
-                           .experts               = 256,
-                           .top_k                 = 8,
-                           .gate_columns          = tokens >= 3584 ? 128 : columns,
-                           .down_columns          = columns,
-                           .vector                = tokens <= 48,
-                           .atomic_output         = false,
-                           .single_block_grouping = tokens <= 64,
-                           .shared_algorithm      = tokens <= 48
-                                                        ? kernel::block_scaled::SharedAlgorithm::Vector
-                                                        : kernel::block_scaled::SharedAlgorithm::Mma,
-                           .queued_ctas_per_sm    = 6,
-                           .programmatic_launch   = true};
+    plan.implementation = kernel::ExpertImplementation::Nvfp4H2048;
+    plan.router         = {.algorithm = RouterAlgorithm::Vector, .network_topk = true};
     return plan;
 }
 } // namespace
 
-// Tuned on RTX PRO 6000 Blackwell (188 SMs) with ninfer_moe_block_scaled_bench --geometry 2048;
-// not yet measured on RTX 5090. Token ranges without a measured point in between use the
-// nearest measured choice.
+// Native 3-regime H=2048, I=512, E=256, K=8 NVFP4 MoE engine (PRO 6000 188-SM primary,
+// RTX 5090 170-SM secondary): T=1 fused PDL decode, T=2..16 expert-grouped W4A4/A16,
+// T>=17 persistent warp-specialized TMA W4A4 / grouped A16 with deterministic fixed-rank
+// accumulation.
 const ShapePolicy& nvfp4_h2048_i512_e256_k8() {
-    static constexpr int boundaries[]{2, 49, 65, 513, 3584};
-    static const ShapePolicy policy{.select = select_plan, .allocation_boundaries = boundaries};
+    static const ShapePolicy policy{
+        .select                = select_plan,
+        .allocation_boundaries = kernel::nvfp4_h2048::kAllocationBoundaries};
     return policy;
 }
 } // namespace ninfer::ops::detail::moe_complete

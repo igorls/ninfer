@@ -24,32 +24,26 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t
     const int tokens = x.ne[1];
     if (tokens == 1) return fp8_linear_a16_gemv<Geometry, Gemv, Scale>(x, weight, out, stream);
 #if NINFER_TARGET_RTX5090
-    switch (tokens) {
-    case 2:
-        return decode<2>(x, weight, out, stream);
-    case 3:
-        return decode<3>(x, weight, out, stream);
-    case 4:
-        return decode<4>(x, weight, out, stream);
-    case 5:
-        return decode<5>(x, weight, out, stream);
-    case 6:
-        return decode<6>(x, weight, out, stream);
-    case 7:
-        return decode<7>(x, weight, out, stream);
-    case 8:
-        return decode<8>(x, weight, out, stream);
-    }
+    if (tokens == 2) return decode<2>(x, weight, out, stream);
+    if (tokens == 3) return decode<3>(x, weight, out, stream);
 #endif
-    if (tokens <= 48) {
-        using Tile =
-            Fp8A16SimtSchedule<4, 2, 8, 8, 4, Fp8SimtActivationAccess::SharedPhase,
-                               Fp8CodeCache::Default, 2, Fp8SimtBlockOrder::RowsContiguous, 2>;
-        return fp8_linear_a16_simt<Geometry, 0, Tile, false, Scale>(x, weight, out, stream);
-    }
+    // Single-pass Tensor Core sliced-K MMA eliminates the M=8..48 multi-pass SIMT wall
+    // (3x reads at M=24) while keeping exact A16 FP32 accumulation and zero workspace.
+    if (tokens <= 8)
+        return fp8_linear_a16_sliced_k<Geometry, Fp8SlicedInstance<8, 8, 2>, Scale>(x, weight, out,
+                                                                                    stream);
+    if (tokens <= 16)
+        return fp8_linear_a16_sliced_k<Geometry, Fp8SlicedInstance<16, 8, 2>, Scale>(x, weight, out,
+                                                                                     stream);
+    if (tokens <= 32)
+        return fp8_linear_a16_sliced_k<Geometry, Fp8SlicedInstance<32, 8, 2>, Scale>(x, weight, out,
+                                                                                     stream);
+    if (tokens <= 48)
+        return fp8_linear_a16_sliced_k<Geometry, Fp8SlicedInstance<48, 4, 2>, Scale>(x, weight, out,
+                                                                                     stream);
     if (tokens <= 64)
-        return fp8_linear_a16_sliced_k<Geometry, Fp8SlicedInstance<32, 4, 1>, Scale>(x, weight, out,
-                                                                              stream);
+        return fp8_linear_a16_sliced_k<Geometry, Fp8SlicedInstance<64, 4, 2>, Scale>(x, weight, out,
+                                                                                     stream);
     if (tokens <= 128)
         return fp8_linear_a16_mma<Geometry, Fp8A16MmaSchedule<64, 64, 128, 32, 16, 2, 2>, Scale>(
             x, weight, out, stream);

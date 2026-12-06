@@ -27,12 +27,20 @@ StateLayout plan_state_image(const Config& config, const GdnConfig& gdn,
             b.add(DType::BF16, {dimension(c.residual_width())}, 1, "Main MTP conditioning");
         out.mtp_qsa = qsa(1);
     }
+    if (config.dflash2) {
+        const auto& d = *config.dflash2;
+        out.dflash2_kv = plan_cyclic_kv_cache(b, d.num_hidden_layers, d.sliding_window,
+                                              dimension(d.num_key_value_heads),
+                                              dimension(d.head_dim), KvCacheStorage::BFloat16);
+    }
     out.images = b.finish();
     return out;
 }
 
 StateViews::StateViews(MemorySpan backing, const StateLayout& layout)
-    : layout_(layout), storage_(backing, layout.images), gdn_(storage_, layout.gdn) {}
+    : layout_(layout), storage_(backing, layout.images), gdn_(storage_, layout.gdn) {
+    if (layout_.dflash2_kv) dflash2_kv_.emplace(storage_, *layout_.dflash2_kv);
+}
 
 ops::QsaTailStateView StateViews::main_tail(Tensor offsets) const {
     return {storage_.field(layout_.main_qsa.raw_keys, offsets),
@@ -67,6 +75,23 @@ StateFieldView StateViews::conditioning(Tensor offsets) const {
 
 Tensor StateViews::conditioning(std::int64_t offset) const {
     return storage_.tensor(layout_.conditioning.value(), offset);
+}
+
+std::array<CyclicKVCacheLayerView, ops::dflash2::kContextLayers>
+StateViews::dflash2_layers(const Tensor& offsets) const {
+    const auto& kv = dflash2_kv_.value();
+    std::array<CyclicKVCacheLayerView, ops::dflash2::kContextLayers> out;
+    for (std::uint32_t i = 0; i < ops::dflash2::kContextLayers; ++i)
+        out[i] = kv.layer_view(i, offsets);
+    return out;
+}
+
+std::array<ConstCyclicKVCacheLayerView, ops::dflash2::kContextLayers>
+StateViews::dflash2_const_layers(const Tensor& offsets) const {
+    const auto layers = dflash2_layers(offsets);
+    std::array<ConstCyclicKVCacheLayerView, ops::dflash2::kContextLayers> out;
+    for (std::size_t i = 0; i < layers.size(); ++i) out[i] = layers[i];
+    return out;
 }
 
 } // namespace ninfer::models::qwen4_exp

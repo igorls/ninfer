@@ -8,6 +8,9 @@
 #include "ops/moe/workspace.h"
 #include "ops/moe/kernels/cuda/groupwise_int/workspace.h"
 #include "ops/moe/kernels/cuda/block_scaled/workspace.h"
+#if NINFER_TARGET_RTX5090
+#    include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_engine.h"
+#endif
 
 namespace ninfer::ops {
 namespace {
@@ -24,11 +27,13 @@ struct CallStorage {
 #if NINFER_TARGET_RTX5090
     impl::softcap::Storage softcap;
     impl::mxfp8_softcap::Storage mxfp8;
+    kernel::nvfp4_h2048::Storage h2048;
 #endif
 };
 
 template <class Arena>
-CallStorage allocate(Arena& arena, const impl::Plan& plan, int tokens, ExpertSubsetKind subset,
+CallStorage allocate(Arena& arena, const impl::Plan& plan, const SwiGLUProfile& ffn,
+                     const SwiGLUProfile* shared_profile, int tokens, ExpertSubsetKind subset,
                      int shared_intermediate, bool split_activation, bool partial_output) {
     const bool shared = shared_intermediate != 0;
     if (plan.implementation == impl::Implementation::ClampedBlockScaled)
@@ -43,6 +48,11 @@ CallStorage allocate(Arena& arena, const impl::Plan& plan, int tokens, ExpertSub
     if (plan.implementation == impl::Implementation::SoftcapMxfp8)
         return {.mxfp8 = impl::mxfp8_softcap::allocate(arena, plan.mxfp8, tokens,
                                                        subset != ExpertSubsetKind::None)};
+    if (plan.implementation == impl::Implementation::Nvfp4H2048) {
+        CallStorage out;
+        out.h2048 = kernel::nvfp4_h2048::allocate(arena, ffn, shared_profile, tokens, subset);
+        return out;
+    }
 #endif
     if (plan.implementation == impl::Implementation::BlockScaled) {
         CallStorage out;
@@ -77,8 +87,8 @@ std::size_t capacity(const RoutedSwiGLUProfile& profile, const SwiGLUProfile* sh
     const auto bytes              = [&](int tokens) {
         WorkspaceLayoutBuilder layout;
         const auto plan = shape.select(profile.ffn, tokens, shared_intermediate);
-        (void)allocate(layout, plan, tokens, subset, shared_intermediate,
-                                    profile.ffn.gate_up_type == QType::Q8_G32_FP16, partial_output);
+        (void)allocate(layout, plan, profile.ffn, shared, tokens, subset, shared_intermediate,
+                       profile.ffn.gate_up_type == QType::Q8_G32_FP16, partial_output);
         return layout.peak_bytes(1);
     };
     const int slice  = shape.slice_tokens(subset);
@@ -150,9 +160,10 @@ void execute(const Tensor& x, const RoutedSwiGLUProfile& profile, const CudaSwiG
         }
         auto scope      = scratch.scope();
         const auto plan = shape.select(profile.ffn, count, shared_intermediate);
-        auto buffers =
-            allocate(scratch, plan, count, subset.kind, shared_intermediate,
-                     profile.ffn.gate_up_type == QType::Q8_G32_FP16, valid_tokens != nullptr);
+        auto buffers = allocate(scratch, plan, profile.ffn,
+                                shared_profile ? &*shared_profile : nullptr, count, subset.kind,
+                                shared_intermediate, profile.ffn.gate_up_type == QType::Q8_G32_FP16,
+                                valid_tokens != nullptr);
         if (valid_tokens) buffers.clamped.active_tokens = valid_tokens + offset;
 #if NINFER_TARGET_RTX5090
         if (plan.implementation == impl::Implementation::SoftcapNvfp4) {
@@ -163,6 +174,12 @@ void execute(const Tensor& x, const RoutedSwiGLUProfile& profile, const CudaSwiG
         if (plan.implementation == impl::Implementation::SoftcapMxfp8) {
             impl::mxfp8_softcap::launch(input, profile.ffn, experts, selection, subset, mode,
                                         output, plan.mxfp8, buffers.mxfp8, execution);
+            continue;
+        }
+        if (plan.implementation == impl::Implementation::Nvfp4H2048) {
+            kernel::nvfp4_h2048::launch(input, profile.ffn, experts, selection, subset,
+                                        term ? &*term : nullptr, mode, output, buffers.h2048, {},
+                                        execution);
             continue;
         }
 #endif

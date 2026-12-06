@@ -173,6 +173,10 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
             if (e.speculative.backend == SpeculativeBackend::None) continue;
             value = std::uint64_t{e.speculative.draft_tokens};
             break;
+        case Field::DraftModel:
+            if (e.speculative.backend == SpeculativeBackend::None) continue;
+            value = e.speculative.draft_model_path.string();
+            break;
         case Field::ProposalHead:
             if (e.speculative.backend == SpeculativeBackend::None) continue;
             value = std::string(e.speculative.proposal_head == ProposalHead::Full ? "full"

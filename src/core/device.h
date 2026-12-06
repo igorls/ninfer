@@ -72,6 +72,18 @@ struct DeviceContext {
 
     [[nodiscard]] const cudaDeviceProp& properties() const noexcept { return props_; }
 
+    [[nodiscard]] std::size_t max_persisting_l2_cache_size() const noexcept {
+        return max_persisting_l2_cache_size_;
+    }
+
+    [[nodiscard]] std::size_t max_access_policy_window_size() const noexcept {
+        return max_access_policy_window_size_;
+    }
+
+    void set_persisting_l2_cache_size(std::size_t bytes);
+    void set_stream_access_policy_window(const cudaAccessPolicyWindow& window);
+    void reset_stream_access_policy_window();
+
     CudaExecutionView execution_view() const noexcept;
     CudaExecutionView transfer_view() const noexcept;
     // Admit non-capturing borrowed streams at their owner, before entering execution or capture.
@@ -84,9 +96,14 @@ struct DeviceContext {
 
 private:
     Device device_;
-    cudaStream_t stream_          = nullptr;
-    cudaStream_t transfer_stream_ = nullptr;
+    cudaStream_t stream_                     = nullptr;
+    cudaStream_t transfer_stream_            = nullptr;
     cudaDeviceProp props_{};
+    std::size_t max_persisting_l2_cache_size_   = 0;
+    std::size_t max_access_policy_window_size_  = 0;
+    std::size_t active_persisting_l2_size_      = 0;
+    cudaAccessPolicyWindow active_access_policy_window_{
+        nullptr, 0, 0.0F, cudaAccessPropertyNormal, cudaAccessPropertyNormal};
 };
 
 // Allocation and transfer boundaries temporarily select their recorded device. Op launches

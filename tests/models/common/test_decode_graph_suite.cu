@@ -25,6 +25,10 @@ __global__ void add(unsigned* values, unsigned amount) { *values += amount; }
 
 __global__ void add_from(unsigned* output, const unsigned* input) { *output += *input; }
 
+__global__ void set_cond_from(cudaGraphConditionalHandle handle, const unsigned* flag) {
+    cudaGraphSetConditional(handle, *flag);
+}
+
 struct Fixture {
     DeviceContext& device;
     DeviceBuffer storage{device.device(), 16 * sizeof(unsigned)};
@@ -655,6 +659,74 @@ void check_section_rejects_memset(Fixture& f) {
     }
     require(rejected, "DecodeGraphSection accepted a captured memset node");
 }
+
+void check_conditional_and_access_policy(Fixture& f) {
+    const BatchExecutionPlan batches({1, 1, {1}});
+    const DecodeGraphRoutes routes(batches, SpeculativeBackend::None, 0);
+    DecodeGraphSuite suite(f.device, f.workspace, SpeculativeBackend::None, false);
+    const auto route = routes.select_route({1, 1}, SpeculativeBackend::None, 0);
+    auto recorder    = std::make_shared<SectionRecorder>();
+    DecodeGraphBindings bindings;
+    bindings.stage  = [](const RoundRoute&) { return TargetReplay{}; };
+    bindings.target = [&](const RoundRoute&) -> TargetCapture {
+        auto binding = readout(f, 0);
+        ResidentTargetCapture capture{
+            .readouts = {binding},
+            .body =
+                [&, recorder, cap = binding.capture](const ReadoutRecorder& record, const GraphBody&,
+                                                     const GraphBody&,
+                                                     const StreamSectionRecorder&) {
+                    record(cap);
+                    (*recorder)(f.increment(1, 7));
+                },
+            .optimistic_commit =
+                [&] {
+                    const auto stream = f.device.stream();
+                    const auto handle = create_graph_conditional_handle(stream, 0);
+                    set_cond_from<<<1, 1, 0, stream>>>(handle, f.values + 2);
+                    append_graph_conditional_if(stream, handle, f.increment(3, 11));
+                },
+            .access_policy_recorder = recorder.get()};
+        return capture;
+    };
+    bindings.decision = [&](const RoundRoute&) { f.increment(4)(); };
+
+    GraphPreparation preparation(f.device, GraphPreparationMode::Capture);
+    suite.prepare(batches, routes, preparation, bindings);
+
+    // Exercise conditional branch false then true, plus L2 accessPolicyWindow update & reset.
+    const auto max_l2 = f.device.max_persisting_l2_cache_size();
+    const auto max_w  = f.device.max_access_policy_window_size();
+    const auto budget = std::min(max_l2, max_w);
+    const std::size_t win_bytes = std::min<std::size_t>(f.storage.size(), budget);
+    if (win_bytes > 0) {
+        f.device.set_persisting_l2_cache_size(win_bytes);
+        cudaAccessPolicyWindow win{f.storage.data(), win_bytes, 1.0F, cudaAccessPropertyPersisting,
+                                   cudaAccessPropertyStreaming};
+        f.device.set_stream_access_policy_window(win);
+    }
+
+    for (unsigned cond : {0u, 1u, 0u, 1u}) {
+        f.clear();
+        CUDA_CHECK(cudaMemcpyAsync(f.values + 2, &cond, sizeof(cond), cudaMemcpyHostToDevice,
+                                   f.device.stream()));
+        TargetReplay replay{.bucket = cond ? ContextBucket::K64 : ContextBucket::K2};
+        if (win_bytes > 0) {
+            replay.access_policy_window =
+                cond ? cudaAccessPolicyWindow{f.storage.data(), win_bytes, 1.0F,
+                                              cudaAccessPropertyPersisting,
+                                              cudaAccessPropertyStreaming}
+                     : cudaAccessPolicyWindow{nullptr, 0, 0.0F, cudaAccessPropertyNormal,
+                                              cudaAccessPropertyNormal};
+        }
+        require(suite.start_target(route, replay) == TargetProgress::Complete,
+                "conditional/policy target failed to launch");
+        require(f.read(0) == 1 + variant(replay.bucket) && f.read(1) == 7 &&
+                    f.read(3) == (cond ? 11u : 0u),
+                "conditional optimistic commit or accessPolicyWindow update broke bucket/body");
+    }
+    f.device.reset_stream_access_policy_window();
+}
 } // namespace
 
 int main() {
@@ -677,6 +749,7 @@ int main() {
         check_resident_decision(fixture);
         check_layered(fixture);
         check_section_rejects_memset(fixture);
+        check_conditional_and_access_policy(fixture);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "decode graph suite test failed: " << error.what() << '\n';

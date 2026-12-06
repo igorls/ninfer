@@ -80,6 +80,9 @@ struct SpeculativeOptions {
     // Lookup drafts: a row may take its draft window from the continuation of an earlier place
     // in its own token history that agrees on at least this many tokens. 0 disables.
     std::uint32_t lookup_min_match = 0;
+    // Optional companion draft model artifact (.ninfer) for external speculative drafters
+    // (e.g., Causal DFlash2 alongside a standalone Qwen4 main artifact).
+    std::filesystem::path draft_model_path;
 };
 
 enum class StartupPhase : std::uint8_t {

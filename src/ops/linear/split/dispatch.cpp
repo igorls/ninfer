@@ -90,7 +90,8 @@ const SplitShape& select(ProjectionProfile weights, const auto& rows) {
     }
     case QType::FP8_E4M3FN_ROW_FP32: {
         const std::array shapes{&kFp8F32SplitN16384K2560, &kFp8F32SplitN13312K2560,
-                                &kFp8F32SplitN9216K2048Qgkv, &kFp8F32SplitN12288K2048};
+                                &kFp8F32SplitN640K2048,   &kFp8F32SplitN9216K2048Qgkv,
+                                &kFp8F32SplitN12288K2048};
         return match(shapes, weights, rows);
     }
 #if NINFER_TARGET_SPARK

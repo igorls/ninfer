@@ -34,6 +34,8 @@ private:
     Tensor selected_ids_;
     MemoryArena::Scope scope_;
     workspace::Roots roots_;
+    bool attention_mixed_       = false;
+    bool pending_final_combine_ = false;
 };
 
 // A backend position pairs the preceding Main/draft conditioning with the next input embedding.

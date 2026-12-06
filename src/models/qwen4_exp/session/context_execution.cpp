@@ -28,8 +28,10 @@ ResidencyBinding SessionImpl::context_binding(BindOperation& operation) {
         sequence.captures     = operation.request->captures;
         sequence.last_saved   = operation.frontier;
         sequence.resume_phase = Phase::Prefill;
-        if (definition->options().mtp()) {
-            sequence.speculative.backend      = SpeculativeBackend::Mtp;
+        if (definition->options().mtp() || definition->options().dflash2()) {
+            sequence.speculative.backend      = definition->options().dflash2()
+                                                    ? SpeculativeBackend::DFlash2
+                                                    : SpeculativeBackend::Mtp;
             sequence.speculative.enabled      = true;
             sequence.speculative.draft_window = shape.draft_tokens;
             sequence.speculative.attempted_per_position.resize(shape.draft_tokens);

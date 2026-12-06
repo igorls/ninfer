@@ -44,14 +44,15 @@ HeadProfile resolve_profile(QType qtype, std::int32_t head_rows, std::int32_t in
     if (head_rows == detail::kLinearTopKFullRows && qtype == QType::BF16 && full_hidden(input_rows)) {
         return HeadProfile::Bf16Full;
     }
+    if (head_rows == detail::kLinearTopKFullRows && qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+        full_hidden(input_rows)) {
+        return HeadProfile::Fp8Full;
+    }
     if (input_rows != detail::kLinearTopKHidden) {
         throw std::invalid_argument("linear_topk: unsupported head profile");
     }
     if (head_rows == detail::kLinearTopKFullRows && qtype == QType::Q8_G32_FP16) {
         return HeadProfile::Q8Full;
-    }
-    if (head_rows == detail::kLinearTopKFullRows && qtype == QType::FP8_E4M3FN_ROW_BF16) {
-        return HeadProfile::Fp8Full;
     }
     if (head_rows == detail::kLinearTopKOptimizedRows && qtype == QType::Q4_G64_FP16) {
         return HeadProfile::Q4Optimized;

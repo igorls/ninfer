@@ -478,6 +478,19 @@ button.cdu-tab{cursor:pointer}
 .chat-inspector{flex:0 0 auto;display:flex;flex-direction:column;gap:8px;padding-bottom:12px;border-bottom:1px solid var(--s-line)}
 .chat-inspect-body{padding:8px 10px;background:var(--s-soft);border:1px solid var(--s-line);border-radius:8px}
 .chat-inspect-body .msg-telemetry{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 14px}
+.chat-speed{margin-top:8px;padding-top:8px;border-top:1px solid var(--s-line)}
+.chat-speed-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:4px;font-size:11.5px;color:var(--s-gray);font-variant-numeric:tabular-nums}
+.chat-speed-head b{font-weight:600;color:var(--s-ink)}
+.chat-speed-readout{text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chat-speed-svg{display:block;width:100%;height:auto;overflow:visible;cursor:crosshair;touch-action:none}
+.chat-speed-grid{stroke:var(--s-line);stroke-width:1}
+.chat-speed-avg{stroke:var(--s-gray-2);stroke-width:1;stroke-dasharray:3 3}
+.chat-speed-line{fill:none;stroke:var(--s-accent);stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.chat-speed-axis{fill:var(--s-gray-2);font:500 9.5px var(--s-font);font-variant-numeric:tabular-nums;user-select:none}
+.chat-speed-avg-lbl{fill:var(--s-gray);font:600 9px var(--s-font);font-variant-numeric:tabular-nums;user-select:none}
+.chat-speed-guide{stroke:var(--s-gray-2);stroke-width:1;pointer-events:none}
+.chat-speed-dot{fill:var(--s-accent);stroke:var(--s-soft);stroke-width:1.5;pointer-events:none}
+.chat-speed-short{margin:0;font-size:12px;color:var(--s-gray)}
 .chat-settings{position:relative;flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:12px;padding-right:4px}
 .chat-settings>*{flex-shrink:0}
 .chat-settings-note{font-size:13px;color:var(--s-gray)}
@@ -1750,6 +1763,295 @@ window.NInferCapacity = (() => {
   }
 
   return {GiB, bytesOf, normalize, baseline, project};
+})();
+</script>
+<script id="chat-speed-chart">
+// Token speed over response duration: rolling-window instantaneous tok/s sampler,
+// peak-preserving downsampler (<= 80 points), and inline SVG chart renderer for Chat's
+// Reply inspector. Kept pure and DOM-free so Node tests verify it directly.
+window.NInferSpeedChart = (() => {
+  'use strict';
+  const MAX_POINTS = 80;
+  const WINDOW_MS = 320;
+  const SAMPLE_MS = 140;
+  const MIN_DT_MS = 20;
+  const VB_W = 320, VB_H = 88, PAD_L = 34, PAD_R = 6, PAD_T = 8, PAD_B = 18;
+  const PLOT_W = VB_W - PAD_L - PAD_R;
+  const PLOT_H = VB_H - PAD_T - PAD_B;
+  let gradSeq = 0;
+
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+  const round = (v, digits) => {
+    const p = Math.pow(10, digits);
+    return Math.round(v * p) / p;
+  };
+  const fmtRate = v => !Number.isFinite(v) ? '—' : v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(1);
+  const fmtSec = s => !Number.isFinite(s) ? '0s' : s < 10 ? s.toFixed(1) + 's' : s < 60 ? Math.round(s) + 's' : `${Math.floor(s / 60)}m${Math.round(s % 60)}s`;
+  const fmtTickSec = s => !Number.isFinite(s) || s <= 0 ? '0s' : s < 10 ? (s < 1 ? s.toFixed(2) : s.toFixed(1)) + 's' : s < 60 ? Math.round(s) + 's' : `${Math.floor(s / 60)}m${String(Math.round(s % 60)).padStart(2, '0')}s`;
+
+  function normalizeSeries(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (let i = 0; i < raw.length; i++) {
+      const p = raw[i];
+      if (!p || typeof p !== 'object') continue;
+      const t = Number(p.t), tps = Number(p.tps), tok = Number(p.tok);
+      if (!Number.isFinite(t) || t < 0 || !Number.isFinite(tps) || tps < 0 || !Number.isFinite(tok) || tok < 0) continue;
+      if (out.length && t < out[out.length - 1].t) continue;
+      out.push({t: round(t, 3), tps: round(tps, 1), tok: Math.round(tok)});
+    }
+    return out;
+  }
+
+  function downsample(points, maxPoints = MAX_POINTS) {
+    const pts = normalizeSeries(points);
+    const limit = Math.max(3, Math.floor(maxPoints || MAX_POINTS));
+    if (pts.length <= limit) return pts;
+    let peakIdx = 0;
+    for (let i = 1; i < pts.length; i++) {
+      if (pts[i].tps > pts[peakIdx].tps) peakIdx = i;
+    }
+    const keep = new Set([0, pts.length - 1, peakIdx]);
+    const inner = limit - keep.size;
+    if (inner > 0) {
+      const span = pts.length - 2;
+      const bucket = span / inner;
+      for (let b = 0; b < inner; b++) {
+        const start = 1 + Math.floor(b * bucket);
+        const end = Math.min(pts.length - 1, 1 + Math.floor((b + 1) * bucket));
+        if (start >= end) continue;
+        let best = start;
+        if (end - start > 1) {
+          let sum = 0;
+          for (let j = start; j < end; j++) sum += pts[j].tps;
+          const mean = sum / (end - start);
+          let bestDist = Infinity;
+          for (let j = start; j < end; j++) {
+            const d = Math.abs(pts[j].tps - mean);
+            if (d < bestDist) { bestDist = d; best = j; }
+          }
+        }
+        keep.add(best);
+      }
+    }
+    const indices = [...keep].sort((a, b) => a - b);
+    while (indices.length > limit) {
+      for (let i = 1; i < indices.length - 1; i++) {
+        if (indices[i] !== peakIdx) { indices.splice(i, 1); break; }
+      }
+    }
+    return indices.map(i => pts[i]);
+  }
+
+  function createRecorder(opts = {}) {
+    const windowMs = Math.max(50, Number(opts.windowMs) || WINDOW_MS);
+    const sampleMs = Math.max(20, Number(opts.sampleMs) || SAMPLE_MS);
+    const raw = [];
+    const sampled = [];
+    let firstWallMs = null;
+    let usedEngineClock = false;
+    let usedExactTokens = false;
+    let estTokens = 0;
+    let lastSampleMs = -Infinity;
+
+    function windowRate(nowMs, nowTok) {
+      if (raw.length < 2) return null;
+      const targetMs = nowMs - windowMs;
+      let idx = raw.length - 1;
+      while (idx > 0 && raw[idx - 1].ms > targetMs) idx--;
+      let baseMs = raw[0].ms, baseTok = raw[0].tok;
+      if (idx > 0) {
+        const a = raw[idx - 1], b = raw[idx];
+        const span = b.ms - a.ms;
+        if (span > 0 && targetMs >= a.ms && targetMs <= b.ms) {
+          const frac = (targetMs - a.ms) / span;
+          baseMs = targetMs;
+          baseTok = a.tok + (b.tok - a.tok) * frac;
+        } else {
+          baseMs = a.ms; baseTok = a.tok;
+        }
+      }
+      const dt = nowMs - baseMs;
+      if (dt < MIN_DT_MS) return null;
+      const dTok = Math.max(0, nowTok - baseTok);
+      return (dTok * 1000) / dt;
+    }
+
+    function pushRaw(ms, tok) {
+      if (raw.length) {
+        const prev = raw[raw.length - 1];
+        if (ms < prev.ms) ms = prev.ms;
+        if (tok < prev.tok) tok = prev.tok;
+        if (ms === prev.ms) { prev.tok = tok; return; }
+      }
+      raw.push({ms, tok});
+      const cutoff = ms - Math.max(windowMs * 3, 2000);
+      while (raw.length > 4 && raw[1].ms < cutoff) raw.shift();
+    }
+
+    function maybeSample(ms, tok, force) {
+      if (!force && ms - lastSampleMs < sampleMs) return false;
+      const tps = windowRate(ms, tok);
+      if (tps == null || !Number.isFinite(tps)) return false;
+      const pt = {t: round(ms / 1000, 3), tps: round(tps, 1), tok: Math.round(tok)};
+      if (sampled.length && sampled[sampled.length - 1].t === pt.t) {
+        sampled[sampled.length - 1] = pt;
+      } else {
+        sampled.push(pt);
+      }
+      lastSampleMs = ms;
+      return true;
+    }
+
+    function record({wallMs, engineMs, exactTokens, deltaTokens} = {}) {
+      let ms;
+      if (Number.isFinite(engineMs) && engineMs >= 0) {
+        usedEngineClock = true;
+        ms = engineMs;
+      } else if (Number.isFinite(wallMs)) {
+        if (firstWallMs == null) firstWallMs = wallMs;
+        ms = Math.max(0, wallMs - firstWallMs);
+        if (usedEngineClock && raw.length && ms < raw[raw.length - 1].ms) ms = raw[raw.length - 1].ms;
+      } else {
+        return false;
+      }
+      let tok;
+      if (Number.isFinite(exactTokens) && exactTokens > 0) {
+        usedExactTokens = true;
+        tok = exactTokens;
+        estTokens = Math.max(estTokens, tok);
+      } else {
+        const inc = Number.isFinite(deltaTokens) && deltaTokens > 0 ? deltaTokens : 1;
+        estTokens += inc;
+        tok = estTokens;
+      }
+      if (!raw.length && ms > 0) {
+        raw.push({ms: 0, tok: Math.max(1, tok - 1)});
+      }
+      pushRaw(ms, tok);
+      return maybeSample(ms, tok, false);
+    }
+
+    function livePoints() {
+      return downsample(sampled, MAX_POINTS);
+    }
+
+    function finalize({totalTokens, durationMs, avgTps} = {}) {
+      const lastRaw = raw.length ? raw[raw.length - 1] : null;
+      let endMs = lastRaw ? lastRaw.ms : 0;
+      if (Number.isFinite(durationMs) && durationMs > endMs) endMs = durationMs;
+      let endTok = lastRaw ? lastRaw.tok : estTokens;
+      if (Number.isFinite(totalTokens) && totalTokens > 0) {
+        if (!usedExactTokens && endTok > 0 && Math.abs(totalTokens - endTok) >= 1) {
+          const scale = totalTokens / endTok;
+          for (let i = 0; i < sampled.length; i++) {
+            sampled[i] = {
+              t: sampled[i].t,
+              tps: round(sampled[i].tps * scale, 1),
+              tok: Math.min(totalTokens, Math.max(1, Math.round(sampled[i].tok * scale))),
+            };
+          }
+          for (let i = 0; i < raw.length; i++) raw[i].tok *= scale;
+        }
+        endTok = totalTokens;
+      }
+      if (raw.length && endMs > raw[raw.length - 1].ms) pushRaw(endMs, endTok);
+      if (raw.length >= 2) maybeSample(endMs, endTok, true);
+      if (sampled.length === 1 && endMs >= MIN_DT_MS && endTok > 1) {
+        const fallbackRate = Number.isFinite(avgTps) && avgTps > 0 ? avgTps : (endTok * 1000) / endMs;
+        if (sampled[0].t > 0.01) {
+          sampled.unshift({t: 0, tps: round(fallbackRate, 1), tok: 1});
+        }
+      }
+      if (sampled.length && Number.isFinite(totalTokens) && totalTokens > 0) {
+        sampled[sampled.length - 1].tok = Math.round(totalTokens);
+      }
+      return downsample(sampled, MAX_POINTS);
+    }
+
+    return {record, livePoints, finalize};
+  }
+
+  function geometry(rawPoints, avgTps) {
+    const pts = normalizeSeries(rawPoints);
+    if (pts.length < 2) return null;
+    const tMin = pts[0].t;
+    const tMax = Math.max(pts[pts.length - 1].t, tMin + 0.001);
+    let peak = pts[0].tps, low = pts[0].tps;
+    for (let i = 1; i < pts.length; i++) {
+      if (pts[i].tps > peak) peak = pts[i].tps;
+      if (pts[i].tps < low) low = pts[i].tps;
+    }
+    const maxRef = Math.max(peak, Number.isFinite(avgTps) && avgTps > 0 ? avgTps : 0, 1);
+    const yMax = maxRef <= 20 ? Math.ceil(maxRef * 1.15) : Math.ceil((maxRef * 1.1) / 10) * 10;
+    const yMin = 0;
+    const xOf = t => PAD_L + ((t - tMin) / (tMax - tMin)) * PLOT_W;
+    const yOf = v => PAD_T + PLOT_H - ((Math.max(yMin, Math.min(yMax, v)) - yMin) / Math.max(1, yMax - yMin)) * PLOT_H;
+    const coords = pts.map(p => ({t: p.t, tps: p.tps, tok: p.tok, x: round(xOf(p.t), 2), y: round(yOf(p.tps), 2)}));
+    const avgY = Number.isFinite(avgTps) && avgTps > 0 ? round(yOf(avgTps), 2) : null;
+    return {pts, coords, tMin, tMax, duration: pts[pts.length - 1].t, peak, low, yMin, yMax, avgY};
+  }
+
+  function defaultSummaryHtml(g) {
+    return `Peak <b>${esc(fmtRate(g.peak))}</b> tok/s · <b>${esc(fmtSec(g.duration))}</b>`;
+  }
+
+  function hoverSummaryHtml(pt) {
+    return `t = <b>${esc(fmtTickSec(pt.t))}</b> · <b>${esc(fmtRate(pt.tps))}</b> tok/s · <b>${esc(Number(pt.tok).toLocaleString('en-US'))}</b> tok`;
+  }
+
+  function renderHtml(rawPoints, opts = {}) {
+    const avgTps = Number.isFinite(opts.avgTps) && opts.avgTps > 0 ? opts.avgTps : null;
+    const g = geometry(rawPoints, avgTps);
+    if (!g) {
+      if (opts.showShortNote) {
+        return '<div class="chat-speed"><p class="chat-speed-short">Speed over response · reply too short for a timeline</p></div>';
+      }
+      return '';
+    }
+    const gid = 'csg-' + (++gradSeq);
+    const lineD = g.coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x} ${c.y}`).join(' ');
+    const baseY = PAD_T + PLOT_H;
+    const areaD = `${lineD} L${g.coords[g.coords.length - 1].x} ${baseY} L${g.coords[0].x} ${baseY} Z`;
+    const midX = round(PAD_L + PLOT_W / 2, 2);
+    const midLabel = g.duration >= 2 ? `<text class="chat-speed-axis" x="${midX}" y="${VB_H - 3}" text-anchor="middle">${esc(fmtTickSec(g.tMin + (g.tMax - g.tMin) / 2))}</text>` : '';
+    const avgLine = g.avgY != null
+      ? `<line class="chat-speed-avg" x1="${PAD_L}" y1="${g.avgY}" x2="${VB_W - PAD_R}" y2="${g.avgY}"/><text class="chat-speed-avg-lbl" x="${VB_W - PAD_R - 2}" y="${Math.max(PAD_T + 8, g.avgY - 3)}" text-anchor="end">avg ${esc(fmtRate(avgTps))}</text>`
+      : '';
+    const summary = defaultSummaryHtml(g);
+    const aria = `Token speed over ${fmtSec(g.duration)}, peak ${fmtRate(g.peak)} tok/s${avgTps ? `, average ${fmtRate(avgTps)} tok/s` : ''}`;
+    return `<div class="chat-speed" data-speed-chart="1">` +
+      `<div class="chat-speed-head"><span class="cdu-label">Speed over response</span><span class="chat-speed-readout" data-speed-readout>${summary}</span></div>` +
+      `<svg class="chat-speed-svg" viewBox="0 0 ${VB_W} ${VB_H}" role="img" aria-label="${esc(aria)}">` +
+      `<defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="var(--s-accent)" stop-opacity=".24"/><stop offset="100%" stop-color="var(--s-accent)" stop-opacity=".02"/></linearGradient></defs>` +
+      `<line class="chat-speed-grid" x1="${PAD_L}" y1="${PAD_T}" x2="${VB_W - PAD_R}" y2="${PAD_T}"/>` +
+      `<line class="chat-speed-grid" x1="${PAD_L}" y1="${baseY}" x2="${VB_W - PAD_R}" y2="${baseY}"/>` +
+      `<path d="${areaD}" fill="url(#${gid})"/>` +
+      avgLine +
+      `<path class="chat-speed-line" d="${lineD}"/>` +
+      `<line class="chat-speed-guide" data-speed-guide x1="${PAD_L}" y1="${PAD_T}" x2="${PAD_L}" y2="${baseY}" hidden/>` +
+      `<circle class="chat-speed-dot" data-speed-dot cx="${PAD_L}" cy="${baseY}" r="3" hidden/>` +
+      `<text class="chat-speed-axis" x="${PAD_L - 4}" y="${PAD_T + 3}" text-anchor="end">${esc(fmtRate(g.yMax))}</text>` +
+      `<text class="chat-speed-axis" x="${PAD_L - 4}" y="${baseY + 3}" text-anchor="end">0</text>` +
+      `<text class="chat-speed-axis" x="${PAD_L}" y="${VB_H - 3}" text-anchor="start">0s</text>` +
+      midLabel +
+      `<text class="chat-speed-axis" x="${VB_W - PAD_R}" y="${VB_H - 3}" text-anchor="end">${esc(fmtTickSec(g.duration))}</text>` +
+      `</svg></div>`;
+  }
+
+  function nearestPoint(rawPoints, avgTps, svgX) {
+    const g = geometry(rawPoints, avgTps);
+    if (!g) return null;
+    const clampedX = Math.max(PAD_L, Math.min(VB_W - PAD_R, svgX));
+    let best = g.coords[0], bestDist = Math.abs(best.x - clampedX);
+    for (let i = 1; i < g.coords.length; i++) {
+      const d = Math.abs(g.coords[i].x - clampedX);
+      if (d < bestDist) { bestDist = d; best = g.coords[i]; }
+    }
+    return {point: best, geometry: g};
+  }
+
+  return {MAX_POINTS, VB_W, VB_H, PAD_L, PAD_R, PAD_T, PAD_B, normalizeSeries, downsample, createRecorder, geometry, renderHtml, nearestPoint, defaultSummaryHtml, hoverSummaryHtml};
 })();
 </script>
 <script id="chat-markdown">
@@ -4509,6 +4811,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     max_request_size: 'body upload limit bytes',
     vision: 'image multimodal encoder',
     spec: 'speculation speculative decoding mtp dflash draft acceleration',
+    draft_model: 'speculation speculative dflash2 companion artifact path',
     draft_tokens: 'speculation speculative k',
     proposal_head: 'speculation speculative',
     lookup_draft: 'speculation speculative suffix prompt lookup copy repeat edit rewrite',
@@ -4664,8 +4967,14 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
           $('param-yarn_factor').focus();
         }
         if (spec.key === 'spec') {
-          if (!input.value || input.value !== cfgData.lookup_draft_backend) cfgEdit('params', 'lookup_draft', '', (cfgData.params || {}).lookup_draft || '');
+          const lookupBackends = cfgData.lookup_draft_backends || (cfgData.lookup_draft_backend ? [cfgData.lookup_draft_backend] : []);
+          if (!input.value || !lookupBackends.includes(input.value)) cfgEdit('params', 'lookup_draft', '', (cfgData.params || {}).lookup_draft || '');
           else if (cfgEdits.params.lookup_draft === '') { delete cfgEdits.params.lookup_draft; cfgSetDirtyUi(); }
+          if (!input.value || (input.value !== 'dflash' && input.value !== 'dflash2')) {
+            cfgEdit('params', 'draft_model', '', (cfgData.params || {}).draft_model || '');
+          } else if (cfgEdits.params.draft_model === '') {
+            delete cfgEdits.params.draft_model; cfgSetDirtyUi();
+          }
           if (!input.value || input.value === 'none') {
             cfgEdit('params', 'draft_tokens', '', (cfgData.params || {}).draft_tokens || '');
             cfgEdit('params', 'proposal_head', '', (cfgData.params || {}).proposal_head || '');
@@ -4703,7 +5012,9 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     input.setAttribute('aria-describedby', help.id);
     row.appendChild(help);
     if (spec.key === 'draft_tokens' || spec.key === 'proposal_head') input.disabled = !backend || backend === 'none';
-    if (spec.key === 'lookup_draft') input.disabled = !backend || backend !== cfgData.lookup_draft_backend;
+    if (spec.key === 'draft_model') input.disabled = backend !== 'dflash' && backend !== 'dflash2';
+    const lookupBackends = cfgData.lookup_draft_backends || (cfgData.lookup_draft_backend ? [cfgData.lookup_draft_backend] : []);
+    if (spec.key === 'lookup_draft') input.disabled = !backend || !lookupBackends.includes(backend);
     return row;
   }
   function plainField(section, key, label, value, opts) {
@@ -5760,6 +6071,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     try { sessionStorage.setItem('ninfer:chat', JSON.stringify(slim)); } catch (_) {}
   }
   const MD = window.NInferMarkdown;
+  const SPEED = window.NInferSpeedChart;
   function chatMarkdown(text, opts) { return MD.render(text, opts); }
   // The Copy key of a code block. One listener on the log serves every block, so it keeps
   // working when a block is re-rendered while the reply streams. It copies the text of the
@@ -6099,9 +6411,51 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     }
     const tel = chatTelemetry(st, m);
     if (tel) parts.push(tel);
+    const t = st.timings || {}, u = st.usage || {};
+    const avgTps = Number.isFinite(t.predicted_per_second) && t.predicted_n > 1
+      ? t.predicted_per_second
+      : (Number.isFinite(st.liveRate) ? st.liveRate : null);
+    const outTok = u.completion_tokens != null ? u.completion_tokens : t.predicted_n;
+    const showShort = !CHAT_LIVE.has(m.state) && !st.whole && !m.error && Number(outTok) > 0;
+    const chartHtml = SPEED.renderHtml(st.speedSeries, {avgTps, showShortNote: showShort});
+    if (chartHtml) parts.push(chartHtml);
     const sent = chatSentLine(m);
     if (sent) parts.push(sent);
     bodyEl.innerHTML = parts.join('') || '<p class="cdu-small">Waiting for reply metrics…</p>';
+    bodyEl._speedPoints = st.speedSeries || null;
+    bodyEl._speedAvg = avgTps;
+  }
+  {
+    const inspectBody = $('chat-inspect-body');
+    if (inspectBody) {
+      const clearHover = () => {
+        const box = inspectBody.querySelector('[data-speed-chart]');
+        if (!box) return;
+        const guide = box.querySelector('[data-speed-guide]'), dot = box.querySelector('[data-speed-dot]'), readout = box.querySelector('[data-speed-readout]');
+        if (guide) guide.setAttribute('hidden', '');
+        if (dot) dot.setAttribute('hidden', '');
+        const g = SPEED.geometry(inspectBody._speedPoints, inspectBody._speedAvg);
+        if (readout && g) readout.innerHTML = SPEED.defaultSummaryHtml(g);
+      };
+      const updateHover = e => {
+        const svg = e.target && e.target.closest ? e.target.closest('.chat-speed-svg') : null;
+        if (!svg || !inspectBody.contains(svg)) { clearHover(); return; }
+        const rect = svg.getBoundingClientRect();
+        if (!(rect.width > 0)) return;
+        const svgX = ((e.clientX - rect.left) / rect.width) * SPEED.VB_W;
+        const hit = SPEED.nearestPoint(inspectBody._speedPoints, inspectBody._speedAvg, svgX);
+        if (!hit) return;
+        const box = svg.closest('[data-speed-chart]');
+        const guide = box && box.querySelector('[data-speed-guide]');
+        const dot = box && box.querySelector('[data-speed-dot]');
+        const readout = box && box.querySelector('[data-speed-readout]');
+        if (guide) { guide.setAttribute('x1', hit.point.x); guide.setAttribute('x2', hit.point.x); guide.removeAttribute('hidden'); }
+        if (dot) { dot.setAttribute('cx', hit.point.x); dot.setAttribute('cy', hit.point.y); dot.removeAttribute('hidden'); }
+        if (readout) readout.innerHTML = SPEED.hoverSummaryHtml(hit.point);
+      };
+      inspectBody.addEventListener('pointermove', updateHover);
+      inspectBody.addEventListener('pointerleave', clearHover);
+    }
   }
   function chatLiveUpdate(m, el) {
     const v = el._live, st = m.stats || {};
@@ -6487,6 +6841,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     chatSave();
     $('chat-send').hidden = true; $('chat-stop').hidden = false; $('chat-hint').textContent = '';
     const t0 = performance.now();
+    const speedRec = SPEED.createRecorder();
     let last = 0, saved = 0;
     const paint = force => {
       const now = performance.now();
@@ -6560,6 +6915,15 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
         if (ch && ch.finish_reason) reply.stats.finish = ch.finish_reason;
         if (d.timings) { reply.stats.timings = d.timings; if (Number.isFinite(d.timings.predicted_per_second) && d.timings.predicted_n > 1) reply.stats.liveRate = d.timings.predicted_per_second; }
         if (d.usage) reply.stats.usage = d.usage;
+        const hasDelta = !!(delta && (delta.content || thought || Array.isArray(delta.tool_calls)));
+        const exactTok = d.timings && Number.isFinite(d.timings.predicted_n) && d.timings.predicted_n > 0 ? d.timings.predicted_n : null;
+        const engineMs = d.timings && Number.isFinite(d.timings.predicted_ms) && d.timings.predicted_ms >= 0 ? d.timings.predicted_ms : null;
+        if (hasDelta || exactTok != null) {
+          const lpCount = ch && ch.logprobs && Array.isArray(ch.logprobs.content) && ch.logprobs.content.length ? ch.logprobs.content.length : 1;
+          if (speedRec.record({wallMs: performance.now(), engineMs, exactTokens: exactTok, deltaTokens: lpCount})) {
+            reply.stats.speedSeries = speedRec.livePoints();
+          }
+        }
         paint();
       });
       if (reply.stats.finish) reply.state = 'done';
@@ -6578,6 +6942,15 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     } finally {
       clearInterval(ticker);
       if (reply.stats.thinkStart && reply.stats.thinkMs == null) reply.stats.thinkMs = Date.now() - reply.stats.thinkStart;
+      if (!reply.stats.whole) {
+        const tFinal = reply.stats.timings || {}, uFinal = reply.stats.usage || {};
+        const finalSeries = speedRec.finalize({
+          totalTokens: uFinal.completion_tokens != null ? uFinal.completion_tokens : tFinal.predicted_n,
+          durationMs: Number.isFinite(tFinal.predicted_ms) ? tFinal.predicted_ms : undefined,
+          avgTps: Number.isFinite(tFinal.predicted_per_second) ? tFinal.predicted_per_second : reply.stats.liveRate,
+        });
+        if (finalSeries.length) reply.stats.speedSeries = finalSeries;
+      }
       chatAbort = null;
       $('view-chat').querySelector('.chat').classList.remove('busy');
       $('chat-send').hidden = false; $('chat-stop').hidden = true;

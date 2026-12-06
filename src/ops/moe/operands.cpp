@@ -29,6 +29,21 @@ bool bf16_shared_profile(const SwiGLUProfile& p) {
            p.gate_up_policy == LinearPolicy::A16Only && p.down_policy == LinearPolicy::A16Only;
 }
 
+bool fp8_row_shared_profile(const SwiGLUProfile& p) {
+    const bool row_bf16 = p.gate_up_type == QType::FP8_E4M3FN_ROW_BF16 &&
+                          p.down_type == QType::FP8_E4M3FN_ROW_BF16 &&
+                          p.gate_up_layout == QuantLayout::RowScale &&
+                          p.down_layout == QuantLayout::RowScale;
+    const bool row_fp32 = p.gate_up_type == QType::FP8_E4M3FN_ROW_FP32 &&
+                          p.down_type == QType::FP8_E4M3FN_ROW_FP32 &&
+                          p.gate_up_layout == QuantLayout::RowScaleFp32 &&
+                          p.down_layout == QuantLayout::RowScaleFp32;
+    const auto policy = [](LinearPolicy value) {
+        return value == LinearPolicy::A16Only || value == LinearPolicy::AllowA8;
+    };
+    return (row_bf16 || row_fp32) && policy(p.gate_up_policy) && policy(p.down_policy);
+}
+
 void validate_shared_format(const SwiGLUProfile& p, int hidden) {
     require(!p.softcap, "shared SwiGLU: softcap is not registered");
     require(!p.clamp_limit, "shared SwiGLU: clamped profile is not registered");
@@ -42,6 +57,12 @@ void validate_shared_format(const SwiGLUProfile& p, int hidden) {
     if (hidden == 2048 && p.gate_up_type == QType::BF16) {
         require(p.hidden == hidden && p.intermediate == 512 && bf16_shared_profile(p),
                 "shared SwiGLU: unsupported BF16 profile");
+        return;
+    }
+    if (hidden == 2048 && (p.gate_up_type == QType::FP8_E4M3FN_ROW_BF16 ||
+                           p.gate_up_type == QType::FP8_E4M3FN_ROW_FP32)) {
+        require(p.hidden == hidden && p.intermediate == 512 && fp8_row_shared_profile(p),
+                "shared SwiGLU: unsupported FP8 row-scaled profile");
         return;
     }
 #endif
@@ -130,8 +151,19 @@ void validate_expert_profile(const RoutedSwiGLUProfile& p) {
         return;
     }
 #if NINFER_TARGET_RTX5090
-    if (f.gate_up_type == QType::NVFP4 || f.gate_up_type == QType::FP8_E4M3FN_BLOCK128X128_BF16) {
-        require(f.intermediate == 512 && (nvfp4 || fp8_128) && f.down_type == f.gate_up_type &&
+    if (f.hidden == 2048 && f.gate_up_type == QType::NVFP4) {
+        const auto policy = [](LinearPolicy value) {
+            return value == LinearPolicy::A16Only || value == LinearPolicy::AllowA4;
+        };
+        require(f.intermediate == 512 && f.down_type == QType::NVFP4 &&
+                    f.gate_up_layout == QuantLayout::BlockScaleK16M128x4 &&
+                    f.down_layout == f.gate_up_layout && policy(f.gate_up_policy) &&
+                    policy(f.down_policy),
+                "routed SwiGLU: unsupported NVFP4 geometry, layout or policy");
+        return;
+    }
+    if (f.gate_up_type == QType::FP8_E4M3FN_BLOCK128X128_BF16) {
+        require(f.intermediate == 512 && fp8_128 && f.down_type == f.gate_up_type &&
                     f.down_layout == f.gate_up_layout && f.down_policy == f.gate_up_policy,
                 "routed SwiGLU: unsupported block-scaled profile");
         return;
@@ -154,8 +186,15 @@ void validate_shared_profile(const SwiGLUProfile& p, const SwiGLUProfile& routed
     if (routed.hidden == 2048) {
         const bool block_scaled = routed.gate_up_type == QType::NVFP4 ||
                                   routed.gate_up_type == QType::FP8_E4M3FN_BLOCK128X128_BF16;
-        require((p.gate_up_type == QType::BF16) == block_scaled,
-                "shared SwiGLU: shared format does not match the routed expert family");
+        const bool fp8_row_shared = p.gate_up_type == QType::FP8_E4M3FN_ROW_BF16 ||
+                                    p.gate_up_type == QType::FP8_E4M3FN_ROW_FP32;
+        if (fp8_row_shared) {
+            require(routed.gate_up_type == QType::NVFP4,
+                    "shared SwiGLU: FP8 row-scaled shared requires NVFP4 routed experts");
+        } else {
+            require((p.gate_up_type == QType::BF16) == block_scaled,
+                    "shared SwiGLU: shared format does not match the routed expert family");
+        }
     }
 }
 
@@ -283,8 +322,9 @@ void MoeOperands::experts(const CudaSwiGLUExperts& w, const RoutedSwiGLUProfile&
                     "MoE: activation scale must be finite and positive");
     }
     if (p.ffn.gate_up_type == QType::NVFP4) {
-        (void)w.activation_calibration.gate_up.scalar_divisor();
-        (void)w.activation_calibration.down.scalar_divisor();
+        if (allows_a4(p.ffn.gate_up_policy))
+            (void)w.activation_calibration.gate_up.scalar_divisor();
+        if (allows_a4(p.ffn.down_policy)) (void)w.activation_calibration.down.scalar_divisor();
     } else if (p.ffn.gate_up_type == QType::NVFP4_MUL) {
         const auto validate = [&](const ActivationCalibrationView& calibration,
                                   LinearPolicy policy) {
@@ -382,9 +422,12 @@ void MoeOperands::experts(const CudaSwiGLUExperts& w, const RoutedSwiGLUProfile&
             }
             return;
         }
-        const auto bytes = matrix_bytes(type, layout, n, k);
-        const bool mxfp8 = type == QType::MXFP8;
-        const auto count = mxfp8 && !view.offsets ? view.physical_count : std::uint32_t(p.experts);
+        const auto bytes        = matrix_bytes(type, layout, n, k);
+        const bool mxfp8        = type == QType::MXFP8;
+        const bool mapped_nvfp4 = type == QType::NVFP4 && p.ffn.hidden == 2048 &&
+                                  !view.offsets && view.physical_count != 0;
+        const auto count =
+            (mxfp8 || mapped_nvfp4) && !view.offsets ? view.physical_count : std::uint32_t(p.experts);
         if (mxfp8) {
             require(view.format == type && view.layout == layout && count &&
                         count <= std::uint32_t(p.experts) &&
@@ -395,14 +438,22 @@ void MoeOperands::experts(const CudaSwiGLUExperts& w, const RoutedSwiGLUProfile&
                 require(operand::aligned(view.expert_indices, 4), "MoE: invalid expert index map");
                 read(view.expert_indices, std::size_t(p.experts) * 4);
             }
+        } else if (mapped_nvfp4) {
+            require(count <= std::uint32_t(p.experts) &&
+                        (view.expert_indices || count == std::uint32_t(p.experts)),
+                    "MoE: invalid NVFP4 expert addressing");
+            if (view.expert_indices) {
+                require(operand::aligned(view.expert_indices, 4), "MoE: invalid expert index map");
+                read(view.expert_indices, std::size_t(p.experts) * 4);
+            }
         }
         if (type == QType::NVFP4) {
             require(operand::aligned(view.matrix_scales, alignof(float)) &&
                         view.matrix_scale_stride <=
-                            (SIZE_MAX / sizeof(float) - 1) / (p.experts - 1),
+                            (SIZE_MAX / sizeof(float) - 1) / std::max(1U, count - 1),
                     "MoE: invalid NVFP4 matrix divisors");
             read(view.matrix_scales,
-                 ((p.experts - 1) * view.matrix_scale_stride + 1) * sizeof(float));
+                 ((count - 1) * view.matrix_scale_stride + 1) * sizeof(float));
         } else {
             require(!view.matrix_scales && view.matrix_scale_stride == 0,
                     "MoE: this weight format has no matrix divisors");
@@ -450,6 +501,13 @@ void MoeOperands::experts(const CudaSwiGLUExperts& w, const RoutedSwiGLUProfile&
 
 void MoeOperands::matrix(const Weight& w, int rows, int columns, QType type) {
     operand::device(w.device, device_, op_, "shared weight");
+    if (type == QType::FP8_E4M3FN_ROW_BF16 || type == QType::FP8_E4M3FN_ROW_FP32) {
+        require(w.n == rows && w.k == columns, "MoE: shared matrix shape differs");
+        const auto geometry = common::validate_fp8_weight(w, op_);
+        read(w.qdata, geometry.code_plane_bytes);
+        read(w.scales, geometry.scale_plane_bytes);
+        return;
+    }
     if (type == QType::MXFP8 || type == QType::FP8_E4M3FN_BLOCK128X128_FP32) {
         require(w.n == rows && w.k == columns, "MoE: shared matrix shape differs");
         const auto geometry = type == QType::MXFP8 ? common::validate_mxfp8_weight(w, op_)

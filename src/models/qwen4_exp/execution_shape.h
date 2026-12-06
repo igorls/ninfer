@@ -18,9 +18,11 @@ struct ExecutionShape {
     SpeculativeLengthPolicy length_policy = SpeculativeLengthPolicy::Adaptive;
     LinearStateDType linear_state_dtype   = LinearStateDType::Float32;
     std::uint32_t lookup_min_match        = 0;
+    SpeculativeBackend speculative_backend = SpeculativeBackend::None;
 
     [[nodiscard]] std::vector<std::uint32_t> mtp_verify_widths() const {
-        if (lookup_min_match && draft_tokens > kLookupNeuralDepth)
+        if (speculative_backend == SpeculativeBackend::Mtp && lookup_min_match &&
+            draft_tokens > kLookupNeuralDepth)
             return {kLookupNeuralDepth + 1, draft_tokens + 1};
         return {};
     }

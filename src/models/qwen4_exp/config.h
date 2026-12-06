@@ -2,6 +2,7 @@
 
 #include "models/common/qwen/vision/parameters.h"
 #include "models/load_options.h"
+#include "models/qwen4_exp/dflash2/config.h"
 
 #include <array>
 #include <limits>
@@ -107,6 +108,7 @@ struct Config {
     TextConfig text;
     std::optional<qwen::VisionConfig> vision;
     bool mtp = false;
+    std::optional<dflash2::DrafterConfig> dflash2;
 };
 
 [[nodiscard]] Config parse_config(const artifact::Directory&, const LoadOptions&);

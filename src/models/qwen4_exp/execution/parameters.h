@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen4_exp/execution/profile.h"
+#include "models/qwen4_exp/dflash2/drafter.h"
 #include "models/qwen4_exp/model.h"
 #include "models/common/moe/execution.h"
 #include "ninfer/ops/gated_residual.h"
@@ -8,16 +9,18 @@
 #include "ninfer/ops/ple.h"
 
 namespace ninfer::models::qwen4_exp::execution {
-using LinearParameters = ops::SingleProjectionWeight;
+using LinearParameters  = ops::SingleProjectionWeight;
+using HcMixWeights      = std::variant<ops::HcBf16MixWeights, ops::HcFp8MixWeights>;
+using HcFinalMixWeights = std::variant<ops::HcBf16FinalMixWeights, ops::HcFp8FinalMixWeights>;
 
 struct HcParameters {
     Tensor norm;
-    ops::HcBf16MixWeights mix;
+    HcMixWeights mix;
 };
 
 struct FinalHcParameters {
     Tensor norm;
-    ops::HcBf16FinalMixWeights mix;
+    HcFinalMixWeights mix;
 };
 
 struct GdnParameters {
@@ -44,7 +47,7 @@ struct QsaHistoryParameters {
 };
 
 struct MtpHistoryParameters {
-    ops::HcBf16FinalMixWeights mix;
+    HcFinalMixWeights mix;
     QsaHistoryParameters attention;
 };
 
@@ -89,6 +92,7 @@ public:
     const std::shared_ptr<const ModelProfile> profile;
     TextParameters text;
     std::optional<MtpParameters> mtp;
+    std::optional<dflash2::Qwen4DFlash2Drafter> dflash2_drafter;
     std::optional<qwen::VisionParameters> vision;
 };
 } // namespace ninfer::models::qwen4_exp::execution

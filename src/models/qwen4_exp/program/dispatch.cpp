@@ -24,9 +24,11 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
     const auto* mtp     = std::get_if<MtpWork>(&f.request.work.operation);
     if (graphs && (mtp || (forward && forward->kind == ForwardKind::Ordinary))) {
         const auto& geometry = mtp ? mtp->speculative : forward->speculative;
-        f.graph_route        = resources.plan.decode_routes->select_route(
-            f.physical, geometry ? SpeculativeBackend::Mtp : SpeculativeBackend::None,
-            geometry ? geometry->mtp_steps : 0);
+        const auto backend   = geometry ? shape.speculative_backend : SpeculativeBackend::None;
+        const auto depth     = geometry ? (geometry->mtp_steps ? geometry->mtp_steps
+                                                               : geometry->head_columns)
+                                        : 0U;
+        f.graph_route = resources.plan.decode_routes->select_route(f.physical, backend, depth);
     }
     resources.select_batch(f.physical.rows);
     f.retirement = f.request.command;
@@ -244,9 +246,17 @@ void RankProgramImpl::finish_result() {
         row.processed = f.verify ? 0 : f.rows[b].ids.size();
         row.drafts    = f.verify ? f.verify->extents[b] : 0;
         if (top1) row.target_top1_probability = top1[b];
+        const auto conf_stride =
+            f.verify ? (buffers.dflash2
+                            ? static_cast<std::size_t>(std::max<std::uint32_t>(1, f.verify->width - 1))
+                            : static_cast<std::size_t>(f.physical.rows))
+                     : std::size_t{0};
         for (std::uint32_t step = 0; step < row.drafts; ++step)
-            row.draft_confidences.push_back(f.target_replay.proposal.lookup ? 1.0F :
-                                             confidence[step * f.physical.rows + b]);
+            row.draft_confidences.push_back(
+                f.target_replay.proposal.lookup
+                    ? 1.0F
+                    : confidence[buffers.dflash2 ? (b * conf_stride + step)
+                                                 : (step * conf_stride + b)]);
         if (sampled && !f.packed) {
             const auto count = counts ? counts[b] : 1;
             if (count < 1 || static_cast<std::uint32_t>(count) > row.drafts + 1)
@@ -287,8 +297,12 @@ void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSe
     auto& f = *compute;
     gpu_timer.resolve();
     const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-    if (f.verify || (parameters.mtp && forward && forward->kind == ForwardKind::Ordinary))
-        commit_mtp(commit);
+    bool gpu_submitted  = false;
+    if (parameters.dflash2_drafter &&
+        (f.verify || (forward && forward->kind == ForwardKind::Ordinary)))
+        gpu_submitted = commit_dflash2(commit);
+    else if (f.verify || (parameters.mtp && forward && forward->kind == ForwardKind::Ordinary))
+        gpu_submitted = commit_mtp(commit);
     else if (const auto* work = std::get_if<ForwardWork>(&f.request.work.operation);
              work && work->sample != SampleKind::None) {
         const auto& io = resources.buffers();
@@ -313,14 +327,20 @@ void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSe
             ops::increment_token_counts_batch(
                 packed_tensor(*io.sampled_ids, {1, batch}), columns,
                 device_tensor(io.batch.count_slots).slice(0, 0, batch), counts, cuda);
+            gpu_submitted = true;
         }
     }
     for (const auto& row : commit.rows)
         f.release_vision |= row.cancelled || row.failed || row.terminal;
-    resources.compute_actions->submit(
-        local_actions(commit.actions, parameters.profile->local.rank));
-    gpu_timer.record_retirement();
-    compute_done.record(cuda.stream());
+    const auto& commit_actions = local_actions(commit.actions, parameters.profile->local.rank);
+    if (!commit_actions.empty()) {
+        resources.compute_actions->submit(commit_actions);
+        gpu_submitted = true;
+    }
+    if (gpu_submitted || shape.gpu_timing) {
+        gpu_timer.record_retirement();
+        compute_done.record(cuda.stream());
+    }
     f.retirement = command;
     f.phase      = ComputePhase::Retiring;
 }
@@ -340,6 +360,8 @@ void RankProgramImpl::discard(runtime::ExecutionTicket ticket, runtime::CommandS
             event);
     });
     auto& f = *compute;
+    for (const auto& row : f.rows)
+        lane_shortlist[row.member.residency.lane.value].valid = false;
     gpu_timer.resolve();
     f.release_vision = true;
     f.retirement     = command;
@@ -422,6 +444,7 @@ void RankProgramImpl::drain() {
     if (resources.experts) attempt([&] { resources.experts->cancel(); });
     if (host_ple) attempt([&] { host_ple->drain(); });
     attempt([&] { resources.synchronize(); });
+    attempt([&] { device.reset_stream_access_policy_window(); });
     compute.reset();
     context.reset();
     events.clear();

@@ -12,10 +12,7 @@ constexpr int kInputRows = 2048;
 using Scale = float;
 using Fp8SplitOutput = LinearBf16SegmentedOutput<4096, 4096, 512, 512>;
 
-using Gemv = Fp8A16GemvSchedule<4, 4, 16, 4, Fp8CodeCache::Default, 1, 1>;
-using Decode = Fp8A16SimtSchedule<4, 4, 16, 4, 4,
-    Fp8SimtActivationAccess::SharedPhase, Fp8CodeCache::Default, 1,
-    Fp8SimtBlockOrder::RowsContiguous, 1>;
+using Gemv       = Fp8A16GemvSchedule<4, 4, 16, 4, Fp8CodeCache::Default, 1, 1>;
 using Tma64x128  = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 1>;
 using Tma192x128 = Fp8A8TmaMmaSchedule<192, 128, 128, 3, 4, 2, 1>;
 using MidBulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
@@ -24,6 +21,14 @@ using Bulk    = Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1>;
 Fp8SplitOutput qsa_output(std::span<const Tensor> out) {
     return {{static_cast<__nv_bfloat16*>(out[0].data), static_cast<__nv_bfloat16*>(out[1].data),
              static_cast<__nv_bfloat16*>(out[2].data), static_cast<__nv_bfloat16*>(out[3].data)}};
+}
+
+template <class Schedule>
+void a16_sliced(const Tensor& x, const Weight& weight, std::span<const Tensor> out,
+                cudaStream_t stream) {
+    static_assert(4096 % Schedule::kBlockRows == 0 && 512 % Schedule::kBlockRows == 0);
+    launch_fp8_a16_sliced_k_mma<Fp8ScheduleInstance<Schedule, kInputRows>>(
+        fp8_a16_operands<Scale>(x, weight), qsa_output(out), LinearIdentityEpilogue{}, stream);
 }
 
 template <class Schedule>
@@ -41,11 +46,12 @@ void launch_a16(const Tensor& x, const Weight& weight, std::span<const Tensor> o
             fp8_a16_operands<Scale>(x, weight), qsa_output(out), LinearIdentityEpilogue{}, stream);
         return;
     }
-    if (tokens <= 48) {
-        launch_fp8_a16_simt<Fp8ScheduleInstance<Decode, kInputRows>>(
-            fp8_a16_operands<Scale>(x, weight), qsa_output(out), LinearIdentityEpilogue{}, stream);
-        return;
-    }
+    // Single-pass Tensor Core sliced-K MMA (576 CTAs across 188-SM PRO 6000 / 170-SM 5090)
+    // eliminates the 2x (M=8) and 6x (M=24) SIMT multi-pass reads while preserving A16 accuracy.
+    if (tokens <= 8) return a16_sliced<Fp8SlicedInstance<8, 4, 2>>(x, weight, out, stream);
+    if (tokens <= 16) return a16_sliced<Fp8SlicedInstance<16, 4, 2>>(x, weight, out, stream);
+    if (tokens <= 32) return a16_sliced<Fp8SlicedInstance<32, 4, 2>>(x, weight, out, stream);
+    if (tokens <= 48) return a16_sliced<Fp8SlicedInstance<48, 4, 2>>(x, weight, out, stream);
     if (tokens <= 64)
         return a16_mma<Fp8A16MmaSchedule<32, 64, 128, 32, 16, 2, 2>>(x, weight, out, stream);
     if (tokens <= 96)
@@ -62,9 +68,18 @@ void launch_a8(const Tensor& x, const Weight& weight, std::span<const Tensor> ou
     kv.scales += 8192;
     const LinearBf16SegmentedOutput<512, 512> kv_output{
         {static_cast<__nv_bfloat16*>(out[2].data), static_cast<__nv_bfloat16*>(out[3].data)}};
-    using KvSchedule = Fp8A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>;
-    launch_fp8_a16_mma<Fp8ScheduleInstance<KvSchedule, kInputRows>>(
-        kv, kv_output, LinearIdentityEpilogue{}, stream);
+    if (x.ne[1] <= 64) {
+        // 64 row tiles x up to 4 token tiles = 256 CTAs (1 wave on 188-SM PRO 6000) vs 16 CTAs.
+        launch_fp8_a16_sliced_k_mma<Fp8ScheduleInstance<Fp8SlicedInstance<16, 4, 2>, kInputRows>>(
+            kv, kv_output, LinearIdentityEpilogue{}, stream);
+    } else if (x.ne[1] <= 128) {
+        launch_fp8_a16_sliced_k_mma<Fp8ScheduleInstance<Fp8SlicedInstance<32, 4, 2>, kInputRows>>(
+            kv, kv_output, LinearIdentityEpilogue{}, stream);
+    } else {
+        using KvSchedule = Fp8A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>;
+        launch_fp8_a16_mma<Fp8ScheduleInstance<KvSchedule, kInputRows>>(
+            kv, kv_output, LinearIdentityEpilogue{}, stream);
+    }
     launch_fp8_a8_quantize(x, weight, workspace, stream);
     const Fp8SplitOutput output = qsa_output(out);
     auto operands               = fp8_a8_operands<Scale>(weight, workspace, x.ne[1]);

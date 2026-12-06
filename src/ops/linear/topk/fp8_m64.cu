@@ -318,30 +318,44 @@ void linear_topk_bf16_launch(const Tensor& hidden, const Weight& head, std::int3
     throw std::invalid_argument("invalid BF16 linear_topk MMA tile");
 }
 
-void linear_topk_fp8_m64_launch(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
-                                const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+template <int Hidden>
+void launch_fp8_m64_for_hidden(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
+                               const LinearTopKWorkspace& workspace, cudaStream_t stream) {
     if (workspace.tile_columns == 96 && workspace.block_k == 64)
-        return launch_tile<96, 64>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<96, 64, false, Hidden>(hidden, head, valid_rows, workspace, stream);
     switch (workspace.tile_columns) {
     case 32:
-        return launch_tile<32, 128>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<32, 128, false, Hidden>(hidden, head, valid_rows, workspace, stream);
     case 40:
-        return launch_tile<40, 128>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<40, 128, false, Hidden>(hidden, head, valid_rows, workspace, stream);
     case 48:
-        return launch_tile<48, 128>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<48, 128, false, Hidden>(hidden, head, valid_rows, workspace, stream);
     case 64:
-        return launch_tile<64, 128>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<64, 128, false, Hidden>(hidden, head, valid_rows, workspace, stream);
     case 80:
-        return launch_tile<80, 128>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<80, 128, false, Hidden>(hidden, head, valid_rows, workspace, stream);
     case 112:
-        return launch_tile<112, 64>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<112, 64, false, Hidden>(hidden, head, valid_rows, workspace, stream);
     case 96:
-        return launch_tile<96, 128>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<96, 128, false, Hidden>(hidden, head, valid_rows, workspace, stream);
     case 120:
-        return launch_tile<120, 64>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<120, 64, false, Hidden>(hidden, head, valid_rows, workspace, stream);
     case 128:
-        return launch_tile<128, 64>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<128, 64, false, Hidden>(hidden, head, valid_rows, workspace, stream);
     }
     throw std::invalid_argument("invalid linear_topk MMA tile");
+}
+
+void linear_topk_fp8_m64_launch(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
+                                const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+    if (head.k == kLinearTopKHidden2048) {
+        return launch_fp8_m64_for_hidden<kLinearTopKHidden2048>(hidden, head, valid_rows, workspace,
+                                                                stream);
+    }
+    if (head.k == kLinearTopKHidden) {
+        return launch_fp8_m64_for_hidden<kLinearTopKHidden>(hidden, head, valid_rows, workspace,
+                                                            stream);
+    }
+    throw std::invalid_argument("invalid FP8 linear_topk hidden dimension");
 }
 } // namespace ninfer::ops::detail

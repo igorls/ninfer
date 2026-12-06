@@ -46,11 +46,35 @@ void TextRun::tap_residual(std::int32_t layer) {
 
 void TextRun::mix(const HcParameters& p) {
     auto input = partitioned_ ? partition_.local(roots_.exchange_input, 1) : roots_.input;
-    ops::hc_mix(roots_.normalized, p.mix, execution_.workspace, input, roots_.injection, cuda_);
+    std::visit(
+        [&](const auto& weights) {
+            ops::hc_mix(roots_.normalized, weights, execution_.workspace, input, roots_.injection,
+                        cuda_);
+        },
+        p.mix);
     if (partitioned_) {
         const auto local = partition_.exchange(roots_.exchange_input, 1);
         execution_.parallel->gather(local, roots_.exchange_input, cuda_);
     }
+}
+
+void TextRun::combine_and_mix(const Tensor& output, const HcParameters& next) {
+    const auto eps = parameters_.profile->config.text.norm_epsilon;
+    if (const auto* fp8 = std::get_if<ops::HcFp8MixWeights>(&next.mix)) {
+        auto input = partitioned_ ? partition_.local(roots_.exchange_input, 1) : roots_.input;
+        ops::hc_combine_norm_mix(roots_.residual, output, roots_.injection, next.norm, eps, *fp8,
+                                 execution_.workspace, roots_.residual, input,
+                                 roots_.next_injection, cuda_);
+        std::swap(roots_.injection, roots_.next_injection);
+        if (partitioned_) {
+            const auto local = partition_.exchange(roots_.exchange_input, 1);
+            execution_.parallel->gather(local, roots_.exchange_input, cuda_);
+        }
+        return;
+    }
+    ops::hc_combine_norm(roots_.residual, output, roots_.injection, next.norm, eps, roots_.residual,
+                         roots_.normalized, cuda_);
+    mix(next);
 }
 
 Tensor TextRun::reduce_output() {
@@ -64,6 +88,8 @@ Tensor TextRun::reduce_output() {
 }
 
 void TextRun::stem(std::optional<models::vision::EmbeddingView> visual) {
+    attention_mixed_      = false;
+    pending_final_output_ = {};
     const auto& p = parameters_.text;
     ops::embedding(batch_.ids.view({batch_.tokens * batch_.batch}), p.embedding, roots_.input,
                    cuda_);
@@ -131,7 +157,14 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
     const auto& config = parameters_.profile->config.text;
     const auto& p      = parameters_.text.layers[i];
     const auto& state  = config.layers[i];
-    mix(p.attention_hc);
+    if (!attention_mixed_)
+        mix(p.attention_hc);
+    else
+        attention_mixed_ = false;
+    if (execution_.dflash2_features.data && parameters_.dflash2_drafter) {
+        parameters_.dflash2_drafter->capture_feature(i, roots_.input, execution_.dflash2_features,
+                                                     cuda_);
+    }
     if (const auto* g = std::get_if<GdnParameters>(&p.mixer)) {
         gdn(roots_.input, parameters_.profile->local.gdn, *g, batch_, execution_.states.gdn(),
             state.state_index, update_, config.norm_epsilon, roots_.output, execution_.workspace,
@@ -142,9 +175,7 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
     if (i == 0 && execution_.first_collective_ready)
         execution_.first_collective_ready->wait(cuda_.stream());
     const auto output = reduce_output();
-    ops::hc_combine_norm(roots_.residual, output, roots_.injection, p.moe_hc.norm,
-                         config.norm_epsilon, roots_.residual, roots_.normalized, cuda_);
-    mix(p.moe_hc);
+    combine_and_mix(output, p.moe_hc);
 }
 
 void TextRun::resident_moe(std::uint32_t i) {
@@ -169,18 +200,34 @@ void TextRun::combine(std::uint32_t i) {
     const auto& config = parameters_.profile->config.text;
     if (i + 1 == config.ple.layer) {
         ops::hc_combine(roots_.residual, output, roots_.injection, roots_.residual, cuda_);
+        attention_mixed_ = false;
+    } else if (i + 1 < config.layers.size()) {
+        const auto& next = parameters_.text.layers[i + 1].attention_hc;
+        if (std::holds_alternative<ops::HcFp8MixWeights>(next.mix)) {
+            combine_and_mix(output, next);
+            attention_mixed_ = true;
+        } else {
+            ops::hc_combine_norm(roots_.residual, output, roots_.injection, next.norm,
+                                 config.norm_epsilon, roots_.residual, roots_.normalized, cuda_);
+            attention_mixed_ = false;
+        }
     } else {
-        const auto& norm = i + 1 < config.layers.size()
-                               ? parameters_.text.layers[i + 1].attention_hc.norm
-                               : parameters_.text.final_hc.norm;
-        ops::hc_combine_norm(roots_.residual, output, roots_.injection, norm, config.norm_epsilon,
-                             roots_.residual, roots_.normalized, cuda_);
+        if (std::holds_alternative<ops::HcFp8FinalMixWeights>(parameters_.text.final_hc.mix) &&
+            execution_.hidden_taps.empty()) {
+            pending_final_output_ = output;
+        } else {
+            ops::hc_combine_norm(roots_.residual, output, roots_.injection,
+                                 parameters_.text.final_hc.norm, config.norm_epsilon,
+                                 roots_.residual, roots_.normalized, cuda_);
+        }
+        attention_mixed_ = false;
     }
     // The PLE layer adds its embedding when it starts, so this is the block's own output.
     tap_residual(static_cast<std::int32_t>(i));
 }
 
 void TextRun::consume_ple(const Tensor& embedding) {
+    attention_mixed_ = false;
     const auto& p    = parameters_.text;
     const auto start = parameters_.profile->config.text.ple.layer;
     ops::PleConvRecordWindowView records;
@@ -194,22 +241,40 @@ void TextRun::consume_ple(const Tensor& embedding) {
         roots_.residual, roots_.normalized, execution_.workspace, cuda_,
         std::get_if<PackedPrefillState>(&update_));
     if (partition_.split()) {
-        roots_.residual   = partition_.local(roots_.residual, 2);
-        roots_.normalized = partition_.local(roots_.normalized, 2);
-        roots_.injection  = partition_.local(roots_.injection, 1);
-        partitioned_      = true;
+        roots_.residual       = partition_.local(roots_.residual, 2);
+        roots_.normalized     = partition_.local(roots_.normalized, 2);
+        roots_.injection      = partition_.local(roots_.injection, 1);
+        roots_.next_injection = partition_.local(roots_.next_injection, 1);
+        partitioned_          = true;
     }
 }
 
 void TextRun::finish(TextOutputs output, Tensor logits) {
     const auto& p = parameters_.text;
-    if (output.conditioning.data)
-        copy_bytes_async({output.conditioning.data, output.conditioning.bytes(), cuda_.device()},
-                         {roots_.residual.data, roots_.residual.bytes(), cuda_.device()}, cuda_);
     auto sample =
         output.sample.view({dimension(parameters_.profile->config.text.hidden), partition_.padded});
     auto local = partitioned_ ? partition_.local(sample, 1) : sample;
-    ops::hc_mix(roots_.normalized, p.final_hc.mix, execution_.workspace, local, cuda_);
+    if (pending_final_output_.data) {
+        ops::hc_combine_norm_mix(roots_.residual, pending_final_output_, roots_.injection,
+                                 p.final_hc.norm, parameters_.profile->config.text.norm_epsilon,
+                                 std::get<ops::HcFp8FinalMixWeights>(p.final_hc.mix),
+                                 execution_.workspace, roots_.residual, local, cuda_);
+        pending_final_output_ = {};
+        if (output.conditioning.data)
+            copy_bytes_async(
+                {output.conditioning.data, output.conditioning.bytes(), cuda_.device()},
+                {roots_.residual.data, roots_.residual.bytes(), cuda_.device()}, cuda_);
+    } else {
+        if (output.conditioning.data)
+            copy_bytes_async(
+                {output.conditioning.data, output.conditioning.bytes(), cuda_.device()},
+                {roots_.residual.data, roots_.residual.bytes(), cuda_.device()}, cuda_);
+        std::visit(
+            [&](const auto& weights) {
+                ops::hc_mix(roots_.normalized, weights, execution_.workspace, local, cuda_);
+            },
+            p.final_hc.mix);
+    }
     if (partitioned_) {
         partition_.clear_padding(sample, 1, cuda_);
         execution_.parallel->gather(partition_.exchange(sample, 1), sample, cuda_);

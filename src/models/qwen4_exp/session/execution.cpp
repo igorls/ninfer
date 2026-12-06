@@ -218,7 +218,8 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
     bool prepared = false;
     try {
         tx.members.assign(members.begin(), members.end());
-        const auto& options = p.definition->options();
+        const auto& options   = p.definition->options();
+        const bool spec_active = options.mtp() || options.dflash2();
         const bool adaptive_length =
             p.shape.draft_tokens && selection.uses_adaptive_length(p.shape.length_policy);
         const bool measure_cost =
@@ -240,7 +241,7 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                 s.membership_mark == mark)
                 throw std::logic_error("decode row is not executable");
             s.membership_mark = mark;
-            const auto hard   = options.mtp() && f
+            const auto hard   = spec_active && f
                                     ? std::min({p.shape.draft_tokens, selection.draft_budget(b),
                                                 p.shape.max_context - f - 1})
                                     : 0U;
@@ -250,38 +251,64 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
             if (hard) {
                 growth[b].text.emplace(p.directory.pool(0).histories(), s.histories[0].handle(), f,
                                        f + 1);
-                growth[b].backend.emplace(p.directory.pool(1).histories(), s.histories[1].handle(),
-                                          *s.continuation.metadata.mtp_frontier,
-                                          mtp_history_frontier(f + 1));
+                if (options.mtp()) {
+                    growth[b].backend.emplace(p.directory.pool(1).histories(),
+                                              s.histories[1].handle(),
+                                              *s.continuation.metadata.mtp_frontier,
+                                              mtp_history_frontier(f + 1));
+                }
             }
         }
         grant_windows(p.directory, growth, limits);
         std::vector<speculative::LookupDrafts> candidates;
         if (p.shape.lookup_min_match && !selection.budgets.empty() &&
             std::ranges::any_of(limits, &speculative::RoundMember::granted_limit)) {
-            bool all_matched = true;
-            candidates.resize(members.size());
-            for (std::size_t b = 0; b < members.size(); ++b) {
-                auto& s          = p.sequence(members[b]);
-                const auto depth = limits[b].granted_limit;
-                if (!depth) continue;
-                if (!s.lookup) s.lookup.emplace(p.shape.lookup_min_match, p.shape.max_context);
-                s.lookup->sync(s.ledger.view());
-                auto& candidate     = candidates[b];
-                candidate.count     = depth;
-                const auto proposed = std::span(candidate.tokens).first(depth);
-                if (!s.lookup->propose(proposed) || std::ranges::any_of(proposed, [&](TokenId id) {
-                        return static_cast<std::uint32_t>(id) >=
-                               p.definition->resources().text.public_token_count;
-                    })) {
-                    all_matched = false;
-                    break;
+            if (options.dflash2()) {
+                // DFlash2 runs hybrid GPU merge_lookup_proposals inside the same draft graph:
+                // collect per-row prompt-copy hits without clamping neural depth or skipping neural draft.
+                candidates.resize(members.size());
+                for (std::size_t b = 0; b < members.size(); ++b) {
+                    auto& s          = p.sequence(members[b]);
+                    const auto depth = limits[b].granted_limit;
+                    if (!depth) continue;
+                    if (!s.lookup) s.lookup.emplace(p.shape.lookup_min_match, p.shape.max_context);
+                    s.lookup->sync(s.ledger.view());
+                    auto& candidate     = candidates[b];
+                    const auto proposed = std::span(candidate.tokens).first(depth);
+                    if (s.lookup->propose(proposed) &&
+                        !std::ranges::any_of(proposed, [&](TokenId id) {
+                            return static_cast<std::uint32_t>(id) >=
+                                   p.definition->resources().text.public_token_count;
+                        })) {
+                        candidate.count = depth;
+                    }
                 }
+            } else {
+                bool all_matched = true;
+                candidates.resize(members.size());
+                for (std::size_t b = 0; b < members.size(); ++b) {
+                    auto& s          = p.sequence(members[b]);
+                    const auto depth = limits[b].granted_limit;
+                    if (!depth) continue;
+                    if (!s.lookup) s.lookup.emplace(p.shape.lookup_min_match, p.shape.max_context);
+                    s.lookup->sync(s.ledger.view());
+                    auto& candidate     = candidates[b];
+                    candidate.count     = depth;
+                    const auto proposed = std::span(candidate.tokens).first(depth);
+                    if (!s.lookup->propose(proposed) ||
+                        std::ranges::any_of(proposed, [&](TokenId id) {
+                            return static_cast<std::uint32_t>(id) >=
+                                   p.definition->resources().text.public_token_count;
+                        })) {
+                        all_matched = false;
+                        break;
+                    }
+                }
+                tx.used_lookup = all_matched;
+                if (!all_matched)
+                    for (auto& limit : limits)
+                        limit.granted_limit = std::min(limit.granted_limit, kLookupNeuralDepth);
             }
-            tx.used_lookup = all_matched;
-            if (!all_matched)
-                for (auto& limit : limits)
-                    limit.granted_limit = std::min(limit.granted_limit, kLookupNeuralDepth);
         }
         for (std::size_t b = 0; b < adaptive.size(); ++b) adaptive[b].member = limits[b];
         const auto n     = static_cast<std::uint32_t>(members.size());
@@ -292,7 +319,7 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         tx.round = selection.select(policy, shape, path, p.plan.decode_routes.get(), p.cost_model,
                                     limits, adaptive, p.shape.max_context);
         if (!tx.round) return {};
-        if (p.definition->options().mtp()) {
+        if (spec_active) {
             tx.could_speculate.reserve(limits.size());
             for (const auto& row : limits) tx.could_speculate.push_back(row.granted_limit > 0);
         }
@@ -313,22 +340,48 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         }
         Work work;
         auto geometry =
-            options.mtp()
+            spec_active
                 ? std::make_shared<const SpeculativeExecutionGeometry>(tx.round->geometry(path))
                 : nullptr;
-        if (tx.round->route().mtp_steps) {
+        std::vector<std::pair<SequenceHandle, std::uint32_t>> synced_shortlists;
+        if (tx.round->route().mtp_steps || tx.round->route().head_columns) {
             tx.kind = Kind::Mtp;
             MtpWork mtp{tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
-            if (tx.used_lookup) {
+            if (options.dflash2()) {
+                if (!candidates.empty() &&
+                    std::ranges::any_of(candidates, [](const auto& c) { return c.count > 0; })) {
+                    const auto k = p.shape.draft_tokens;
+                    mtp.lookup_drafts.assign(members.size() * k, -1);
+                    tx.row_lookup_lengths.assign(members.size(), 0);
+                    for (std::size_t b = 0; b < members.size(); ++b) {
+                        const auto hit = std::min(candidates[b].count, extents[b]);
+                        tx.row_lookup_lengths[b] = hit;
+                        std::copy_n(candidates[b].tokens.begin(), hit,
+                                    mtp.lookup_drafts.begin() + b * k);
+                    }
+                }
+            } else if (tx.used_lookup) {
                 for (std::size_t b = 0; b < members.size(); ++b)
                     mtp.lookup_drafts.insert(mtp.lookup_drafts.end(), candidates[b].tokens.begin(),
                                              candidates[b].tokens.begin() + extents[b]);
             } else if (p.definition->weights().mtp->runtime_shortlist) {
+                constexpr TokenId kShortlistReuseDevice = -1;
                 for (auto member : members) {
-                    auto& s = p.sequence(member);
-                    s.proposal_history.update(s.ledger,
-                                              p.definition->resources().text.public_token_count);
-                    mtp.shortlist_tails.push_back(s.proposal_history.ids);
+                    auto& s             = p.sequence(member);
+                    const auto expected = s.continuation.metadata.main_frontier + 1;
+                    const bool can_reuse =
+                        s.shortlist_synced_generation != 0 &&
+                        s.shortlist_synced_generation == s.binding_generation &&
+                        s.shortlist_synced_lane == s.lane &&
+                        s.shortlist_synced_frontier == expected;
+                    if (can_reuse) {
+                        mtp.shortlist_tails.push_back({kShortlistReuseDevice});
+                    } else {
+                        s.proposal_history.update(
+                            s.ledger, p.definition->resources().text.public_token_count);
+                        mtp.shortlist_tails.push_back(s.proposal_history.ids);
+                        synced_shortlists.emplace_back(member, expected);
+                    }
                 }
             }
             work.operation = std::move(mtp);
@@ -340,6 +393,12 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         }
         p.compute = std::move(pending);
         submit(p, std::move(*reservation), std::move(work));
+        for (const auto& [member, expected] : synced_shortlists) {
+            auto& s                       = p.sequence(member);
+            s.shortlist_synced_frontier   = expected;
+            s.shortlist_synced_lane       = s.lane;
+            s.shortlist_synced_generation = s.binding_generation;
+        }
         return tx.ticket;
     } catch (const std::exception& error) {
         if (prepared) p.executor->fail(error.what());

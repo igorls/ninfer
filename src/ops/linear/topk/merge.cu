@@ -2,6 +2,7 @@
 #include "ops/linear/topk/keys/dispatch.h"
 
 #include "core/device.h"
+#include "core/pdl.cuh"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/linear/topk/linear_topk_workspace.h"
 
@@ -33,6 +34,7 @@ __global__ __launch_bounds__(kMergeThreads, 2) void linear_topk_reduce_kernel(
 
     __shared__ typename MergeSort::TempStorage sort_storage;
     std::uint64_t keys[kMergeItemsPerThread];
+    pdl::wait_for_dependencies();
 
 #pragma unroll
     for (int item = 0; item < kMergeItemsPerThread; ++item) {
@@ -53,6 +55,7 @@ __global__ __launch_bounds__(kMergeThreads, 2) void linear_topk_reduce_kernel(
             output_keys[partial_offset(column, output_group, rank, output_groups)] = keys[item];
         }
     }
+    if (tid == 0) pdl::trigger_dependents();
 }
 
 // One CTA per column merges at most kLinearTopKMergeFanIn sorted lists and publishes the result.
@@ -68,6 +71,7 @@ __global__ __launch_bounds__(kMergeThreads, 2) void linear_topk_final_kernel(
 
     __shared__ typename MergeSort::TempStorage sort_storage;
     std::uint64_t keys[kMergeItemsPerThread];
+    pdl::wait_for_dependencies();
 
 #pragma unroll
     for (int item = 0; item < kMergeItemsPerThread; ++item) {
@@ -113,28 +117,28 @@ void launch_merge(const LinearTopKWorkspace& workspace, int* ids, float* scores,
     if (workspace.producer_groups > kLinearTopKMergeFanIn) {
         const dim3 first_grid(static_cast<unsigned>(workspace.merge_groups),
                               static_cast<unsigned>(workspace.columns), 1U);
-        linear_topk_reduce_kernel<<<first_grid, kMergeThreads, 0, stream>>>(
+        CUDA_CHECK(pdl::launch_dependent(
+            {first_grid, dim3(kMergeThreads), 0, stream}, linear_topk_reduce_kernel,
             static_cast<const std::uint64_t*>(workspace.partial_keys.data),
             static_cast<std::uint64_t*>(workspace.group_keys.data), workspace.producer_groups,
-            workspace.merge_groups);
-        CUDA_CHECK(cudaGetLastError());
+            workspace.merge_groups));
         final_input  = static_cast<const std::uint64_t*>(workspace.group_keys.data);
         final_groups = workspace.merge_groups;
         if (workspace.secondary_groups != 0) {
             const dim3 second_grid(static_cast<unsigned>(workspace.secondary_groups),
                                    static_cast<unsigned>(workspace.columns), 1U);
-            linear_topk_reduce_kernel<<<second_grid, kMergeThreads, 0, stream>>>(
+            CUDA_CHECK(pdl::launch_dependent(
+                {second_grid, dim3(kMergeThreads), 0, stream}, linear_topk_reduce_kernel,
                 static_cast<const std::uint64_t*>(workspace.group_keys.data),
                 static_cast<std::uint64_t*>(workspace.secondary_keys.data),
-                workspace.merge_groups, workspace.secondary_groups);
-            CUDA_CHECK(cudaGetLastError());
+                workspace.merge_groups, workspace.secondary_groups));
             final_input  = static_cast<const std::uint64_t*>(workspace.secondary_keys.data);
             final_groups = workspace.secondary_groups;
         }
     }
-    linear_topk_final_kernel<KeysOnly><<<static_cast<unsigned>(workspace.columns), kMergeThreads,
-                                         0, stream>>>(final_input, final_groups, ids, scores, keys);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl::launch_dependent(
+        {dim3(static_cast<unsigned>(workspace.columns)), dim3(kMergeThreads), 0, stream},
+        linear_topk_final_kernel<KeysOnly>, final_input, final_groups, ids, scores, keys));
 }
 
 void linear_topk_zero_keys_launch(Tensor& keys, cudaStream_t stream) {

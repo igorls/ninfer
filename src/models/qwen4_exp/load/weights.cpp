@@ -27,6 +27,16 @@ WeightId floating_control(Bindings& b, const std::string& name, std::uint64_t si
     return id;
 }
 
+WeightId embedding_table(Bindings& b, const std::string& name, const TextConfig& c) {
+    auto id = b.parameter(name, {c.vocabulary, c.hidden}, {});
+    for (const auto& part : b.at(id).reference.binding.parts) {
+        const auto format = b.binder.reader().geometry(part.object).format;
+        if (format != QType::BF16 && format != QType::FP8_E4M3FN_ROW_BF16)
+            throw artifact::ArtifactError(name + ": embedding requires BF16 or FP8_E4M3FN_ROW_BF16");
+    }
+    return id;
+}
+
 GdnWeights gdn(Bindings& b, const TextConfig& c, const std::string& p) {
     const auto& g     = c.gdn;
     const auto prefix = p + "gdn/", input = p + "attention_input";
@@ -96,8 +106,8 @@ BlockWeights block(Bindings& b, const TextConfig& c, const std::string& p, Mixer
 
 TextWeights bind_text(Bindings& b, const TextConfig& c) {
     TextWeights out;
-    out.embedding = b.parameter("text/token_embedding", {c.vocabulary, c.hidden}, {}, QType::BF16);
-    out.head     = b.parameter("text/output_head", {c.vocabulary, c.hidden}, {"text/final_hidden"});
+    out.embedding = embedding_table(b, "text/token_embedding", c);
+    out.head      = b.parameter("text/output_head", {c.vocabulary, c.hidden}, {"text/final_hidden"});
     out.final_hc = hc(b, c, "text/final_hc/", true);
     for (std::size_t l = 0; l < c.layers.size(); ++l)
         out.layers.push_back(
@@ -115,7 +125,7 @@ TextWeights bind_text(Bindings& b, const TextConfig& c) {
 MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const TextWeights& main,
                     ProposalHead proposal_head) {
     MtpWeights out;
-    out.embedding = b.parameter("mtp/token_embedding", {c.vocabulary, c.hidden}, {}, QType::BF16);
+    out.embedding = embedding_table(b, "mtp/token_embedding", c);
     const auto shared = [&](const artifact::ParameterReference& parameter, WeightId target_id) {
         const auto& a      = parameter.binding.parts;
         const auto& target = b.at(target_id).reference.binding.parts;
@@ -135,15 +145,23 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const TextWeights& main,
     case ProposalHead::Optimized: {
         const auto& proposal = b.binder.reader().directory().component("text").proposal;
         if (!proposal) {
-            // Published artifacts have the dense head only. Score a runtime 32,768-id shortlist
-            // over that head; verification still uses the full vocabulary.
+            // Published BF16 and row-scaled FP8 artifacts score a runtime 32,768-id shortlist
+            // directly over the dense 2048-wide head; verification still uses the full vocabulary.
             if (c.vocabulary != 248320 || c.hidden != 2048)
                 throw artifact::ArtifactError(
                     "Qwen4Exp runtime shortlist requires the 2048-wide dense head");
-            out.runtime_shortlist = true;
-            out.proposal_rows     = shortlist::rows;
-            out.head              = b.parameter("mtp/output_head", {c.vocabulary, c.hidden},
-                                                {"mtp/final_hidden"}, QType::BF16);
+            const auto head_format =
+                b.binder.reader().geometry(b.at(main.head).reference.binding.parts.front().object).format;
+            if (head_format == QType::BF16 || head_format == QType::FP8_E4M3FN_ROW_BF16 ||
+                head_format == QType::FP8_E4M3FN_ROW_FP32) {
+                out.runtime_shortlist = true;
+                out.proposal_rows     = shortlist::rows;
+                out.head              = b.parameter("mtp/output_head", {c.vocabulary, c.hidden},
+                                                    {"mtp/final_hidden"});
+            } else {
+                throw artifact::ArtifactError(
+                    "Qwen4Exp optimized proposal requires a BF16 or row-scaled FP8 dense head");
+            }
             break;
         }
         const auto rows = proposal->indexed ? proposal->rows : std::uint64_t(c.vocabulary);

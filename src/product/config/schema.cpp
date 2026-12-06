@@ -69,7 +69,9 @@ constexpr FieldSpec kFields[] = {
     {Field::SpecBackend, "speculative.backend", "--spec", "", "none|mtp|dflash|dflash2|dspark",
      "Speculative backend; none resets drafts, proposal head, and length policy."},
     {Field::DraftTokens, "speculative.draft_tokens", "--draft-tokens", "", "N",
-     "MTP: 1..5 (Qwen4Exp: 1..7); DFlash/DFlash2: 1..15; DSpark: 1..7 (default 7); none: 0."},
+     "MTP: 1..5 (Qwen4Exp: 1..7); DFlash/DFlash2: 1..15 (default 7 for DFlash2); DSpark: 1..7 (default 7); none: 0."},
+    {Field::DraftModel, "speculative.draft_model", "--draft-model", "", "FILE",
+     "Companion draft model artifact (.ninfer) for external speculative drafters (e.g. DFlash2)."},
     {Field::ProposalHead, "speculative.proposal_head", "--proposal-head", "", "full|optimized",
      "Proposal head representation."},
     {Field::SpecLengthPolicy, "speculative.length_policy", "--spec-length-policy", "",
@@ -469,6 +471,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
         return text(value, true);
     case Field::ChatTemplate:
     case Field::CostPresets:
+    case Field::DraftModel:
     case Field::ApiKey:
     case Field::ModelId:
     case Field::RequestJsonl:

@@ -30,6 +30,7 @@ public:
     void end(cudaStream_t);
     void capture(cudaStream_t, const std::function<void()>&);
     void set_enabled(const DecodeGraphExecutable&, bool);
+    void reset_enabled_cache() noexcept { enabled_ = true; }
 
 private:
     struct CooperativeKernel {
@@ -61,8 +62,41 @@ private:
     friend class DecodeGraphCapture;
     friend class DecodeGraphExecutable;
     friend class DecodeGraphKernelPatch;
+    friend class DecodeGraphAccessPolicyGroup;
     cudaGraph_t graph_ = nullptr;
 };
+
+// Records kernel nodes inside one parent capture whose L2 accessPolicyWindow may be
+// updated together when the active recurrent state address changes.
+class DecodeGraphAccessPolicyGroup {
+public:
+    DecodeGraphAccessPolicyGroup()                                               = default;
+    DecodeGraphAccessPolicyGroup(const DecodeGraphAccessPolicyGroup&)            = delete;
+    DecodeGraphAccessPolicyGroup& operator=(const DecodeGraphAccessPolicyGroup&) = delete;
+    DecodeGraphAccessPolicyGroup(DecodeGraphAccessPolicyGroup&&) noexcept        = default;
+    DecodeGraphAccessPolicyGroup& operator=(DecodeGraphAccessPolicyGroup&&) noexcept = default;
+
+    void capture(cudaStream_t, const std::function<void()>&);
+    // Returns true if the executable was updated in place (caller must re-apply patched sites/sections).
+    [[nodiscard]] bool apply(const DecodeGraphDefinition&, DecodeGraphExecutable&,
+                             const cudaAccessPolicyWindow&);
+    [[nodiscard]] bool empty() const noexcept { return nodes_.empty(); }
+
+private:
+    std::vector<cudaGraphNode_t> nodes_;
+    cudaAccessPolicyWindow installed_{
+        nullptr, 0, 0.0F, cudaAccessPropertyNormal, cudaAccessPropertyNormal};
+    bool update_supported_ = true;
+};
+
+// Create a cudaGraphCondTypeIf handle on the graph currently being captured on `stream`.
+[[nodiscard]] cudaGraphConditionalHandle
+create_graph_conditional_handle(cudaStream_t stream, unsigned int default_value = 0);
+
+// Append a cudaGraphCondTypeIf node to the active parent capture on `stream`. Its body is
+// captured into the conditional node's child graph when the enclosing DecodeGraphCapture finishes.
+void append_graph_conditional_if(cudaStream_t stream, cudaGraphConditionalHandle handle,
+                                 std::function<void()> body);
 
 // Owns the captured nodes that back the parameter arrays.
 class DecodeGraphKernelPatch {
@@ -116,7 +150,16 @@ public:
     [[nodiscard]] DecodeGraphDefinition finish();
 
 private:
+    friend void append_graph_conditional_if(cudaStream_t, cudaGraphConditionalHandle,
+                                            std::function<void()>);
+    struct PendingConditional {
+        cudaGraph_t body_graph;
+        std::function<void()> body;
+    };
+
     cudaStream_t stream_;
+    DecodeGraphCapture* previous_ = nullptr;
+    std::vector<PendingConditional> pending_conditionals_;
 };
 
 class DecodeGraphExecutable {
@@ -131,6 +174,7 @@ public:
 
     void instantiate(const DecodeGraphDefinition& definition);
     void update(const DecodeGraphDefinition& definition);
+    [[nodiscard]] bool try_update(const DecodeGraphDefinition& definition);
     void update_child(DecodeGraphChild child, const DecodeGraphDefinition& definition);
     void update_slice(const DecodeGraphKernelSlice&, const DecodeGraphKernelPatch&);
     void upload(cudaStream_t stream);

@@ -37,6 +37,8 @@ struct TextExecution {
     const CudaCompletionEvent* first_collective_ready = nullptr;
     // Borrowed for the run; only an unpartitioned single-sequence window may carry taps.
     std::span<const HiddenTap> hidden_taps = {};
+    // Optional DFlash2 concatenated target-feature buffer [num_taps * hidden, tokens * batch].
+    Tensor dflash2_features = {};
 };
 
 // Activations stay live across the Host PLE handoff. All borrowed views follow the Program's
@@ -61,6 +63,7 @@ public:
 
 private:
     void mix(const HcParameters&);
+    void combine_and_mix(const Tensor& output, const HcParameters& next);
     void tap_residual(std::int32_t layer);
     [[nodiscard]] Tensor reduce_output();
     const Parameters& parameters_;
@@ -73,8 +76,10 @@ private:
     workspace::Roots roots_;
     std::uint32_t layer_ = 0;
     std::optional<moe::Schedule::Activity> expert_activity_;
-    bool waiting_moe_ = false;
-    bool partitioned_ = false;
+    bool waiting_moe_     = false;
+    bool partitioned_     = false;
+    bool attention_mixed_ = false;
+    Tensor pending_final_output_;
 };
 
 void project_head(const Tensor& sample, const LinearParameters&, Tensor& logits, MemoryArena&,

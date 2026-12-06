@@ -12,7 +12,8 @@ namespace ninfer::ops {
 
 /**
  * Returns the caller-owned transient capacity required by linear_indexed_gather.
- * The registered profile is contiguous BF16 `[N,2048]` and needs no transient storage.
+ * Registered profiles are contiguous BF16 and row-scaled FP8 (`FP8_E4M3FN_ROW_BF16`,
+ * `FP8_E4M3FN_ROW_FP32`) `[N,2048]` and need no transient storage.
  */
 [[nodiscard]] std::size_t linear_indexed_gather_workspace_capacity_bytes(QType qtype,
                                                                          std::int32_t head_rows,
@@ -21,9 +22,9 @@ namespace ninfer::ops {
                                                                          std::int32_t tokens);
 
 /**
- * @brief Gathers candidate rows of a BF16 head and dots each with every hidden column.
+ * @brief Gathers candidate rows of a BF16 or row-scaled FP8 head and dots each with every hidden column.
  *
- * @details `hidden` is contiguous BF16 `[2048,T]`. `head` is contiguous BF16 `[N,2048]`.
+ * @details `hidden` is contiguous BF16 `[2048,T]`. `head` is contiguous BF16 or row-scaled FP8 `[N,2048]`.
  * `candidate_ids` is contiguous I32, either `[C]` shared by every column or `[C,T]` with one
  * row list per column. `logits` is contiguous FP32 `[C,T]`. Dimension zero is stored fastest.
  * For candidate `c`, column `t`, and in-range id `v`, the ideal logit is
@@ -68,5 +69,16 @@ void linear_indexed_gather_confidence(const Tensor& logits, const Tensor& candid
                                       const Tensor& top_ids, const Tensor& top_scores,
                                       const Tensor* valid, Tensor& draft_ids, Tensor& confidences,
                                       CudaExecutionView execution);
+
+/**
+ * Fused single-pass greedy top-1 and shortlist probability reduction.
+ * Computes the winning candidate id (highest logit, ties prefer lower id) and its softmax
+ * probability over all non-negative candidate ids without workspace or top-16 sorting.
+ * `valid` is optional contiguous I32 `[T]`; a zero lane writes id 0 and confidence 0.
+ * Graph-capturable and allocates nothing.
+ */
+void linear_indexed_gather_greedy(const Tensor& logits, const Tensor& candidate_ids,
+                                  const Tensor* valid, Tensor& draft_ids, Tensor& confidences,
+                                  CudaExecutionView execution);
 
 } // namespace ninfer::ops

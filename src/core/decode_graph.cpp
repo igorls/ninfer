@@ -122,6 +122,14 @@ std::vector<cudaGraphNode_t> kernel_chain(cudaGraphNode_t root, std::size_t size
     return nodes;
 }
 
+thread_local DecodeGraphCapture* tls_active_capture = nullptr;
+
+bool same_access_policy(const cudaAccessPolicyWindow& a,
+                        const cudaAccessPolicyWindow& b) noexcept {
+    return a.base_ptr == b.base_ptr && a.num_bytes == b.num_bytes && a.hitRatio == b.hitRatio &&
+           a.hitProp == b.hitProp && a.missProp == b.missProp;
+}
+
 } // namespace
 
 void DecodeGraphSection::begin(cudaStream_t stream) {
@@ -203,21 +211,139 @@ DecodeGraphChild DecodeGraphDefinition::append_to(cudaStream_t stream) const {
     return child;
 }
 
+void DecodeGraphAccessPolicyGroup::capture(cudaStream_t stream, const std::function<void()>& body) {
+    const auto graph = active_capture(stream);
+    auto before      = captured_nodes(graph);
+    body();
+    auto added = added_nodes(graph, std::move(before));
+    for (const auto node : added) {
+        cudaGraphNodeType type;
+        check_graph(cudaGraphNodeGetType(node, &type), "cudaGraphNodeGetType");
+        if (type == cudaGraphNodeTypeKernel) nodes_.push_back(node);
+    }
+}
+
+bool DecodeGraphAccessPolicyGroup::apply(const DecodeGraphDefinition& definition,
+                                         DecodeGraphExecutable& executable,
+                                         const cudaAccessPolicyWindow& window) {
+    if (nodes_.empty() || !update_supported_ || !definition.ready() || !executable.ready())
+        return false;
+    if (same_access_policy(window, installed_)) return false;
+    cudaKernelNodeAttrValue attr{};
+    attr.accessPolicyWindow = window;
+    for (const auto node : nodes_) {
+        const auto err =
+            cudaGraphKernelNodeSetAttribute(node, cudaKernelNodeAttributeAccessPolicyWindow, &attr);
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            update_supported_ = false;
+            return false;
+        }
+    }
+    if (!executable.try_update(definition)) {
+        // Restore prior attribute on the definition so future updates remain consistent.
+        cudaKernelNodeAttrValue restore{};
+        restore.accessPolicyWindow = installed_;
+        for (const auto node : nodes_) {
+            (void)cudaGraphKernelNodeSetAttribute(node, cudaKernelNodeAttributeAccessPolicyWindow,
+                                                  &restore);
+        }
+        update_supported_ = false;
+        return false;
+    }
+    installed_ = window;
+    return true;
+}
+
+cudaGraphConditionalHandle create_graph_conditional_handle(cudaStream_t stream,
+                                                           unsigned int default_value) {
+    const auto parent                 = active_capture(stream);
+    cudaGraphConditionalHandle handle = {};
+    check_graph(cudaGraphConditionalHandleCreate(&handle, parent, default_value,
+                                                 cudaGraphCondAssignDefault),
+                "cudaGraphConditionalHandleCreate");
+    return handle;
+}
+
+void append_graph_conditional_if(cudaStream_t stream, cudaGraphConditionalHandle handle,
+                                 std::function<void()> body) {
+    if (!tls_active_capture || tls_active_capture->stream_ != stream)
+        throw std::logic_error(
+            "appending a conditional graph node requires an enclosing DecodeGraphCapture");
+    cudaStreamCaptureStatus status;
+    cudaGraph_t parent                  = nullptr;
+    const cudaGraphNode_t* dependencies = nullptr;
+    std::size_t count                   = 0;
+    check_graph(
+        cudaStreamGetCaptureInfo(stream, &status, nullptr, &parent, &dependencies, nullptr, &count),
+        "cudaStreamGetCaptureInfo");
+    if (status != cudaStreamCaptureStatusActive || !parent)
+        throw std::logic_error("conditional graph node requires an active capture");
+    cudaGraphNodeParams params{};
+    params.type               = cudaGraphNodeTypeConditional;
+    params.conditional.handle = handle;
+    params.conditional.type   = cudaGraphCondTypeIf;
+    params.conditional.size   = 1;
+    cudaGraphNode_t node      = nullptr;
+    check_graph(cudaGraphAddNode(&node, parent, dependencies, nullptr, count, &params),
+                "cudaGraphAddNode(conditional)");
+    check_graph(cudaStreamUpdateCaptureDependencies(stream, &node, nullptr, 1,
+                                                    cudaStreamSetCaptureDependencies),
+                "cudaStreamUpdateCaptureDependencies");
+    tls_active_capture->pending_conditionals_.push_back(
+        {params.conditional.phGraph_out[0], std::move(body)});
+}
+
 DecodeGraphCapture::DecodeGraphCapture(cudaStream_t stream) : stream_(stream) {
     check_graph(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal),
                 "cudaStreamBeginCapture");
+    previous_          = tls_active_capture;
+    tls_active_capture = this;
 }
 
 DecodeGraphCapture::~DecodeGraphCapture() {
-    if (stream_) discard_capture(stream_);
+    if (stream_) {
+        tls_active_capture = previous_;
+        discard_capture(stream_);
+    }
 }
 
 DecodeGraphDefinition DecodeGraphCapture::finish() {
     if (!stream_) throw std::logic_error("CUDA Graph capture is already finished");
+    const auto stream  = stream_;
+    tls_active_capture = previous_;
     DecodeGraphDefinition definition;
-    const auto error = cudaStreamEndCapture(stream_, &definition.graph_);
+    const auto error = cudaStreamEndCapture(stream, &definition.graph_);
     stream_          = nullptr;
     check_graph(error, "cudaStreamEndCapture");
+
+    // Populate deferred conditional body graphs now that `stream` is no longer capturing.
+    for (std::size_t i = 0; i < pending_conditionals_.size(); ++i) {
+        auto item = std::move(pending_conditionals_[i]);
+        if (!item.body) continue;
+        check_graph(cudaStreamBeginCaptureToGraph(stream, item.body_graph, nullptr, nullptr, 0,
+                                                  cudaStreamCaptureModeThreadLocal),
+                    "cudaStreamBeginCaptureToGraph");
+        auto* saved_active = tls_active_capture;
+        stream_            = stream;
+        tls_active_capture = this;
+        try {
+            item.body();
+        } catch (...) {
+            tls_active_capture = saved_active;
+            stream_            = nullptr;
+            cudaGraph_t ended  = nullptr;
+            // body_graph is owned by definition.graph_; do not destroy it separately.
+            log_cuda_error("cudaStreamEndCapture(conditional discard)",
+                           cudaStreamEndCapture(stream, &ended));
+            throw;
+        }
+        tls_active_capture = saved_active;
+        stream_            = nullptr;
+        cudaGraph_t ended  = nullptr;
+        check_graph(cudaStreamEndCapture(stream, &ended), "cudaStreamEndCapture(conditional)");
+    }
+    pending_conditionals_.clear();
     return definition;
 }
 
@@ -337,6 +463,16 @@ void DecodeGraphExecutable::update(const DecodeGraphDefinition& definition) {
             "CUDA Graph executable update failed: " + std::string(cudaGetErrorName(err)) +
             " (update result " + std::to_string(static_cast<int>(result.result)) + ")");
     }
+}
+
+bool DecodeGraphExecutable::try_update(const DecodeGraphDefinition& definition) {
+    nvtx::ScopedRange update_range(nvtx::Name::CudaGraphUpdate, nvtx::Category::Graph);
+    if (!ready() || !definition.ready()) return false;
+    cudaGraphExecUpdateResultInfo result{};
+    const cudaError_t err = cudaGraphExecUpdate(exec_, definition.graph_, &result);
+    if (err == cudaSuccess && result.result == cudaGraphExecUpdateSuccess) return true;
+    (void)cudaGetLastError();
+    return false;
 }
 
 void DecodeGraphExecutable::update_child(DecodeGraphChild child,

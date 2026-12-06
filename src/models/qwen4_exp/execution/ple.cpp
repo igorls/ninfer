@@ -12,8 +12,8 @@ void ple(const Tensor& embedding, const TextConfig& c, const PleParameters& p,
     const auto channels = dimension(c.residual_width());
     auto scope          = arena.scope();
     const auto t = batch.tokens, b = batch.batch, m = t * b;
-    auto buffers = workspace::ple(arena, c, m, !records.values.data);
-    if (!records.values.data)
+    auto buffers = workspace::ple(arena, c, m, packed != nullptr);
+    if (packed && !records.values.data)
         records = {buffers.records.view({channels, t, b}), batch.record_offsets};
     Tensor key, value;
     const auto input = embedding.view({dimension(c.ple.embedding),m});
@@ -41,21 +41,27 @@ void ple(const Tensor& embedding, const TextConfig& c, const PleParameters& p,
     }
     auto residual_view   = residual.view({h, streams, t, b});
     auto normalized_view = normalized.view({h, streams, t, b});
-    auto gated           = buffers.gated.view({h, streams, t, b});
-    ops::ple_gate({key, value}, residual_view, p.gate, {batch.valid_columns}, records, gated, cuda);
     if (packed) {
+        auto gated = buffers.gated.view({h, streams, t, b});
+        ops::ple_gate({key, value}, residual_view, p.gate, {batch.valid_columns}, records, gated,
+                      cuda);
         const auto values = records.values.view({channels, m});
         ops::ple_conv_add_norm(residual_view, gated, p.convolution, packed->ragged, before, values,
                                next.norm, p.gate.rms_epsilon, residual_view, normalized_view, cuda);
         ops::ple_state_extract(before, values, packed->ragged, *after, cuda);
         return;
     }
-    ops::ple_conv_add_norm(residual_view, gated, p.convolution, {batch.valid_columns}, before,
-                           records, next.norm, p.gate.rms_epsilon, residual_view, normalized_view,
-                           cuda);
-    if (after)
-        ops::ple_state_extract(before, {records.values, batch.valid_columns}, batch.valid_columns,
-                               *after, batch.live_rows, cuda);
+    const ops::PleConvNormOutput norm_out{next.norm, p.gate.rms_epsilon, normalized_view};
+    if (after) {
+        ops::ple_gate_conv_add({key, value}, residual_view, p.gate, p.convolution,
+                               {batch.valid_columns}, before,
+                               ops::PleConvStateUpdate{*after, batch.live_rows}, residual_view,
+                               &norm_out, arena, cuda);
+    } else {
+        ops::ple_gate_conv_add({key, value}, residual_view, p.gate, p.convolution,
+                               {batch.valid_columns}, before, records, residual_view, &norm_out,
+                               arena, cuda);
+    }
 }
 
 } // namespace ninfer::models::qwen4_exp::execution

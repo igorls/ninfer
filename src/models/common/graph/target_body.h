@@ -46,6 +46,7 @@ public:
 
     [[nodiscard]] const CommunicationGraphWork*
     select(DecodeGraphExecutable&, const ProposalReplay&, std::uint32_t active_steps);
+    void reset_installed_cache() noexcept;
 
 private:
     struct Step {
@@ -71,6 +72,10 @@ struct ResidentTargetCapture {
     GraphBody head;
     // Optional device-only decision after the body and its head section.
     GraphBody decision;
+    // Optional device-driven optimistic commit after decision (may append cudaGraphCondTypeIf nodes).
+    GraphBody optimistic_commit;
+    // Optional callback sink receiving the kernel recorder for L2 accessPolicyWindow during prepare.
+    std::function<void(const GraphBody&)>* access_policy_recorder = nullptr;
 };
 
 struct OffloadedLayerCapture {
@@ -106,6 +111,7 @@ struct TargetReplay {
     std::int32_t active_tokens = 0;
     ProposalReplay proposal;
     bool decision = false;
+    std::optional<cudaAccessPolicyWindow> access_policy_window;
 };
 
 enum class TargetProgress { Complete, WaitingLayer, AwaitingHook };
@@ -121,6 +127,7 @@ private:
     std::vector<ContextBucketSite> main_sites_;
     std::optional<SlotPatchSite> handoff_;
     DecodeGraphSection head_, readback_, decision_;
+    DecodeGraphAccessPolicyGroup access_policy_;
     GraphSegment graph_;
     ParallelExecution* parallel_ = nullptr;
 };
