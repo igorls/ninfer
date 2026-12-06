@@ -235,6 +235,136 @@ int test_feature_projection_and_hc_mean() {
     return failures;
 }
 
+int test_context_materialize_ragged(int total_tokens, int num_seqs, QType qtype) {
+    constexpr int H = 2048, D = 128, Hkv = 2;
+    constexpr std::uint32_t Cap = 2048;
+    constexpr float eps = 1e-6f, theta = 1e7f;
+
+    ops::dflash2::ContextMaterializeProfile prof{H, D, Hkv, Cap, qtype, eps, theta};
+    const int kv_rows = Hkv * D;
+
+    auto ctx_h = random_bf16(std::size_t(H) * total_tokens, 7501 + total_tokens);
+    std::vector<std::int32_t> pos_h(total_tokens), tok2seq_h(total_tokens);
+    std::vector<std::int32_t> seq_offsets(num_seqs + 1, 0);
+    std::vector<int> seq_pos_cursor(num_seqs, 0);
+    for (int s = 0; s < num_seqs; ++s) seq_pos_cursor[s] = 2040 + s * 41;
+    const int base_len = total_tokens / num_seqs;
+    for (int s = 0; s < num_seqs; ++s) {
+        seq_offsets[s + 1] = (s + 1 == num_seqs) ? total_tokens : (s + 1) * base_len;
+        for (int i = seq_offsets[s]; i < seq_offsets[s + 1]; ++i) {
+            tok2seq_h[i] = s;
+            pos_h[i]     = seq_pos_cursor[s]++;
+        }
+    }
+
+    std::vector<EncodedWeight> k_weights, v_weights;
+    std::vector<std::vector<__nv_bfloat16>> k_norms_h(ops::dflash2::kContextLayers);
+    std::vector<DeviceBuffer> k_norms_d;
+    for (std::size_t l = 0; l < ops::dflash2::kContextLayers; ++l) {
+        k_weights.push_back(make_fp8_weight(kv_rows, H, 7600 + l * 2, false, 0.1f));
+        v_weights.push_back(make_fp8_weight(kv_rows, H, 7601 + l * 2, false, 0.1f));
+        k_norms_h[l] = random_bf16(D, 7700 + l, 1.0f);
+        k_norms_d.push_back(to_device<__nv_bfloat16>(k_norms_h[l]));
+    }
+
+    StateImageBuilder builder;
+    const auto kv_layout    = plan_cyclic_kv_cache(builder, ops::dflash2::kContextLayers, Cap, Hkv,
+                                                   D, KvCacheStorage::BFloat16);
+    const auto state_layout = builder.finish();
+    auto state_buf          = alloc_dev(state_layout.image_bytes * num_seqs);
+    CUDA_CHECK(cudaMemset(state_buf.data(), 0, state_buf.size()));
+    StateImageStorage state_storage(state_buf.span(), state_layout);
+    CyclicKVCacheView cyclic_view(state_storage, kv_layout);
+
+    std::vector<std::int64_t> off_h(num_seqs);
+    for (int s = 0; s < num_seqs; ++s)
+        off_h[s] = static_cast<std::int64_t>(s) * static_cast<std::int64_t>(state_layout.image_bytes);
+
+    auto ctx_d     = to_device<__nv_bfloat16>(ctx_h);
+    auto pos_d     = to_device<std::int32_t>(pos_h);
+    auto tok2seq_d = to_device<std::int32_t>(tok2seq_h);
+    auto cu_d      = to_device<std::int32_t>(seq_offsets);
+    auto off_d     = to_device<std::int64_t>(off_h);
+    auto ws_buf    = alloc_dev(256);
+    MemoryArena arena(ws_buf.span());
+
+    Tensor t_ctx(ctx_d.span(), DType::BF16, {H, total_tokens});
+    Tensor t_pos(pos_d.span(), DType::I32, {total_tokens});
+    Tensor t_tok2seq(tok2seq_d.span(), DType::I32, {total_tokens});
+    Tensor t_cu(cu_d.span(), DType::I32, {num_seqs + 1});
+    Tensor t_off(off_d.span(), DType::I64, {num_seqs});
+    ops::RaggedSequenceView ragged{t_cu, t_tok2seq};
+
+    std::array<ops::dflash2::ContextLayerView, ops::dflash2::kContextLayers> layers;
+    for (std::size_t l = 0; l < ops::dflash2::kContextLayers; ++l) {
+        layers[l] = {k_weights[l].weight, v_weights[l].weight,
+                     Tensor(k_norms_d[l].span(), DType::BF16, {D}),
+                     cyclic_view.layer_view(static_cast<std::uint32_t>(l), t_off)};
+    }
+
+    ops::dflash2::context_kv_materialize(t_ctx, ragged, t_pos, layers, prof, arena,
+                                         cuda_environment().default_execution);
+    cuda_synchronize();
+
+    int failures                  = 0;
+    const std::size_t field_elems = std::size_t(D) * kv_layout.padded_capacity * Hkv;
+    for (std::size_t l : {std::size_t{0}, std::size_t{4}}) {
+        std::vector<std::vector<__nv_bfloat16>> k_gots(num_seqs);
+        std::vector<std::vector<__half>> v_gots(num_seqs);
+        for (int s = 0; s < num_seqs; ++s) {
+            auto k_t = state_storage.tensor(kv_layout.k, off_h[s], static_cast<std::uint32_t>(l));
+            auto v_t = state_storage.tensor(kv_layout.v, off_h[s], static_cast<std::uint32_t>(l));
+            k_gots[s] = from_device<__nv_bfloat16>(k_t.data, field_elems);
+            v_gots[s] = from_device<__half>(v_t.data, field_elems);
+        }
+        // Check first, middle, and last tokens across chunks!
+        for (int tok : {0, 1, 63, 64, 65, total_tokens - 1}) {
+            if (tok >= total_tokens) continue;
+            const int s              = tok2seq_h[tok];
+            const int pos            = pos_h[tok];
+            const std::uint32_t slot = static_cast<std::uint32_t>(pos) % Cap;
+            for (int kvh = 0; kvh < Hkv; ++kvh) {
+                double k_raw[D], v_raw[D];
+                double sq = 0.0;
+                for (int d = 0; d < D; ++d) {
+                    const int row = kvh * D + d;
+                    double ka = 0.0, va = 0.0;
+                    for (int h = 0; h < H; ++h) {
+                        const double x = double(bf16_to_f32(ctx_h[std::size_t(tok) * H + h]));
+                        ka += k_weights[l].decoded[std::size_t(row) * H + h] * x;
+                        va += v_weights[l].decoded[std::size_t(row) * H + h] * x;
+                    }
+                    k_raw[d] = ka;
+                    v_raw[d] = va;
+                    sq += ka * ka;
+                }
+                const double inv = 1.0 / std::sqrt(sq / double(D) + double(eps));
+                std::vector<double> k_ref(D), v_ref(D);
+                for (int i = 0; i < D / 2; ++i) {
+                    const double n0 = k_raw[i] * inv * double(bf16_to_f32(k_norms_h[l][i]));
+                    const double n1 =
+                        k_raw[i + D / 2] * inv * double(bf16_to_f32(k_norms_h[l][i + D / 2]));
+                    const double ang = double(pos) * std::pow(double(theta), -2.0 * i / double(D));
+                    k_ref[i]         = n0 * std::cos(ang) - n1 * std::sin(ang);
+                    k_ref[i + D / 2] = n1 * std::cos(ang) + n0 * std::sin(ang);
+                }
+                for (int d = 0; d < D; ++d) {
+                    v_ref[d] = double(fp16_to_f32(f32_to_fp16(
+                        bf16_to_f32(dflash2_test::f32_to_bf16(float(v_raw[d]))))));
+                }
+                const std::size_t base = (std::size_t(kvh) * kv_layout.padded_capacity + slot) * D;
+                std::vector<__nv_bfloat16> k_slice(k_gots[s].begin() + base,
+                                                   k_gots[s].begin() + base + D);
+                failures += check_close_bf16("ctx_materialize_ragged K", k_slice, k_ref, 4e-2, 2e-2);
+                std::vector<float> v_slice(D);
+                for (int d = 0; d < D; ++d) v_slice[d] = fp16_to_f32(v_gots[s][base + d]);
+                failures += check_close_f32("ctx_materialize_ragged V", v_slice, v_ref, 4e-2, 2e-2);
+            }
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -242,6 +372,9 @@ int main() {
     failures += test_context_materialize_batched(1, 8, QType::Q8_G32_FP16, false);
     failures += test_context_materialize_batched(3, 8, QType::FP8_E4M3FN_ROW_BF16, false);
     failures += test_context_materialize_batched(2, 8, QType::BF16, true);
+    failures += test_context_materialize_batched(8, 8, QType::FP8_E4M3FN_ROW_BF16, true);
+    failures += test_context_materialize_batched(8, 16, QType::FP8_E4M3FN_ROW_BF16, false);
+    failures += test_context_materialize_ragged(137, 3, QType::FP8_E4M3FN_ROW_BF16);
     failures += test_feature_projection_and_hc_mean();
 
     if (failures == 0) std::cout << "PASS: ninfer_dflash2_context_test\n";

@@ -9,6 +9,7 @@
 #include "ops/common/host/operands.h"
 #include "ops/common/numeric/convert.cuh"
 #include "ops/dflash2/common/weight_mma.cuh"
+#include "ops/rope/kernels/phase.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1433,24 +1434,42 @@ void linear_proj(const Tensor& x, const Weight& weight, Tensor& output,
 }
 
 namespace {
+inline ops::detail::RopeD128Frequencies make_rope_frequencies(float theta, int head_dim) {
+    if (head_dim == 128) return ops::detail::rope_d128_frequencies(theta);
+    ops::detail::RopeD128Frequencies result{};
+    const int half = head_dim >> 1;
+    for (int i = 0; i < half; ++i) {
+        result.value[i] = std::pow(static_cast<double>(theta), -2.0 * static_cast<double>(i) /
+                                                                   static_cast<double>(head_dim));
+    }
+    return result;
+}
+
 // ============================================================================
 // 9. Fused in-place per-head plain RMSNorm + full-head split-half 1D RoPE (Q & K)
 // ============================================================================
 __global__ __launch_bounds__(128) void rmsnorm_rope_qk_kernel(
     const std::int32_t* __restrict__ positions, const __nv_bfloat16* __restrict__ q_norm,
     const __nv_bfloat16* __restrict__ k_norm, __nv_bfloat16* __restrict__ q,
-    __nv_bfloat16* __restrict__ k, int head_dim, int hq, int hkv, float eps, float theta) {
+    __nv_bfloat16* __restrict__ k, ops::detail::RopeD128Frequencies freqs, int head_dim, int hq,
+    int hkv, float eps) {
     const int tid      = threadIdx.x;
     const int head_idx = blockIdx.x;
     const int col      = blockIdx.y;
     const bool is_q    = head_idx < hq;
     const int h        = is_q ? head_idx : (head_idx - hq);
 
-    pdl::wait_for_dependencies();
-
     __nv_bfloat16* vec = is_q ? (q + (std::int64_t(col) * hq + h) * head_dim)
                               : (k + (std::int64_t(col) * hkv + h) * head_dim);
     const __nv_bfloat16* w = is_q ? q_norm : k_norm;
+    const int half_dim     = head_dim >> 1;
+    float w0 = 0.0f, w1 = 0.0f;
+    if (tid < half_dim) {
+        w0 = __bfloat162float(__ldg(w + tid));
+        w1 = __bfloat162float(__ldg(w + tid + half_dim));
+    }
+
+    pdl::wait_for_dependencies();
 
     __shared__ float smem_x[128];
     __shared__ float smem_sums[4];
@@ -1462,19 +1481,13 @@ __global__ __launch_bounds__(128) void rmsnorm_rope_qk_kernel(
     if (tid == 0) smem_inv_rms = rsqrtf(sq / float(head_dim) + eps);
     __syncthreads();
 
-    const int half_dim = head_dim >> 1;
     if (tid < half_dim) {
         const float inv_rms = smem_inv_rms;
-        const float n0      = smem_x[tid] * inv_rms * __bfloat162float(w[tid]);
-        const float n1 = smem_x[tid + half_dim] * inv_rms * __bfloat162float(w[tid + half_dim]);
-        const int pos  = positions[col];
-        const double freq =
-            pow(static_cast<double>(theta), -2.0 * static_cast<double>(tid) / double(head_dim));
-        const double angle = static_cast<double>(pos) * freq;
-        double s_d = 0.0, c_d = 0.0;
-        sincos(angle, &s_d, &c_d);
-        const float c_ang   = static_cast<float>(c_d);
-        const float s_ang   = static_cast<float>(s_d);
+        const float n0      = smem_x[tid] * inv_rms * w0;
+        const float n1      = smem_x[tid + half_dim] * inv_rms * w1;
+        const int pos       = __ldg(positions + col);
+        float s_ang = 0.0f, c_ang = 0.0f;
+        ops::detail::rope_d128_sincos(freqs, pos, tid, &s_ang, &c_ang);
         vec[tid]            = __float2bfloat16_rn(n0 * c_ang - n1 * s_ang);
         vec[tid + half_dim] = __float2bfloat16_rn(n1 * c_ang + n0 * s_ang);
     }
@@ -1502,6 +1515,7 @@ void rmsnorm_rope_qk(const Tensor& positions, const Tensor& q_norm, const Tensor
     operand::tensor(q, DType::BF16, {head_dim, hq, width, batch}, 16, kOp, "q", dev);
     operand::tensor(k, DType::BF16, {head_dim, hkv, width, batch}, 16, kOp, "k", dev);
 
+    const auto freqs = make_rope_frequencies(theta, head_dim);
     const int tokens = width * batch;
     const dim3 grid(hq + hkv, tokens);
     CUDA_CHECK(pdl::launch_dependent(
@@ -1509,7 +1523,7 @@ void rmsnorm_rope_qk(const Tensor& positions, const Tensor& q_norm, const Tensor
         static_cast<const std::int32_t*>(positions.data),
         static_cast<const __nv_bfloat16*>(q_norm.data),
         static_cast<const __nv_bfloat16*>(k_norm.data), static_cast<__nv_bfloat16*>(q.data),
-        static_cast<__nv_bfloat16*>(k.data), head_dim, hq, hkv, eps, theta));
+        static_cast<__nv_bfloat16*>(k.data), freqs, head_dim, hq, hkv, eps));
 }
 
 } // namespace ninfer::ops::dflash2
