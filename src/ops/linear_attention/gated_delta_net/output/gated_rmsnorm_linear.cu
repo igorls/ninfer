@@ -34,7 +34,7 @@ inline constexpr int kGdnHeadDim = 128;
 inline constexpr int kGdnHeads   = 32;
 inline constexpr int kGdnK       = kGdnHeadDim * kGdnHeads; // 4096
 inline constexpr int kGdnN       = 2048;
-inline constexpr int kDecodeMaxM = 8;
+inline constexpr int kDecodeMaxM = 3;
 
 bool valid_gate(GatedRmsNormGate g) {
     return g == GatedRmsNormGate::SiLU || g == GatedRmsNormGate::Sigmoid;
@@ -369,16 +369,33 @@ template <class Scale, class Tag>
 void launch_prequantized_a8(const Weight& weight, Tensor& out, detail::Fp8A8Workspace scratch,
                             int tokens, cudaStream_t stream) {
     using namespace detail;
-    using T32      = GdnOutSchedule<Fp8A8T32R32K128, Tag>;
+    using T16R16 = GdnOutSchedule<
+        Fp8A8MmaSchedule<16, 16, 128, 1, 2, 3, 4, Cache::cg, Cache::cg,
+                         Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>,
+        Tag>;
+    using T32R16 = GdnOutSchedule<
+        Fp8A8MmaSchedule<32, 16, 128, 2, 2, 3, 3, Cache::cg, Cache::cg,
+                         Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>,
+        Tag>;
+    using T64R16 = GdnOutSchedule<
+        Fp8A8MmaSchedule<64, 16, 128, 2, 2, 3, 2, Cache::cg, Cache::cg,
+                         Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>,
+        Tag>;
     using T64      = GdnOutSchedule<Fp8A8T64R64K128, Tag>;
     using Tma64    = GdnOutSchedule<Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>, Tag>;
     using TmaMid   = GdnOutSchedule<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 3, 1>, Tag>;
     using TmaBulk  = GdnOutSchedule<Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1>, Tag>;
     const auto op  = fp8_a8_operands<Scale>(weight, scratch, tokens);
     const LinearBf16Output dst{static_cast<__nv_bfloat16*>(out.data), kGdnN};
-    if (tokens <= 32) {
-        launch_fp8_a8_mma<Fp8ScheduleInstance<T32, kGdnK>>(op, dst, LinearIdentityEpilogue{},
-                                                           stream);
+    if (tokens <= 16) {
+        launch_fp8_a8_mma<Fp8ScheduleInstance<T16R16, kGdnK>>(op, dst, LinearIdentityEpilogue{},
+                                                              stream);
+    } else if (tokens <= 32) {
+        launch_fp8_a8_mma<Fp8ScheduleInstance<T32R16, kGdnK>>(op, dst, LinearIdentityEpilogue{},
+                                                              stream);
+    } else if (tokens <= 64) {
+        launch_fp8_a8_mma<Fp8ScheduleInstance<T64R16, kGdnK>>(op, dst, LinearIdentityEpilogue{},
+                                                              stream);
     } else if (tokens <= 128) {
         launch_fp8_a8_mma<Fp8ScheduleInstance<T64, kGdnK>>(op, dst, LinearIdentityEpilogue{},
                                                            stream);
@@ -424,10 +441,7 @@ void launch_fused_decode(const Tensor& x, const Tensor& norm_weight, const Tenso
     if (tokens == 2)
         return launch_fused_decode_cols<Gate, Scale, 2>(x, norm_weight, gate, eps, weight, out,
                                                         tokens, stream);
-    if (tokens <= 4)
-        return launch_fused_decode_cols<Gate, Scale, 4>(x, norm_weight, gate, eps, weight, out,
-                                                        tokens, stream);
-    launch_fused_decode_cols<Gate, Scale, 8>(x, norm_weight, gate, eps, weight, out, tokens,
+    launch_fused_decode_cols<Gate, Scale, 4>(x, norm_weight, gate, eps, weight, out, tokens,
                                              stream);
 }
 

@@ -112,38 +112,42 @@ Head make_head() {
 }
 
 Head make_fp8_head(bool fp32_scales) {
-    const std::size_t code_bytes  = static_cast<std::size_t>(kRows) * kHidden;
-    const std::size_t scale_bytes = static_cast<std::size_t>(kRows) * (fp32_scales ? 4U : 2U);
-    Head head{DeviceBuffer(cuda_environment().context.device(), code_bytes),
-              DeviceBuffer(cuda_environment().context.device(), scale_bytes),
+    const std::size_t code_bytes   = static_cast<std::size_t>(kRows) * kHidden;
+    const std::size_t scale_offset = (code_bytes + 255U) & ~std::size_t(255U);
+    const std::size_t word         = fp32_scales ? 4U : 2U;
+    const std::size_t scale_bytes  = static_cast<std::size_t>(kRows) * word;
+    const std::size_t total_bytes  = scale_offset + scale_bytes;
+    Head head{DeviceBuffer(cuda_environment().context.device(), total_bytes),
+              DeviceBuffer(cuda_environment().context.device(), 16),
               {}};
-    std::vector<std::uint8_t> codes(code_bytes);
+    std::vector<std::uint8_t> packed(total_bytes, 0U);
     for (std::int32_t row = 0; row < kRows; ++row) {
         for (std::int32_t k = 0; k < kHidden; ++k) {
-            codes[static_cast<std::size_t>(row) * kHidden + k] = fp8_code(row, k);
+            packed[static_cast<std::size_t>(row) * kHidden + k] = fp8_code(row, k);
         }
     }
-    head.payload.copy_from_host(codes.data(), codes.size());
     if (fp32_scales) {
-        std::vector<float> s(kRows);
-        for (std::int32_t row = 0; row < kRows; ++row) s[row] = fp8_row_scale_f32(row);
-        head.scales.copy_from_host(s.data(), s.size() * sizeof(float));
+        auto* dst = reinterpret_cast<float*>(packed.data() + scale_offset);
+        for (std::int32_t row = 0; row < kRows; ++row) dst[row] = fp8_row_scale_f32(row);
     } else {
-        std::vector<std::uint16_t> s(kRows);
-        for (std::int32_t row = 0; row < kRows; ++row) s[row] = f32_to_bf16(fp8_row_scale_f32(row));
-        head.scales.copy_from_host(s.data(), s.size() * sizeof(std::uint16_t));
+        auto* dst = reinterpret_cast<std::uint16_t*>(packed.data() + scale_offset);
+        for (std::int32_t row = 0; row < kRows; ++row) dst[row] = f32_to_bf16(fp8_row_scale_f32(row));
     }
+    head.payload.copy_from_host(packed.data(), packed.size());
+    const auto scale_stride      = static_cast<std::int64_t>(kRows) * static_cast<std::int64_t>(word);
     head.weight.device           = head.payload.device();
     head.weight.payload          = head.payload.data();
-    head.weight.payload_bytes    = head.payload.size();
+    head.weight.payload_bytes    = total_bytes;
     head.weight.qdata            = head.payload.data();
-    head.weight.scales           = head.scales.data();
+    head.weight.scales           = static_cast<std::uint8_t*>(head.payload.data()) + scale_offset;
     head.weight.qhigh            = nullptr;
     head.weight.high_plane_bytes = 0;
     head.weight.qtype =
         fp32_scales ? QType::FP8_E4M3FN_ROW_FP32 : QType::FP8_E4M3FN_ROW_BF16;
     head.weight.layout          = fp32_scales ? QuantLayout::RowScaleFp32 : QuantLayout::RowScale;
     head.weight.scale_dtype     = fp32_scales ? DType::FP32 : DType::BF16;
+    head.weight.group_size      = static_cast<std::uint32_t>(kHidden);
+    head.weight.group           = kHidden;
     head.weight.n               = kRows;
     head.weight.k               = kHidden;
     head.weight.shape[0]        = kRows;
@@ -158,6 +162,10 @@ Head make_fp8_head(bool fp32_scales) {
     head.weight.scale_ne[1]     = 1;
     head.weight.scale_ne[2]     = 1;
     head.weight.scale_ne[3]     = 1;
+    head.weight.scale_nb[0]     = static_cast<std::int64_t>(word);
+    head.weight.scale_nb[1]     = scale_stride;
+    head.weight.scale_nb[2]     = scale_stride;
+    head.weight.scale_nb[3]     = scale_stride;
     head.weight.ndim            = 2;
     return head;
 }

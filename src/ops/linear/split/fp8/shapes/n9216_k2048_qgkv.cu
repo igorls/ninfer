@@ -68,9 +68,18 @@ void launch_a8(const Tensor& x, const Weight& weight, std::span<const Tensor> ou
     kv.scales += 8192;
     const LinearBf16SegmentedOutput<512, 512> kv_output{
         {static_cast<__nv_bfloat16*>(out[2].data), static_cast<__nv_bfloat16*>(out[3].data)}};
-    using KvSchedule = Fp8A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>;
-    launch_fp8_a16_mma<Fp8ScheduleInstance<KvSchedule, kInputRows>>(
-        kv, kv_output, LinearIdentityEpilogue{}, stream);
+    if (x.ne[1] <= 64) {
+        // 64 row tiles x up to 4 token tiles = 256 CTAs (1 wave on 188-SM PRO 6000) vs 16 CTAs.
+        launch_fp8_a16_sliced_k_mma<Fp8ScheduleInstance<Fp8SlicedInstance<16, 4, 2>, kInputRows>>(
+            kv, kv_output, LinearIdentityEpilogue{}, stream);
+    } else if (x.ne[1] <= 128) {
+        launch_fp8_a16_sliced_k_mma<Fp8ScheduleInstance<Fp8SlicedInstance<32, 4, 2>, kInputRows>>(
+            kv, kv_output, LinearIdentityEpilogue{}, stream);
+    } else {
+        using KvSchedule = Fp8A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>;
+        launch_fp8_a16_mma<Fp8ScheduleInstance<KvSchedule, kInputRows>>(
+            kv, kv_output, LinearIdentityEpilogue{}, stream);
+    }
     launch_fp8_a8_quantize(x, weight, workspace, stream);
     const Fp8SplitOutput output = qsa_output(out);
     auto operands               = fp8_a8_operands<Scale>(weight, workspace, x.ne[1]);

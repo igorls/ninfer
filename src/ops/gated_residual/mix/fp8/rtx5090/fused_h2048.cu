@@ -13,6 +13,7 @@
 #include "ops/gated_residual/mix/fp8/rtx5090/small.cuh"
 #include "ops/linear/kernels/fp8/fp8_template_launch.cuh"
 
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
@@ -28,8 +29,6 @@ inline constexpr int kRank             = kH2048.rank;
 inline constexpr int kTotal            = kWidth * kStreams;
 inline constexpr int kRtx5090Sm        = 170;
 inline constexpr int kRtxPro6000Sm     = 188;
-inline constexpr int kMaxSingleWaveSm  = kRtxPro6000Sm;
-inline constexpr int kMaxDoubleWaveSm  = 2 * kRtxPro6000Sm;
 
 template <int WaveCtas>
 using FusedDownThin =
@@ -642,7 +641,180 @@ __global__ __launch_bounds__(128, 2) void fused_grouped_up_kernel(
     FusedA8UpEpilogue::template finish<S, true>(output, shared, sum, row_begin, 0, load);
 }
 
-// Regime C (M >= 33, AllowA8) Kernel 1: fuses combine + norm (4 streams) + token FP8 encode
+struct CombineNormClusterPub {
+    float stream_max;
+    float inj[kStreams];
+};
+
+// Blackwell 4-CTA cluster version of combine_norm_encode for M <= 256 (e.g. M=64 -> 256 CTAs
+// saturating all 188 PRO 6000 SMs): each CTA owns one stream (256 threads x 8 BF16 = 2048 via
+// 128-bit uint4 loads/stores + 64-bit uint2 FP8 stores), exchanging 5 reduction scalars across
+// the 4 streams via Blackwell DSMEM cluster.map_shared_rank.
+template <bool Unit, bool Inject>
+__global__ __launch_bounds__(256) void combine_norm_encode_cluster_kernel(
+    Operands o, const __nv_bfloat16* __restrict__ inj_weight, std::uint8_t* __restrict__ codes,
+    float* __restrict__ scales, float* __restrict__ inv_rms, float* __restrict__ next_inj) {
+    constexpr int kThreads = 256;
+    constexpr int kWarps   = kThreads / 32;
+    static_assert(kWidth == kThreads * 8);
+
+    const auto cluster = cooperative_groups::this_cluster();
+    const int s        = static_cast<int>(cluster.block_rank());
+    const int token    = static_cast<int>(blockIdx.x) >> 2;
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int warp     = tid >> 5;
+    const int lane     = tid & 31;
+    const int row      = token * kStreams + s;
+    const int col      = tid * 8;
+
+    __shared__ float warp_red[kWarps];
+    __shared__ float warp_inj[kStreams][kWarps];
+    __shared__ float s_inv;
+    __shared__ float s_scale;
+    __shared__ CombineNormClusterPub s_pub;
+
+    const float j = Unit ? 1.0F : o.injection[row];
+    const uint4 hv = common::load_vec<uint4>(
+        static_cast<const __nv_bfloat16*>(o.input) + std::int64_t(row) * kWidth + col);
+    const uint4 bv = common::load_vec<uint4>(
+        static_cast<const __nv_bfloat16*>(o.block) + std::int64_t(token) * kWidth + col);
+    const auto* hp = reinterpret_cast<const __nv_bfloat162*>(&hv);
+    const auto* bp = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    uint4 uv;
+    auto* up     = reinterpret_cast<__nv_bfloat162*>(&uv);
+    float sum_sq = 0.0F;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const auto u    = hc::update<Unit ? Form::AddNorm : Form::CombineNorm>(hp[i], bp[i], j);
+        up[i]           = u;
+        const float2 uf = __bfloat1622float2(u);
+        sum_sq          = fmaf(uf.x, uf.x, sum_sq);
+        sum_sq          = fmaf(uf.y, uf.y, sum_sq);
+    }
+    common::store_vec(static_cast<__nv_bfloat16*>(o.residual) + std::int64_t(row) * kWidth + col,
+                      uv);
+
+    const float total = common::block_reduce_sum<kThreads>(sum_sq, warp_red);
+    if (tid == 0) {
+        const float inv = rsqrtf(total * (1.0F / float(kWidth)) + o.epsilon);
+        s_inv           = inv;
+        inv_rms[row]    = inv;
+    }
+    __syncthreads();
+    const float inv = s_inv;
+
+    const uint4 gv = common::load_vec<uint4>(
+        static_cast<const __nv_bfloat16*>(o.weight) + std::int64_t(s) * kWidth + col);
+    const auto* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
+    float2 z[4];
+    float local_max = 0.0F;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 uf = __bfloat1622float2(up[i]);
+        const float2 g  = __bfloat1622float2(gp[i]);
+        const float2 zv = make_float2(uf.x * inv * (1.0F + g.x), uf.y * inv * (1.0F + g.y));
+        z[i]            = zv;
+        local_max       = fmaxf(local_max, fmaxf(fabsf(zv.x), fabsf(zv.y)));
+    }
+
+    float inj_dots[kStreams]{};
+    if constexpr (Inject) {
+        const int gcol = s * kWidth + col;
+#pragma unroll
+        for (int is = 0; is < kStreams; ++is) {
+            const uint4 wv =
+                common::load_vec<uint4>(inj_weight + std::int64_t(is) * kTotal + gcol);
+            const auto* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 w = __bfloat1622float2(wp[i]);
+                inj_dots[is]   = fmaf(z[i].x, w.x, inj_dots[is]);
+                inj_dots[is]   = fmaf(z[i].y, w.y, inj_dots[is]);
+            }
+        }
+    }
+
+    const float wmax = common::warp_max(local_max);
+    if (lane == 0) warp_red[warp] = wmax;
+    if constexpr (Inject) {
+#pragma unroll
+        for (int is = 0; is < kStreams; ++is) {
+            const float wsum = common::warp_sum(inj_dots[is]);
+            if (lane == 0) warp_inj[is][warp] = wsum;
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const float smax = common::warp_max(lane < kWarps ? warp_red[lane] : 0.0F);
+        if (lane == 0) s_pub.stream_max = smax;
+        if constexpr (Inject) {
+#pragma unroll
+            for (int is = 0; is < kStreams; ++is) {
+                const float isum = common::warp_sum(lane < kWarps ? warp_inj[is][lane] : 0.0F);
+                if (lane == 0) s_pub.inj[is] = isum;
+            }
+        }
+    }
+
+    cluster.sync();
+    if (tid == 0) {
+        float bound = 0.0F;
+#pragma unroll
+        for (int r = 0; r < kStreams; ++r) {
+            bound = fmaxf(bound, cluster.map_shared_rank(&s_pub, r)->stream_max);
+        }
+        const float sc = bound > 0.0F ? bound / 448.0F : 0.0F;
+        s_scale        = sc;
+        if (s == 0) scales[token] = sc;
+    }
+    if constexpr (Inject) {
+        if (s == 0 && tid < kStreams) {
+            float dot = 0.0F;
+#pragma unroll
+            for (int r = 0; r < kStreams; ++r) {
+                dot += cluster.map_shared_rank(&s_pub, r)->inj[tid];
+            }
+            next_inj[token * kStreams + tid] = 2.0F * common::sigmoid(dot * 0.25F);
+        }
+    }
+    cluster.sync();
+    const float iscale = s_scale > 0.0F ? 1.0F / s_scale : 0.0F;
+
+    const std::uint16_t p0 = __nv_cvt_float2_to_fp8x2(
+        make_float2(z[0].x * iscale, z[0].y * iscale), __NV_SATFINITE, __NV_E4M3);
+    const std::uint16_t p1 = __nv_cvt_float2_to_fp8x2(
+        make_float2(z[1].x * iscale, z[1].y * iscale), __NV_SATFINITE, __NV_E4M3);
+    const std::uint16_t p2 = __nv_cvt_float2_to_fp8x2(
+        make_float2(z[2].x * iscale, z[2].y * iscale), __NV_SATFINITE, __NV_E4M3);
+    const std::uint16_t p3 = __nv_cvt_float2_to_fp8x2(
+        make_float2(z[3].x * iscale, z[3].y * iscale), __NV_SATFINITE, __NV_E4M3);
+    const uint2 packed = make_uint2(
+        static_cast<std::uint32_t>(p0) | (static_cast<std::uint32_t>(p1) << 16),
+        static_cast<std::uint32_t>(p2) | (static_cast<std::uint32_t>(p3) << 16));
+    common::store_vec(codes + std::int64_t(token) * kTotal + s * kWidth + col, packed);
+}
+
+template <bool Unit, bool Inject>
+void launch_combine_norm_encode_cluster(const Operands& o, const __nv_bfloat16* iw,
+                                        std::uint8_t* codes, float* scales, float* inv_rms,
+                                        float* next_j, int m, cudaStream_t stream) {
+    cudaLaunchAttribute attrs[1]{};
+    attrs[0].id               = cudaLaunchAttributeClusterDimension;
+    attrs[0].val.clusterDim.x = kStreams;
+    attrs[0].val.clusterDim.y = 1;
+    attrs[0].val.clusterDim.z = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim          = dim3(m * kStreams);
+    config.blockDim         = dim3(256);
+    config.dynamicSmemBytes = 0;
+    config.stream           = stream;
+    config.attrs            = attrs;
+    config.numAttrs         = 1;
+    CUDA_CHECK(cudaLaunchKernelEx(&config, combine_norm_encode_cluster_kernel<Unit, Inject>, o, iw,
+                                  codes, scales, inv_rms, next_j));
+}
+
+// Regime C (M > 256, AllowA8) Kernel 1: fuses combine + norm (4 streams) + token FP8 encode
 // + BF16 injection dot product into M CTAs (zero normalized tensor in DRAM!).
 template <bool Unit, bool Inject, int Threads>
 __global__ __launch_bounds__(Threads) void combine_norm_encode_kernel(
@@ -943,25 +1115,34 @@ void launch_fused_h2048(Weights w, hc::Operands o, Tensor& out, Tensor* j, Memor
     // Regime C: M >= 33 -> combine_norm_encode -> 188/170-SM TMA A8 down -> encode_up -> A8 up.
     const auto* iw = inject ? static_cast<const __nv_bfloat16*>(w.injection->qdata) : nullptr;
     auto* next_j   = inject ? static_cast<float*>(j->data) : nullptr;
-    const auto run_encode = [&]<int Threads>() {
+    if (m <= 256) {
         if (unit && inject)
-            combine_norm_encode_kernel<true, true, Threads><<<m, Threads, 0, stream>>>(
+            launch_combine_norm_encode_cluster<true, true>(o, iw, s.encoded.codes, s.encoded.scales,
+                                                           inv_rms, next_j, m, stream);
+        else if (unit && !inject)
+            launch_combine_norm_encode_cluster<true, false>(
+                o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j, m, stream);
+        else if (!unit && inject)
+            launch_combine_norm_encode_cluster<false, true>(
+                o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j, m, stream);
+        else
+            launch_combine_norm_encode_cluster<false, false>(
+                o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j, m, stream);
+    } else {
+        if (unit && inject)
+            combine_norm_encode_kernel<true, true, 256><<<m, 256, 0, stream>>>(
                 o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j);
         else if (unit && !inject)
-            combine_norm_encode_kernel<true, false, Threads><<<m, Threads, 0, stream>>>(
+            combine_norm_encode_kernel<true, false, 256><<<m, 256, 0, stream>>>(
                 o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j);
         else if (!unit && inject)
-            combine_norm_encode_kernel<false, true, Threads><<<m, Threads, 0, stream>>>(
+            combine_norm_encode_kernel<false, true, 256><<<m, 256, 0, stream>>>(
                 o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j);
         else
-            combine_norm_encode_kernel<false, false, Threads><<<m, Threads, 0, stream>>>(
+            combine_norm_encode_kernel<false, false, 256><<<m, 256, 0, stream>>>(
                 o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j);
         CUDA_CHECK(cudaGetLastError());
-    };
-    if (m <= 256)
-        run_encode.template operator()<512>();
-    else
-        run_encode.template operator()<256>();
+    }
 
     const LinearBf16Output down_out{s.u, kRank};
     const auto down_op = fp8_a8_operands(w.down.weight, s.encoded, m);
