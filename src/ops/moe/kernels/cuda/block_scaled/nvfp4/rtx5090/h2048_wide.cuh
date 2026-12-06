@@ -15,6 +15,7 @@
 #include "ops/moe/kernels/cuda/output.cuh"
 #include "ops/moe/kernels/cuda/routing/topk.cuh"
 
+#include <cooperative_groups.h>
 #include <type_traits>
 
 namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048::wide {
@@ -313,7 +314,7 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
     constexpr int RouteRows   = IsBf16 ? WeightRows : Rows;
     constexpr int MRoute      = IsBf16 ? 2 : 1;
     constexpr int kSteps      = KDim / BK;
-    constexpr int kFp8Stride  = (BK == 128) ? 128 : (BK + 16);
+    constexpr int kFp8Stride  = BK;
     constexpr int kWsStageBytes =
         IsBf16 ? (WeightRows * BK * static_cast<int>(sizeof(__nv_bfloat16)))
                : (Gate ? ((WeightRows * kFp8Stride > RouteRows * BK * 2) ? (WeightRows * kFp8Stride)
@@ -327,15 +328,15 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
     static_assert(Stages * (kWsStageBytes + Planes * BN * BK * 2) <= 49152,
                   "wide_shared_mma static SMEM must stay within 48 KiB");
 
-    __shared__ __align__(16) std::uint8_t ws_raw[Stages][kWsStageBytes];
-    __shared__ __align__(16) __nv_bfloat16 xs[Stages][Planes][BN * BK];
+    __shared__ __align__(128) std::uint8_t ws_raw[Stages][kWsStageBytes];
+    __shared__ __align__(128) __nv_bfloat16 xs[Stages][Planes][BN * BK];
 
     const auto swizzle_bf16 = [](int row, int col) { return col ^ ((row & 7) << 3); };
     const auto swizzle_fp8  = [](int row, int byte_col) {
         if constexpr (BK == 128) {
             return byte_col ^ ((row & 7) << 4);
         } else {
-            return byte_col;
+            return byte_col ^ (((row >> 1) & 3) << 4);
         }
     };
 
@@ -442,21 +443,39 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
             } else {
                 const auto* ws_fp8 = ws_raw[s];
                 const int k0       = ki * 16;
-                const int byte_off = (lane & 3) * 2;
+                const int src_lo   = (lane & 3) >> 1;
+                const int src_hi   = src_lo | 2;
+                const int shift    = (lane & 1) << 4;
+                unsigned u0[MPerWarp], u1[MPerWarp];
+                if constexpr (MPerWarp == 2) {
+                    const int base0 = Gate ? (wm * 16) : (wm * 32);
+                    const int base1 = Gate ? (wm * 16 + Rows) : (wm * 32 + 16);
+                    const int row =
+                        ((lane & 16) ? base1 : base0) + (lane & 7) + (((lane >> 3) & 1) * 8);
+                    common::ldmatrix_x4(
+                        u0[0], u1[0], u0[1], u1[1],
+                        common::smem_addr(ws_fp8 + row * kFp8Stride + swizzle_fp8(row, k0)));
+                } else {
+#pragma unroll
+                    for (int m = 0; m < MPerWarp; ++m) {
+                        const int base_row =
+                            Gate ? (wm * 16 + m * Rows) : (wm * (MPerWarp * 16) + m * 16);
+                        const int row = base_row + (lane & 7) + (((lane >> 3) & 1) * 8);
+                        common::ldmatrix_x2(
+                            u0[m], u1[m],
+                            common::smem_addr(ws_fp8 + row * kFp8Stride + swizzle_fp8(row, k0)));
+                    }
+                }
 #pragma unroll
                 for (int m = 0; m < MPerWarp; ++m) {
-                    const int base_row =
-                        Gate ? (wm * 16 + m * Rows) : (wm * (MPerWarp * 16) + m * 16);
-                    const int r0   = base_row + (lane >> 2);
-                    const int r1   = r0 + 8;
-                    const auto* p0 = ws_fp8 + r0 * kFp8Stride + swizzle_fp8(r0, k0) + byte_off;
-                    const auto* p1 = ws_fp8 + r1 * kFp8Stride + swizzle_fp8(r1, k0) + byte_off;
-                    a[m][0] = common::fp8_e4m3x2_to_bf16x2_bits(common::load_vec<std::uint16_t>(p0));
-                    a[m][1] = common::fp8_e4m3x2_to_bf16x2_bits(common::load_vec<std::uint16_t>(p1));
-                    a[m][2] =
-                        common::fp8_e4m3x2_to_bf16x2_bits(common::load_vec<std::uint16_t>(p0 + 8));
-                    a[m][3] =
-                        common::fp8_e4m3x2_to_bf16x2_bits(common::load_vec<std::uint16_t>(p1 + 8));
+                    const unsigned p0_lo = __shfl_sync(0xffffffffu, u0[m], src_lo, 4);
+                    const unsigned p0_hi = __shfl_sync(0xffffffffu, u0[m], src_hi, 4);
+                    const unsigned p1_lo = __shfl_sync(0xffffffffu, u1[m], src_lo, 4);
+                    const unsigned p1_hi = __shfl_sync(0xffffffffu, u1[m], src_hi, 4);
+                    a[m][0] = common::fp8_e4m3x2_to_bf16x2_bits(p0_lo >> shift);
+                    a[m][1] = common::fp8_e4m3x2_to_bf16x2_bits(p1_lo >> shift);
+                    a[m][2] = common::fp8_e4m3x2_to_bf16x2_bits(p0_hi >> shift);
+                    a[m][3] = common::fp8_e4m3x2_to_bf16x2_bits(p1_hi >> shift);
                 }
             }
 #pragma unroll
@@ -613,6 +632,76 @@ __global__ void wide_route_selection(const float* scores, int* ids, float* alpha
         routing::select_experts<Shape, true>(
             scores + std::int64_t(token) * Shape::score_rows, ids + token * K, alpha + token * K,
             beta + token, logits[warp], validity.contains(token));
+    }
+}
+
+// Fused Blackwell multi-CTA DSMEM cluster route selection + expert grouping for T = 17..64.
+// Launches clusterDim = (tokens + 7) / 8 (3..8 CTAs), 256 threads (8 warps = 8 tokens) per CTA.
+__global__ __launch_bounds__(E, 1) void wide_route_select_and_group(
+    const float* scores, int* ids, float* alpha, float* beta, ExpertSubsetKind subset,
+    const int* mask, block_scaled::Groups g, int tokens, int columns, TokenValidity validity) {
+    namespace cg = cooperative_groups;
+    const auto cluster = cg::this_cluster();
+    const int rank     = static_cast<int>(cluster.block_rank());
+    const int num_ctas = static_cast<int>(cluster.dim_blocks().x);
+    const int tid      = threadIdx.x;
+    const int warp     = tid >> 5;
+    const int lane     = tid & 31;
+
+    __shared__ int local_counts[E];
+    __shared__ int local_ids[8 * K];
+    __shared__ int local_ranks[8 * K];
+    __shared__ int expert_offsets[E];
+    __shared__ int cta_expert_base[E];
+    __shared__ int scan[E / 32];
+
+    local_counts[tid] = 0;
+    __syncthreads();
+
+    const int token = rank * 8 + warp;
+    if (token < tokens) {
+        const int my_id = routing::select_experts_warp_max<Shape>(
+            scores + std::int64_t(token) * Shape::score_rows, ids + token * K, alpha + token * K,
+            beta + token, validity.contains(token));
+        if (lane < K) {
+            const int slot  = warp * K + lane;
+            local_ids[slot] = my_id;
+            local_ranks[slot] =
+                expert_in_subset(subset, mask, my_id) ? atomicAdd(local_counts + my_id, 1) : -1;
+        }
+    }
+    __syncthreads();
+    cluster.sync();
+
+    int prefix_before = 0;
+    int total_count   = 0;
+    for (int r = 0; r < num_ctas; ++r) {
+        const int c = (r == rank) ? local_counts[tid]
+                                  : *cluster.map_shared_rank(&local_counts[tid], r);
+        if (r < rank) prefix_before += c;
+        total_count += c;
+    }
+    // Wait for every peer CTA to finish DSMEM reads before any CTA exits or reuses SMEM.
+    cluster.sync();
+
+    if (rank == 0) { publish_groups(g, total_count, columns); }
+    const int end               = small_batch::inclusive_scan_256(total_count, scan);
+    const int base              = end - total_count;
+    expert_offsets[tid]         = base;
+    cta_expert_base[tid]        = base + prefix_before;
+    const bool all_full_or_zero = __syncthreads_and(total_count == 0 || total_count == tokens) != 0;
+    const bool any_full         = __syncthreads_or(total_count == tokens) != 0;
+    const bool ordered          = all_full_or_zero && any_full;
+
+    const int cta_tokens = min(8, tokens - rank * 8);
+    if (tid < cta_tokens * K) {
+        const int a = rank * 8 * K + tid;
+        const int r = local_ranks[tid];
+        const int e = local_ids[tid];
+        const int packed =
+            r >= 0 ? (ordered ? (expert_offsets[e] + a / K) : (cta_expert_base[e] + r)) : -1;
+        g.inverse[a] = packed;
+        if (packed >= 0) g.assignments[packed] = a;
     }
 }
 

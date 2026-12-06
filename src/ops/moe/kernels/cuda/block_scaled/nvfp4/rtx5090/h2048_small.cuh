@@ -77,21 +77,20 @@ __device__ __forceinline__ int assignment_for(SmallExpert group, int token) {
 template <bool Group>
 __global__ void decode_select(const float* scores, int* ids, float* coefficients, float* beta,
                               TokenValidity validity, int tokens, SmallGroups groups) {
-    __shared__ float logits[Group ? (E / 32) : 1][K];
     if (!threadIdx.x) pdl::trigger_dependents();
     pdl::wait_for_dependencies();
     if constexpr (Group) {
         const int warp = threadIdx.x >> 5;
         for (int t = warp; t < tokens; t += (E / 32)) {
-            routing::select_experts<Shape, true>(
+            (void)routing::select_experts_warp_max<Shape>(
                 scores + std::int64_t(t) * Shape::score_rows, ids + t * K, coefficients + t * K,
-                beta + t, logits[warp], validity.contains(t));
+                beta + t, validity.contains(t));
         }
         __syncthreads();
         compact(ids, tokens, groups);
     } else {
-        routing::select_experts<Shape, true>(scores, ids, coefficients, beta, logits[0],
-                                             validity.contains(0));
+        (void)routing::select_experts_warp_max<Shape>(scores, ids, coefficients, beta,
+                                                      validity.contains(0));
     }
 }
 

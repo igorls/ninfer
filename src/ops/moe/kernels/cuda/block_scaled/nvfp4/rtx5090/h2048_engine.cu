@@ -5,6 +5,8 @@
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_wide.cuh"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <stdexcept>
 
 namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048 {
@@ -288,6 +290,69 @@ void launch_small_regime_impl(const Tensor& x, const CudaSwiGLUExperts& experts,
     }
 }
 
+bool supports_route_group_cluster(int device, int cluster_dim) {
+    static std::array<std::atomic<int>, 32> cached_max{};
+    if (device < 0 || device >= static_cast<int>(cached_max.size())) return false;
+    int max_size = cached_max[device].load(std::memory_order_relaxed);
+    if (max_size == 0) {
+        cudaLaunchConfig_t query{};
+        query.gridDim          = dim3(8);
+        query.blockDim         = dim3(E);
+        query.dynamicSmemBytes = 0;
+        int potential          = 0;
+        if (cudaOccupancyMaxPotentialClusterSize(&potential, wide::wide_route_select_and_group,
+                                                 &query) == cudaSuccess &&
+            potential > 0) {
+            max_size = potential;
+        } else {
+            max_size = -1;
+        }
+        cached_max[device].store(max_size, std::memory_order_relaxed);
+    }
+    return max_size >= cluster_dim;
+}
+
+void launch_wide_route_select_and_group(const float* scores, const ExpertRoutes& routes,
+                                        const Tensor& shared_gate, ExpertSubset subset,
+                                        const Storage& s, int tokens, int columns,
+                                        TokenValidity validity, CudaExecutionView execution) {
+    const auto stream  = execution.stream();
+    const int num_ctas = (tokens + 7) / 8;
+    auto* ids          = static_cast<int*>(routes.ids.data);
+    auto* alpha        = static_cast<float*>(routes.coefficients.data);
+    auto* beta         = static_cast<float*>(shared_gate.data);
+    const auto* mask   = static_cast<const int*>(subset.mask.data);
+
+    if (num_ctas >= 2 && num_ctas <= 8 &&
+        supports_route_group_cluster(execution.device().index(), num_ctas)) {
+        cudaLaunchAttribute attrs[1]{};
+        attrs[0].id               = cudaLaunchAttributeClusterDimension;
+        attrs[0].val.clusterDim.x = static_cast<unsigned>(num_ctas);
+        attrs[0].val.clusterDim.y = 1;
+        attrs[0].val.clusterDim.z = 1;
+
+        cudaLaunchConfig_t config{};
+        config.gridDim          = dim3(static_cast<unsigned>(num_ctas));
+        config.blockDim         = dim3(E);
+        config.dynamicSmemBytes = 0;
+        config.stream           = stream;
+        config.attrs            = attrs;
+        config.numAttrs         = 1;
+
+        CUDA_CHECK(cudaLaunchKernelEx(&config, wide::wide_route_select_and_group, scores, ids,
+                                      alpha, beta, subset.kind, mask, s.groups, tokens, columns,
+                                      validity));
+        return;
+    }
+
+    wide::wide_route_selection<<<num_ctas, E, 0, stream>>>(scores, ids, alpha, beta, tokens,
+                                                           validity);
+    CUDA_CHECK(cudaGetLastError());
+    wide::group_small_h2048<<<1, E, 0, stream>>>(ids, subset.kind, mask, s.groups, tokens * K,
+                                                 columns);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace
 
 void launch_control_shared(const Tensor& x, const SwiGLUProfile& routed_profile,
@@ -337,15 +402,24 @@ void launch_control_shared(const Tensor& x, const SwiGLUProfile& routed_profile,
         return;
     }
 
-    // Regime 3 (T >= 17): fused BF16 router + shared gate/up MMA, then top-8 selection.
+    // Regime 3 (T >= 17): fused BF16 router + shared gate/up MMA, then top-8 selection
+    // (+ fused Blackwell DSMEM cluster grouping for T = 17..64).
     const ScaledSwiGLUTerm term{weights.shared, shared_gate};
     launch_wide_shared_gate(x, term, s, &weights.control, routed ? scores : nullptr,
                             static_cast<float*>(shared_gate.data), routed, validity, execution);
     if (!routed) return;
-    wide::wide_route_selection<<<(tokens + 7) / 8, 256, 0, stream>>>(
-        scores, static_cast<int*>(routes.ids.data), static_cast<float*>(routes.coefficients.data),
-        static_cast<float*>(shared_gate.data), tokens, validity);
-    CUDA_CHECK(cudaGetLastError());
+    if (tokens <= kSingleBlock) {
+        const bool use_tma = allow_a4(routed_profile) && tma::supports_bank(weights.routed.bank);
+        const int columns  = use_tma ? tma_columns(tokens) : job_columns(tokens);
+        launch_wide_route_select_and_group(scores, routes, shared_gate, subset, s, tokens, columns,
+                                           validity, execution);
+    } else {
+        wide::wide_route_selection<<<(tokens + 7) / 8, 256, 0, stream>>>(
+            scores, static_cast<int*>(routes.ids.data),
+            static_cast<float*>(routes.coefficients.data), static_cast<float*>(shared_gate.data),
+            tokens, validity);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExperts& experts,
@@ -470,9 +544,11 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
     const int columns     = use_tma ? tma_columns(tokens) : job_columns(tokens);
 
     if (tokens <= kSingleBlock) {
-        wide::group_small_h2048<<<1, E, 0, stream>>>(ids, subset.kind, mask, s.groups, assignments,
-                                                     columns);
-        CUDA_CHECK(cudaGetLastError());
+        if (!shared_prepared) {
+            wide::group_small_h2048<<<1, E, 0, stream>>>(ids, subset.kind, mask, s.groups,
+                                                         assignments, columns);
+            CUDA_CHECK(cudaGetLastError());
+        }
     } else {
         const int tiles = histogram_tiles(assignments);
         wide::count_tiles<<<tiles, E, 0, stream>>>(ids, subset.kind, mask, s.histograms,
