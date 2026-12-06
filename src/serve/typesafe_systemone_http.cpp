@@ -381,7 +381,7 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                                   const std::function<bool()>& is_cancelled) {
         {
             std::lock_guard lock(state_mutex);
-            if (!parent_lifecycle) {
+            if (!parent_lifecycle && !parent_rejected) {
                 parent_lifecycle = begin_request(make_request_log_context(
                     parent_req_id, protocol, gen_req, parent_metadata, prepared, client_name));
             }
@@ -393,18 +393,20 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
         {
             std::lock_guard lock(state_mutex);
             if (!have_first_outcome) {
-                have_first_outcome                              = true;
-                parent_outcome.finish_reason                    = outcome.finish_reason;
-                parent_outcome.stats.engine_request_id          = outcome.stats.engine_request_id;
-                parent_outcome.stats.prefix_reuse_path          = outcome.stats.prefix_reuse_path;
+                have_first_outcome                               = true;
+                parent_outcome.finish_reason                     = outcome.finish_reason;
+                parent_outcome.stats.engine_request_id           = outcome.stats.engine_request_id;
+                parent_outcome.stats.prefix_reuse_path           = outcome.stats.prefix_reuse_path;
                 parent_outcome.stats.timings.first_token_seconds =
                     outcome.stats.timings.first_token_seconds;
+                parent_outcome.service_prepare_seconds           = outcome.service_prepare_seconds;
             }
             parent_outcome.completion_tokens += std::max(0, outcome.completion_tokens);
             parent_outcome.reasoning_tokens += std::max(0, outcome.reasoning_tokens);
             parent_outcome.stats.computed_prefill_tokens += outcome.stats.computed_prefill_tokens;
             parent_outcome.stats.reused_prompt_tokens += outcome.stats.reused_prompt_tokens;
-            parent_outcome.stats.timings.prepare_seconds += outcome.stats.timings.prepare_seconds;
+            parent_outcome.stats.timings.prepare_seconds = std::max(
+                parent_outcome.stats.timings.prepare_seconds, outcome.stats.timings.prepare_seconds);
             parent_outcome.stats.timings.vision_seconds += outcome.stats.timings.vision_seconds;
             parent_outcome.stats.timings.prefill_seconds += outcome.stats.timings.prefill_seconds;
             parent_outcome.stats.timings.decode_seconds += outcome.stats.timings.decode_seconds;
@@ -413,7 +415,6 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
             parent_outcome.stats.thinking.injected_tokens += outcome.stats.thinking.injected_tokens;
             parent_outcome.stats.thinking.applied =
                 parent_outcome.stats.thinking.applied || outcome.stats.thinking.applied;
-            parent_outcome.service_prepare_seconds += outcome.service_prepare_seconds;
         }
         return outcome;
     };
@@ -641,24 +642,24 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                 digit_ids.push_back(id);
                 digit_of.emplace(id, digit);
             }
-            // Verify once that '[' and ", " never merge across a BPE boundary with any digit so
+            // Verify once that `head` and ", " never merge across a BPE boundary with any digit so
             // Box tree nodes can clone `head_prompt` and append raw tokens with 100% token identity.
             bool can_append_box_tokens = service_->supports_continuation_token_append();
             std::vector<ninfer::TokenId> comma_space_tokens;
             if (can_append_box_tokens) {
-                const auto open_tokens = service_->tokenize_text("[");
+                const auto head_tokens = service_->tokenize_text(head);
                 comma_space_tokens     = service_->tokenize_text(", ");
-                can_append_box_tokens  = !open_tokens.empty() && !comma_space_tokens.empty();
+                can_append_box_tokens  = !head_tokens.empty() && !comma_space_tokens.empty();
                 for (int d = 0; can_append_box_tokens && d < 10; ++d) {
                     const char ch             = static_cast<char>('0' + d);
                     const ninfer::TokenId did = digit_ids[static_cast<std::size_t>(d)];
-                    const auto open_d         = service_->tokenize_text(std::string("[") + ch);
+                    const auto head_d         = service_->tokenize_text(head + ch);
                     const auto comma_d        = service_->tokenize_text(std::string(", ") + ch);
                     const auto d_comma        = service_->tokenize_text(std::string(1, ch) + ", ");
                     can_append_box_tokens =
-                        open_d.size() == open_tokens.size() + 1 &&
-                        std::equal(open_tokens.begin(), open_tokens.end(), open_d.begin()) &&
-                        open_d.back() == did &&
+                        head_d.size() == head_tokens.size() + 1 &&
+                        std::equal(head_tokens.begin(), head_tokens.end(), head_d.begin()) &&
+                        head_d.back() == did &&
                         comma_d.size() == comma_space_tokens.size() + 1 &&
                         std::equal(comma_space_tokens.begin(), comma_space_tokens.end(),
                                    comma_d.begin()) &&
@@ -836,6 +837,8 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
             const double wall_seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - request_started)
                     .count();
+            parent_outcome.service_prepare_seconds =
+                std::min(parent_outcome.service_prepare_seconds, wall_seconds);
             parent_outcome.stats.timings.total_seconds =
                 std::max(0.0, wall_seconds - parent_outcome.service_prepare_seconds);
             parent_lifecycle->done(parent_outcome);
