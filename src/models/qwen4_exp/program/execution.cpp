@@ -437,7 +437,7 @@ void RankProgramImpl::prepare_main() {
     if (parameters.dflash2_drafter && layout.dflash2 && need_dflash2_context &&
         !std::holds_alternative<ScoreWork>(f.request.work.operation)) {
         const auto feat_width = dimension(parameters.dflash2_drafter->config().feature_width());
-        dflash2_features      = f.sequence
+        dflash2_features      = (f.sequence || f.packed)
                                     ? device_tensor(layout.dflash2->prefill_features)
                                           .slice(1, 0, f.tokens)
                                     : packed_tensor(layout.dflash2->pending_features,

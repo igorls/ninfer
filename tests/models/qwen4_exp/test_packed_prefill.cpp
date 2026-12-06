@@ -58,6 +58,7 @@ void work_contract() {
     forward.rows[3].ids           = {11};
     forward.prefetch =
         q4::PlePrefetch{forward.rows[1].member, 8, {80, 80}, std::vector<TokenId>(chunk, 81)};
+    forward.need_speculative_context = false;
     q4::Work work{{}, forward};
     q4::plan_work_batch(work, *spec.batches);
     spec.validate(work, rt::FrameKind::Compute);
@@ -100,6 +101,8 @@ void work_contract() {
         spec.validate(decoded, request, input);
         spec.validate(decoded, result, adopted);
         const auto& op = std::get<q4::ForwardWork>(decoded.operation);
+        require(!op.need_speculative_context,
+                "wire lost need_speculative_context=false flag");
         require(op.prefetch && op.prefetch->member.sequence == forward.rows[1].member.sequence &&
                     op.prefetch->ids == forward.prefetch->ids,
                 "wire lost the nonprimary prefetch");
@@ -186,7 +189,15 @@ public:
             for (const auto& row : q4::work_rows(work_)) {
                 auto& output     = result_.rows.emplace_back();
                 output.processed = row.ids.size();
-                if (row.sample) output.tokens = {static_cast<TokenId>(10 + result_.rows.size())};
+                if (row.sample) {
+                    const auto sampled = static_cast<TokenId>(10 + result_.rows.size());
+                    output.tokens      = {sampled};
+                    if (row.logprobs.enabled) {
+                        TokenLogprobs dist;
+                        dist.sampled = {.token = sampled, .logprob = -0.25F, .raw_logprob = -0.25F};
+                        output.logprobs.push_back(std::move(dist));
+                    }
+                }
                 if (hidden_layers.empty()) continue;
                 output.prompt_hidden_size = hidden_width;
                 for (std::uint32_t t = 0; t < output.processed; ++t)
