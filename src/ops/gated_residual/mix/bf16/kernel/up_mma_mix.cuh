@@ -119,8 +119,10 @@ __launch_bounds__(FoldedUpSchedule<Features, Tokens>::kThreads) __global__
         };
         finish(row, token);
         finish(row, token + 1);
-        finish(row + 8, token);
-        finish(row + 8, token + 1);
+        if constexpr (Features >= 16) {
+            finish(row + 8, token);
+            finish(row + 8, token + 1);
+        }
     }
 }
 } // namespace ninfer::ops::detail::hc::mix::bf16

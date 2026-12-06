@@ -36,13 +36,14 @@ void add_multi_output_cases(Suite& suite) {
                         {{0, 4096, 256}, {4096, 4096, 256}, {8192, 512, 128}, {8704, 512, 128}},
                         fp8_a16};
         std::vector<Invocation> calls{{.t = 0, .validate_operands = true}};
-        for (int t : {1, 16, 48, 49, 64, 65, 96, 97, 128, 129, 192, 193, 512, 513})
+        for (int t : {1, 2, 3, 4, 8, 9, 16, 17, 24, 32, 33, 48, 49, 64, 65, 96, 97, 128, 129, 192,
+                      193, 512, 513})
             calls.push_back({.t          = t,
                              .policy     = t > 48 ? Policy::AllowA8 : Policy::A16Only,
                              .input_seed  = 467U,
                              .sample_rows = 31,
                              .full_rows   = t == 1});
-        for (int t : {1, 49, 129})
+        for (int t : {1, 8, 24, 49, 129})
             calls.push_back({.t            = t,
                              .policy       = t > 48 ? Policy::AllowA8 : Policy::A16Only,
                              .graph        = true,

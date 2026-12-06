@@ -60,14 +60,16 @@ int suite(Kind kind, Geometry g, CudaExecutionView e) {
     int failed         = 0;
     failed += prefill_prefix(weights, catalog, e);
     for (int m :
-         {1,   2,   3,   4,   5,   6,   7,   8,   16,  31,  32,  33,  47,  48,  49,  63,  64,
-          65,  95,  96,  97,  127, 128, 129, 159, 160, 161, 191, 192, 193, 223, 224, 225, 255,
+         {1,   2,   3,   4,   5,   6,   7,   8,   16,  17,  24,  31,  32,  33,  47,  48,  49,  63,
+          64,  65,  95,  96,  97,  127, 128, 129, 159, 160, 161, 191, 192, 193, 223, 224, 225, 255,
           256, 257, 319, 320, 321, 383, 384, 385, 447, 448, 449, 511, 512, 513, 671, 672, 673,
           767, 768, 769, 1024, 1199, 1200, 1201, 1359, 1360, 1361, 1536, 1631, 1632, 1633, 1792,
           2048})
         failed += run(weights, catalog, ref, m, e);
     failed += run(weights, catalog, ref, 1, e, true);
+    failed += run(weights, catalog, ref, 3, e, true);
     failed += run(weights, catalog, ref, 8, e, true);
+    failed += run(weights, catalog, ref, 24, e, true);
     failed += run(weights, catalog, ref, 7 * 8, e, true);
     failed += run(weights, catalog, ref, 385, e, true);
     failed += validate(weights, ref, e);

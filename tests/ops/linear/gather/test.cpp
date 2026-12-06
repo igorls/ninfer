@@ -145,17 +145,23 @@ int run_epilogue(const std::vector<std::int32_t>& ids, const std::vector<float>&
     const auto device = cuda_environment().context.device();
     DeviceBuffer winners(device, tokens * sizeof(std::int32_t)),
         probabilities(device, tokens * sizeof(float));
+    DeviceBuffer greedy_winners(device, tokens * sizeof(std::int32_t)),
+        greedy_probabilities(device, tokens * sizeof(float));
     DeviceBuffer mask(device, tokens * sizeof(std::int32_t));
     std::vector<std::int32_t> valid(tokens, 1);
     if (graph && tokens > 1) valid.back() = 0;
     mask.copy_from_host(valid.data(), mask.size());
     Tensor winner(winners.span(), DType::I32, {tokens});
     Tensor confidence(probabilities.span(), DType::FP32, {tokens});
+    Tensor greedy_winner(greedy_winners.span(), DType::I32, {tokens});
+    Tensor greedy_confidence(greedy_probabilities.span(), DType::FP32, {tokens});
     Tensor active(mask.span(), DType::I32, {tokens});
     const auto launch = [&](CudaExecutionView exec) {
         ops::linear_indexed_gather_topk(logits, id_tensor, top_ids, top_scores, workspace, exec);
         ops::linear_indexed_gather_confidence(logits, id_tensor, top_ids, top_scores, &active,
                                               winner, confidence, exec);
+        ops::linear_indexed_gather_greedy(logits, id_tensor, &active, greedy_winner,
+                                          greedy_confidence, exec);
     };
     if (graph) {
         cudaStream_t stream = nullptr;
@@ -178,8 +184,10 @@ int run_epilogue(const std::vector<std::int32_t>& ids, const std::vector<float>&
         launch(cuda_environment().default_execution);
         cuda_synchronize();
     }
-    const auto proposal    = from_device<std::int32_t>(winner.data, tokens);
-    const auto probability = from_device<float>(confidence.data, tokens);
+    const auto proposal        = from_device<std::int32_t>(winner.data, tokens);
+    const auto probability     = from_device<float>(confidence.data, tokens);
+    const auto greedy_proposal = from_device<std::int32_t>(greedy_winner.data, tokens);
+    const auto greedy_prob     = from_device<float>(greedy_confidence.data, tokens);
     const auto got_ids = from_device<std::int32_t>(top_ids.data, static_cast<std::size_t>(16) * tokens);
     const auto got_scores = from_device<float>(top_scores.data, static_cast<std::size_t>(16) * tokens);
     int failures = 0;
@@ -206,6 +214,12 @@ int run_epilogue(const std::vector<std::int32_t>& ids, const std::vector<float>&
         }
         if (proposal[token] != selected || !(std::abs(probability[token] - expected) <= 2e-6)) {
             std::cerr << label << " confidence mismatch at lane " << token << '\n';
+            ++failures;
+        }
+        if (greedy_proposal[token] != selected || !(std::abs(greedy_prob[token] - expected) <= 2e-6)) {
+            std::cerr << label << " greedy mismatch at lane " << token
+                      << " id got=" << greedy_proposal[token] << " expected=" << selected
+                      << " prob got=" << greedy_prob[token] << " expected=" << expected << '\n';
             ++failures;
         }
         for (int rank = 0; rank < 16; ++rank) {
@@ -252,6 +266,29 @@ int main() {
             }
         }
         failures += run_case(head, per_token, 4, false, "per-token T=4");
+        // Exercise Qwen4 MTP shortlist layout: shared fixed prefix + partially-shared/distinct
+        // dynamic tail + OOB/negative padding at T=8 (single 8-token tile) and T=12 (multi-tile).
+        for (int tokens : {8, 12}) {
+            constexpr int kC = 67;
+            std::vector<std::int32_t> shortlist(static_cast<std::size_t>(kC) * tokens, -1);
+            for (int token = 0; token < tokens; ++token) {
+                for (int row = 0; row < 40; ++row) {
+                    shortlist[static_cast<std::size_t>(row) + static_cast<std::size_t>(token) * kC] =
+                        row % kRows;
+                }
+                for (int row = 40; row < 52; ++row) {
+                    shortlist[static_cast<std::size_t>(row) + static_cast<std::size_t>(token) * kC] =
+                        (row + (token & 3) * 5) % kRows;
+                }
+                for (int row = 52; row < 60; ++row) {
+                    shortlist[static_cast<std::size_t>(row) + static_cast<std::size_t>(token) * kC] =
+                        (token == 0 || token == 5) ? -1 : ((row * 3 + token * 7) % kRows);
+                }
+                shortlist[60 + static_cast<std::size_t>(token) * kC] = kRows;
+            }
+            const std::string name = "per-token shortlist T=" + std::to_string(tokens);
+            failures += run_case(head, shortlist, tokens, false, name.c_str());
+        }
 
         DeviceBuffer hidden_buf(cuda_environment().context.device(),
                                 static_cast<std::size_t>(kHidden) * 3 * 2);

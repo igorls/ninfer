@@ -181,4 +181,35 @@ void linear_indexed_gather_confidence(const Tensor& logits, const Tensor& candid
         execution.stream());
 }
 
+void linear_indexed_gather_greedy(const Tensor& logits, const Tensor& candidate_ids,
+                                  const Tensor* valid, Tensor& draft_ids, Tensor& confidences,
+                                  CudaExecutionView execution) {
+    const std::int32_t candidates = logits.ne[0];
+    const std::int32_t tokens     = logits.ne[1];
+    const bool shared             = candidate_ids.ne[1] == 1;
+    const auto matrix             = [&](const Tensor& t, DType type, int rows, int cols) {
+        return t.device == execution.device() && t.dtype == type && t.ne[0] == rows &&
+               t.ne[1] == cols && t.ne[2] == 1 && t.ne[3] == 1 && t.is_contiguous() &&
+               aligned_to(t.data, 4);
+    };
+    if (candidates <= 0 || tokens <= 0 || !matrix(logits, DType::FP32, candidates, tokens) ||
+        !matrix(candidate_ids, DType::I32, candidates, shared ? 1 : tokens) ||
+        !matrix(draft_ids, DType::I32, tokens, 1) || !matrix(confidences, DType::FP32, tokens, 1) ||
+        (valid && !matrix(*valid, DType::I32, tokens, 1)))
+        throw std::invalid_argument("linear_indexed_gather greedy: invalid operands");
+    for (auto* input : {&logits, &candidate_ids, valid}) {
+        if (input && (overlaps(draft_ids.data, draft_ids.bytes(), input->data, input->bytes()) ||
+                      overlaps(confidences.data, confidences.bytes(), input->data, input->bytes())))
+            throw std::invalid_argument("linear_indexed_gather greedy: overlapping operands");
+    }
+    if (overlaps(draft_ids.data, draft_ids.bytes(), confidences.data, confidences.bytes()))
+        throw std::invalid_argument("linear_indexed_gather greedy: overlapping outputs");
+    const auto* valid_ids = valid ? static_cast<const std::int32_t*>(valid->data) : nullptr;
+    detail::linear_indexed_gather_greedy_launch(
+        static_cast<const float*>(logits.data),
+        static_cast<const std::int32_t*>(candidate_ids.data), valid_ids,
+        static_cast<std::int32_t*>(draft_ids.data), static_cast<float*>(confidences.data),
+        candidates, tokens, shared ? 0 : candidates, execution.stream());
+}
+
 } // namespace ninfer::ops

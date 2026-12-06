@@ -22,11 +22,13 @@ using SplitSchedule =
     Bf16A16MmaSchedule<Rows, Tokens, K, 16, 8, 3, MinBlocks, Cache::cg, Cache::cg,
                        Bf16MmaFragmentPipeline::PingPong, Bf16MmaRaster::TokenFast>;
 
-template <int ResidualWidth>
-using DownSimt = Bf16ScheduleInstance<
-    Bf16A16SimtSchedule<8, 2, 1, 8, 4, 2, Bf16SimtActivationAccess::DirectStream,
+// 1 row/CTA (260 CTAs for H=2048, 324 CTAs for H=2560) fills 100% of 188-SM PRO 6000 and
+// 170-SM RTX 5090 in a single wave instead of 65 CTAs (35% SM utilization).
+template <int ResidualWidth, int TokenBatch, int Capacity, bool Exact>
+using DownSimtExact = Bf16ScheduleInstance<
+    Bf16A16SimtSchedule<2, 2, 1, 8, 4, TokenBatch, Bf16SimtActivationAccess::DirectStream,
                         Bf16WeightCache::Default, Bf16PhaseOrder::Sequential, 1, 4, 1, 2, 2>,
-    ResidualWidth>;
+    ResidualWidth, Capacity, Exact>;
 
 template <int Width, int Rank, Kind Form, bool TriggerPdl>
 void down(Operands o, Down schedule, Scratch scratch, cudaStream_t stream) {
@@ -41,11 +43,42 @@ void down(Operands o, Down schedule, Scratch scratch, cudaStream_t stream) {
                                        scratch.partials.bytes};
     switch (schedule) {
     case Down::Simt:
-        launch_bf16_a16_simt<DownSimt<ResidualWidth>>(p, output, identity, stream);
+        if (o.columns == 1) {
+            launch_bf16_a16_simt<DownSimtExact<ResidualWidth, 1, 1, true>>(p, output, identity,
+                                                                           stream);
+        } else if (o.columns == 2) {
+            launch_bf16_a16_simt<DownSimtExact<ResidualWidth, 2, 2, true>>(p, output, identity,
+                                                                           stream);
+        } else if (o.columns == 3) {
+            launch_bf16_a16_simt<DownSimtExact<ResidualWidth, 2, 3, true>>(p, output, identity,
+                                                                           stream);
+        } else {
+            launch_bf16_a16_simt<DownSimtExact<ResidualWidth, 2, 0, false>>(p, output, identity,
+                                                                            stream);
+        }
         break;
     case Down::Split8x32:
-        launch_bf16_a16_split_k_mma<DownSchedule<ResidualWidth, Form, SplitSchedule<32, 32, 64, 1>>,
-                                    8>(p, output, identity, partials, stream);
+        if (o.columns <= 16) {
+            launch_bf16_a16_split_k_mma<
+                DownSchedule<ResidualWidth, Form, SplitSchedule<16, 16, 64, 2>>, 8>(
+                p, output, identity, partials, stream);
+        } else if (o.columns <= 32) {
+            launch_bf16_a16_split_k_mma<
+                DownSchedule<ResidualWidth, Form, SplitSchedule<16, 32, 64, 2>>, 8>(
+                p, output, identity, partials, stream);
+        } else if (o.columns <= 48) {
+            launch_bf16_a16_split_k_mma<
+                DownSchedule<ResidualWidth, Form, SplitSchedule<16, 48, 64, 1>>, 8>(
+                p, output, identity, partials, stream);
+        } else if (o.columns <= 64) {
+            launch_bf16_a16_split_k_mma<
+                DownSchedule<ResidualWidth, Form, SplitSchedule<16, 64, 64, 1>>, 8>(
+                p, output, identity, partials, stream);
+        } else {
+            launch_bf16_a16_split_k_mma<
+                DownSchedule<ResidualWidth, Form, SplitSchedule<32, 32, 64, 1>>, 8>(
+                p, output, identity, partials, stream);
+        }
         break;
     case Down::TmaSplit2:
         launch_bf16_a16_tma_split_k_mma<
@@ -151,16 +184,30 @@ void launch_geometry(Kind kind, Operands o, Plan p, Scratch scratch, cudaStream_
     }
     switch (p.up) {
     case Up::Folded16x16:
+        // Features=8 yields 256 CTAs (H=2048) / 320 CTAs (H=2560), saturating 188-SM PRO 6000
+        // and 170-SM RTX 5090 in 1 wave instead of 128 CTAs (68% utilization).
         if (pdl_pair)
-            folded_up<Width, Rank, 16, 16, true>(o, scratch, stream);
+            folded_up<Width, Rank, 8, 16, true>(o, scratch, stream);
         else
-            folded_up<Width, Rank, 16, 16, false>(o, scratch, stream);
+            folded_up<Width, Rank, 8, 16, false>(o, scratch, stream);
         break;
     case Up::Folded32x32:
-        if (pdl_pair)
-            folded_up<Width, Rank, 32, 32, true>(o, scratch, stream);
-        else
-            folded_up<Width, Rank, 32, 32, false>(o, scratch, stream);
+        if (o.columns <= 32) {
+            if (pdl_pair)
+                folded_up<Width, Rank, 8, 32, true>(o, scratch, stream);
+            else
+                folded_up<Width, Rank, 8, 32, false>(o, scratch, stream);
+        } else if (o.columns <= 48) {
+            if (pdl_pair)
+                folded_up<Width, Rank, 8, 48, true>(o, scratch, stream);
+            else
+                folded_up<Width, Rank, 8, 48, false>(o, scratch, stream);
+        } else {
+            if (pdl_pair)
+                folded_up<Width, Rank, 32, 32, true>(o, scratch, stream);
+            else
+                folded_up<Width, Rank, 32, 32, false>(o, scratch, stream);
+        }
         break;
     case Up::TmaFolded16x64:
         tma_folded_up<Width, Rank, 16>(o, scratch, stream);

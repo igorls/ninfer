@@ -27,4 +27,11 @@ void linear_indexed_gather_confidence_launch(const float* logits, const std::int
                                              std::int32_t tokens, std::int32_t id_token_stride,
                                              cudaStream_t stream);
 
+// Single-pass fused top-1 argmax (exact lower-id tie-break) + online-LSE confidence.
+void linear_indexed_gather_greedy_launch(const float* logits, const std::int32_t* ids,
+                                         const std::int32_t* valid, std::int32_t* draft_ids,
+                                         float* confidences, std::int32_t candidates,
+                                         std::int32_t tokens, std::int32_t id_token_stride,
+                                         cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

@@ -75,26 +75,28 @@ struct Fp8GdnBatchSnapshotOutput
     }
 };
 
-template <int InputRows, class Scale, int BatchTile, int ValueRows>
+template <int InputRows, class Scale, int ValueRows>
 void fp8_gdn_snapshot_batch_one(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                                 const ConstStateFieldView& conv_states, const Tensor& valid_columns,
                                 const gdn_input::HistoryDestination& destination,
                                 Tensor& query, Tensor& key, Tensor& value, Tensor& z,
                                 cudaStream_t stream) {
     using Geometry = GdnConvGeometry<ValueRows>;
-    using Schedule =
-        Fp8A16SimtSchedule<4, 2, 8, BatchTile, 4, Fp8SimtActivationAccess::SharedPhase,
-                           Fp8CodeCache::Default, 2, Fp8SimtBlockOrder::RowsContiguous, 2>;
+    // Single-pass Tensor Core sliced-K MMA for W=1, B=2..8 eliminates the register-heavy
+    // SharedPhase SIMT slowdown (1,511 us -> ~650 us at B=8) while keeping FP32 intermediates
+    // through convolution before final BF16 rounding.
+    using Schedule = Fp8A16SlicedKMmaSchedule<4, 8, 2, Cache::ca, Cache::cg,
+                                              Fp8ActivationStage::PaddedZero, 2>;
     const auto publish = make_snapshot_history_publish(destination, Geometry::channels);
     Fp8GdnBatchSnapshotOutput<ValueRows> output{make_gdn_conv_output<Geometry, 1>(
         conv_weight, conv_states, valid_columns, query, key, value, z, publish)};
     Tensor flat(x.data, x.device, DType::BF16, {InputRows, x.ne[2]});
-    launch_fp8_a16_simt<Fp8ScheduleInstance<Schedule, InputRows>>(
+    launch_fp8_a16_sliced_k_mma<Fp8ScheduleInstance<Schedule, InputRows>>(
         fp8_a16_operands<Scale>(flat, weight), output, LinearIdentityEpilogue{}, stream);
 }
 
 // A CTA owns one sequence's full speculative window. Independent sequences reuse the same
-// reduction order as W=1; convolution never crosses from one batch row to the next.
+// reduction order; convolution never crosses from one batch row to the next.
 template <int ValueRows, int Width, class Publish>
 struct Fp8GdnWindowOutput : GdnConvOutput<GdnConvGeometry<ValueRows>, Width, Publish, true> {
     using Geometry = GdnConvGeometry<ValueRows>;
@@ -119,29 +121,104 @@ struct Fp8GdnWindowEpilogue {
     }
 };
 
+// Collective epilogue for fp8_a16_mma_kernel: stages the row-scaled FP32 MMA tile [BM, BN] into
+// shared memory so each thread can run the Width-token causal conv and state/record publish for
+// one (row, batch) sequence in a single weight pass across all B sequences (B*Width <= BN <= 48).
+template <int Width>
+struct Fp8GdnWindowMmaEpilogue {
+    template <class Schedule, bool FullTokens, class Output>
+    __device__ __forceinline__ void
+    finish_tile(const Output& output, unsigned char* shared_raw,
+                const float (&accumulators)[Schedule::kMmaRows][Schedule::kMmaTokens][4],
+                int row_begin, int token_begin, int, int tokens) const {
+        constexpr int BM = Schedule::kBlockRows;
+        constexpr int BN = Schedule::kBlockTokens;
+        constexpr int WM = Schedule::kWarpRows;
+        constexpr int WN = Schedule::kWarpTokens;
+        constexpr int MT = Schedule::kMmaRows;
+        constexpr int NT = Schedule::kMmaTokens;
+        static_assert(BM * BN * static_cast<int>(sizeof(float)) <= Schedule::kSharedBytes);
+
+        const int tid  = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int wm   = warp / Schedule::kWarpsTokens;
+        const int wn   = warp - wm * Schedule::kWarpsTokens;
+        const int gid  = lane >> 2;
+        const int lid  = lane & 3;
+
+        __syncthreads();
+        auto* staged = reinterpret_cast<float*>(shared_raw);
+#pragma unroll
+        for (int mi = 0; mi < MT; ++mi) {
+            const int r0 = wm * WM + mi * 16 + gid;
+            const int r1 = r0 + 8;
+#pragma unroll
+            for (int ni = 0; ni < NT; ++ni) {
+                const int t0  = wn * WN + ni * 8 + 2 * lid;
+                const auto& v = accumulators[mi][ni];
+                staged[r0 * BN + t0]     = v[0];
+                staged[r0 * BN + t0 + 1] = v[1];
+                staged[r1 * BN + t0]     = v[2];
+                staged[r1 * BN + t0 + 1] = v[3];
+            }
+        }
+        __syncthreads();
+
+        const int tile_tokens = FullTokens ? BN : min(BN, tokens - token_begin);
+        const int batch_count = tile_tokens / Width;
+        const int total_items = BM * batch_count;
+        for (int item = tid; item < total_items; item += Schedule::kThreads) {
+            const int local_row   = item / batch_count;
+            const int local_batch = item - local_row * batch_count;
+            const int local_t0    = local_batch * Width;
+            float projected[Width];
+#pragma unroll
+            for (int w = 0; w < Width; ++w) {
+                projected[w] = staged[local_row * BN + local_t0 + w];
+            }
+            output.store_window(row_begin + local_row, token_begin + local_t0, projected);
+        }
+    }
+};
+
 template <int InputRows, class Scale, int Width, int ValueRows, class Publish>
 void fp8_gdn_conv_window(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                          const ConstStateFieldView& conv_states, const Tensor& valid_columns,
                          Tensor& query, Tensor& key, Tensor& value,
                          Tensor& z, Publish publish, cudaStream_t stream) {
     using Geometry = GdnConvGeometry<ValueRows>;
+    Fp8GdnWindowOutput<ValueRows, Width, Publish> output{make_gdn_conv_output<Geometry, Width, true>(
+        conv_weight, conv_states, valid_columns, query, key, value, z, publish)};
+    const int total_tokens = x.ne[1] * x.ne[2];
+    Tensor flat(x.data, x.device, DType::BF16, {InputRows, total_tokens});
+    // Multi-sequence windows (B >= 2, M = B*W in 4..48) run a single Tensor Core MMA pass over
+    // the weight matrix instead of B separate SIMT passes (e.g. 8x -> 1x at B=8, W=3).
+    if (x.ne[2] >= 2) {
+        const auto launch_mma = [&]<class Schedule>() {
+            launch_fp8_a16_mma<Fp8ScheduleInstance<Schedule, InputRows>>(
+                fp8_a16_operands<Scale>(flat, weight), output, Fp8GdnWindowMmaEpilogue<Width>{},
+                stream);
+        };
+        if (total_tokens <= 16)
+            return launch_mma.template operator()<Fp8A16MmaSchedule<32, 16, 128, 16, 8, 2, 2>>();
+        if (total_tokens <= 24)
+            return launch_mma.template operator()<Fp8A16MmaSchedule<32, 24, 128, 16, 8, 2, 2>>();
+        if (total_tokens <= 32)
+            return launch_mma.template operator()<Fp8A16MmaSchedule<32, 32, 128, 16, 8, 2, 2>>();
+        return launch_mma.template operator()<Fp8A16MmaSchedule<32, 48, 128, 16, 16, 2, 2>>();
+    }
     using Schedule =
         Fp8A16SimtSchedule<4, 2, 8, Width, 4, Fp8SimtActivationAccess::SharedPhase,
                            Fp8CodeCache::Default, 2, Fp8SimtBlockOrder::RowsContiguous, 2>;
-    Fp8GdnWindowOutput<ValueRows, Width, Publish> output{make_gdn_conv_output<Geometry, Width, true>(
-        conv_weight, conv_states, valid_columns, query, key, value, z, publish)};
-    Tensor flat(x.data, x.device, DType::BF16, {InputRows, x.ne[1] * x.ne[2]});
     if constexpr (NINFER_TARGET_RTX5090 && InputRows == 2048 && (Width == 3 || Width == 4)) {
-        if (x.ne[2] == 1) {
-            using Direct =
-                Fp8A16SimtSchedule<8, 1, 8, Width, 4, Fp8SimtActivationAccess::TokenPacked,
-                                   Fp8CodeCache::Default, 2, Fp8SimtBlockOrder::RowsContiguous, 2>;
-            using Tile = std::conditional_t<Width == 3, Direct, Schedule>;
-            launch_fp8_a16_simt<Fp8ScheduleInstance<Tile, InputRows, Width, true>>(
-                fp8_a16_operands<Scale>(flat, weight), output, Fp8GdnWindowEpilogue<Width>{},
-                stream);
-            return;
-        }
+        using Direct =
+            Fp8A16SimtSchedule<8, 1, 8, Width, 4, Fp8SimtActivationAccess::TokenPacked,
+                               Fp8CodeCache::Default, 2, Fp8SimtBlockOrder::RowsContiguous, 2>;
+        using Tile = std::conditional_t<Width == 3, Direct, Schedule>;
+        launch_fp8_a16_simt<Fp8ScheduleInstance<Tile, InputRows, Width, true>>(
+            fp8_a16_operands<Scale>(flat, weight), output, Fp8GdnWindowEpilogue<Width>{}, stream);
+        return;
     }
     launch_fp8_a16_simt<Fp8ScheduleInstance<Schedule, InputRows>>(
         fp8_a16_operands<Scale>(flat, weight), output, Fp8GdnWindowEpilogue<Width>{}, stream);
@@ -184,18 +261,9 @@ void fp8_gdn_snapshot_fused(const Tensor& x, const Weight& weight, const Tensor&
             return;
         }
         if (x.ne[1] == 1 && x.ne[2] > 1 && x.ne[2] <= 8) {
-            const auto launch = [&]<int BatchTile>() {
-                fp8_gdn_snapshot_batch_one<InputRows, Scale, BatchTile, ValueRows>(
-                    x, weight, conv_weight, conv_states, valid_columns, destination, query, key,
-                    value, z, stream);
-            };
-            if (x.ne[2] <= 2) {
-                launch.template operator()<2>();
-            } else if (x.ne[2] <= 4) {
-                launch.template operator()<4>();
-            } else {
-                launch.template operator()<8>();
-            }
+            fp8_gdn_snapshot_batch_one<InputRows, Scale, ValueRows>(
+                x, weight, conv_weight, conv_states, valid_columns, destination, query, key, value,
+                z, stream);
             return;
         }
     }

@@ -69,4 +69,15 @@ void linear_indexed_gather_confidence(const Tensor& logits, const Tensor& candid
                                       const Tensor* valid, Tensor& draft_ids, Tensor& confidences,
                                       CudaExecutionView execution);
 
+/**
+ * Fused single-pass greedy top-1 and shortlist probability reduction.
+ * Computes the winning candidate id (highest logit, ties prefer lower id) and its softmax
+ * probability over all non-negative candidate ids without workspace or top-16 sorting.
+ * `valid` is optional contiguous I32 `[T]`; a zero lane writes id 0 and confidence 0.
+ * Graph-capturable and allocates nothing.
+ */
+void linear_indexed_gather_greedy(const Tensor& logits, const Tensor& candidate_ids,
+                                  const Tensor* valid, Tensor& draft_ids, Tensor& confidences,
+                                  CudaExecutionView execution);
+
 } // namespace ninfer::ops
