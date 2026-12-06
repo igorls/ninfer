@@ -166,8 +166,11 @@ void forward_resident(RankProgramImpl& p, execution::TextRun& run, execution::Ba
 ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange buckets,
                                     execution::BatchView batch) {
     ResidentTargetCapture capture;
+    // Do not mutate captured kernel nodes via cudaGraphExecUpdate at replay time: on Windows WDDM
+    // CUDA 13.3 updating graphs that contain switchable sections / conditional nodes breaks
+    // batch<=2 replay (egress stops updating). Stream-level L2 persistence is still applied in
+    // prepare_main() via apply_gdn_l2_persistence().
     auto gdn_policy = std::make_shared<SectionRecorder>();
-    if (batch.batch <= 2) capture.access_policy_recorder = gdn_policy.get();
     std::vector<execution::QsaReadout> expected;
     {
         // The fused proposal and target reuse workspace. Bind the target without holding its

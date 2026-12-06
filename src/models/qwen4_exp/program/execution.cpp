@@ -383,10 +383,6 @@ void RankProgramImpl::prepare_main() {
         f.target_replay     = {.bucket        = ops::select_context_bucket(f.visible),
                                .head          = f.verify || forward->sample != SampleKind::None,
                                .active_tokens = dimension(f.batch.active_tokens)};
-        if (l2_persistence_enabled && device.max_persisting_l2_cache_size() > 0) {
-            f.target_replay.access_policy_window = l2_window.value_or(cudaAccessPolicyWindow{
-                nullptr, 0, 0.0F, cudaAccessPropertyNormal, cudaAccessPropertyNormal});
-        }
         if (!host_ple) {
             const bool needs_mask = std::ranges::any_of(f.rows, &WorkRow::constrained);
             // Ordinary decode ingress already carries every sampling control except a host
