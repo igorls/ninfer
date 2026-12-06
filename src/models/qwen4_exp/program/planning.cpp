@@ -81,14 +81,20 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
     }
     if (profile.mtp && profile.mtp->runtime_shortlist && profile.local.size != 1)
         throw std::invalid_argument("Qwen4Exp runtime shortlist requires an unsharded head");
-    if (o.speculative.lookup_min_match &&
-        (o.speculative.lookup_min_match > speculative::kLookupMinMatchMaximum ||
-         (o.speculative.backend != SpeculativeBackend::Mtp &&
-          o.speculative.backend != SpeculativeBackend::DFlash2) ||
-         (o.speculative.backend == SpeculativeBackend::Mtp && !o.use_cuda_graph) ||
-         profile.local.size != 1 || profile.ple_placement != ple::Placement::Device))
-        throw std::invalid_argument("Qwen4Exp lookup requires local device PLE with MTP (graph) "
-                                    "or DFlash2 and a match length in [1,16]");
+    if (o.speculative.lookup_min_match) {
+        if (profile.ple_placement != ple::Placement::Device)
+            throw std::invalid_argument(
+                "Qwen4Exp lookup drafts require Resident Device PLE on the GPU; Disk PLE is not "
+                "supported with lookup drafts");
+        if (o.speculative.lookup_min_match > speculative::kLookupMinMatchMaximum ||
+            (o.speculative.backend != SpeculativeBackend::Mtp &&
+             o.speculative.backend != SpeculativeBackend::DFlash2) ||
+            (o.speculative.backend == SpeculativeBackend::Mtp && !o.use_cuda_graph) ||
+            profile.local.size != 1)
+            throw std::invalid_argument(
+                "Qwen4Exp lookup requires local MTP (graph) or DFlash2 with a match length in "
+                "[1,16]");
+    }
     if (o.purpose == EnginePurpose::CausalScoring &&
         (o.max_concurrency != 1 || o.enable_vision ||
          o.speculative.backend != SpeculativeBackend::None))

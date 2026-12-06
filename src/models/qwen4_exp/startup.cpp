@@ -39,13 +39,23 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
     }
     const bool can_device_ple             = supports_device_ple(definition_->ple_parameters());
     const bool lookup_requires_device_ple = options.speculative.lookup_min_match != 0;
+    const bool dflash2_requires_device_ple =
+        options.speculative.backend == SpeculativeBackend::DFlash2 ||
+        definition_->config().dflash2.has_value();
     if (options.ple_placement == PlePlacement::Device && !can_device_ple)
         throw std::invalid_argument(
             "Device PLE placement requires homogeneous paged NF4 or split-plane U4Z8 PLE shards");
+    if (dflash2_requires_device_ple &&
+        (options.ple_placement == PlePlacement::Disk || !can_device_ple))
+        throw std::invalid_argument(
+            "Qwen4Exp DFlash2 requires Resident Device PLE (homogeneous paged NF4 or split-plane "
+            "U4Z8 PLE shards that fit on the GPU); Disk PLE is not supported with DFlash2");
     if (lookup_requires_device_ple &&
         (options.ple_placement == PlePlacement::Disk || !can_device_ple))
         throw std::invalid_argument(
-            "Qwen4Exp lookup requires local graph MTP with device PLE and a match length in [1,16]");
+            "Qwen4Exp lookup drafts require Resident Device PLE (homogeneous paged NF4 or "
+            "split-plane U4Z8 PLE shards that fit on the GPU); Disk PLE is not supported with "
+            "lookup drafts");
     batches_      = std::make_shared<const BatchExecutionPlan>(make_batch_execution_spec(
         options.max_concurrency, 1,
         options.use_cuda_graph && options.purpose == EnginePurpose::Generation));
@@ -66,7 +76,7 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
     }
     const bool allow_disk_ple =
         options.ple_placement != PlePlacement::Device && !lookup_requires_device_ple &&
-        !definition_->config().dflash2.has_value();
+        !dflash2_requires_device_ple;
     if (allow_disk_ple) {
         try {
             auto resident = resolve_load(reader_, definition_, device, {}, {}, ple::Placement::Disk);
@@ -109,7 +119,10 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
               std::size_t available, std::size_t available_host_bytes) const {
     const bool device_ple = placement == WeightPlacement::ResidentDevicePle;
     const bool host       = placement == WeightPlacement::HostExperts;
-    if (!device_ple && options.speculative.lookup_min_match != 0) return {};
+    const bool requires_device_ple = options.speculative.lookup_min_match != 0 ||
+                                     options.speculative.backend == SpeculativeBackend::DFlash2 ||
+                                     definition_->config().dflash2.has_value();
+    if (!device_ple && requires_device_ple) return {};
     if (device_ple && !profile_device_) return {};
     if (!device_ple && !table_) return {};
     if (host && !offload_) return {};

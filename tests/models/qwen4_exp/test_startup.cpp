@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 using namespace ninfer;
@@ -52,12 +53,20 @@ void verify_device_ple_artifact(const std::filesystem::path& path) {
         }
     }
 
-    // 2. Explicit PlePlacement::Disk + lookup_min_match != 0 must fail fast.
+    // 2. Explicit PlePlacement::Disk + lookup_min_match != 0 must fail fast with a Device-PLE message.
     {
         const auto options = lookup_options(PlePlacement::Disk, 4);
-        rejects<std::invalid_argument>(
-            [&] { (void)q4::Startup(reader, reader, options, Device::cuda(0)); },
-            "PlePlacement::Disk with lookup_min_match != 0 must fail fast");
+        bool caught        = false;
+        try {
+            (void)q4::Startup(reader, reader, options, Device::cuda(0));
+        } catch (const std::invalid_argument& e) {
+            caught = true;
+            const std::string_view msg(e.what());
+            require(msg.find("Resident Device PLE") != std::string_view::npos &&
+                        msg.find("[1,16]") == std::string_view::npos,
+                    "Disk PLE lookup error must explain Resident Device PLE requirement");
+        }
+        require(caught, "PlePlacement::Disk with lookup_min_match != 0 must fail fast");
     }
 
     // 3. Auto + lookup_min_match == 0 still offers ResidentDevicePle (and Disk-PLE if supported).
@@ -74,9 +83,17 @@ void verify_device_ple_artifact(const std::filesystem::path& path) {
 void verify_non_device_ple_artifact(const std::filesystem::path& path) {
     artifact::Reader reader(path);
     const auto options = lookup_options(PlePlacement::Auto, 4);
-    rejects<std::invalid_argument>(
-        [&] { (void)q4::Startup(reader, reader, options, Device::cuda(0)); },
-        "lookup_min_match != 0 must fail fast when artifact lacks device PLE support");
+    bool caught        = false;
+    try {
+        (void)q4::Startup(reader, reader, options, Device::cuda(0));
+    } catch (const std::invalid_argument& e) {
+        caught = true;
+        const std::string_view msg(e.what());
+        require(msg.find("Resident Device PLE") != std::string_view::npos &&
+                    msg.find("[1,16]") == std::string_view::npos,
+                "non-device-PLE lookup error must explain Resident Device PLE requirement");
+    }
+    require(caught, "lookup_min_match != 0 must fail fast when artifact lacks device PLE support");
 }
 
 } // namespace
