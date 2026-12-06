@@ -2,6 +2,7 @@
 
 #include "ninfer/types.h"
 
+#include <filesystem>
 #include <optional>
 #include <string_view>
 
@@ -12,6 +13,8 @@ struct LoadOptions {
     bool vision                    = false;
     SpeculativeBackend speculative = SpeculativeBackend::None;
     ProposalHead proposal_head     = ProposalHead::Full;
+    // Optional standalone companion draft model path (e.g. DFlash2 .ninfer).
+    std::filesystem::path draft_model_path;
     // Startup-selected static YaRN RoPE factor; it changes the model's rotary mathematics.
     std::optional<float> yarn_factor;
 
@@ -57,12 +60,13 @@ struct LoadOptions {
     return backend == SpeculativeBackend::DFlash || backend == SpeculativeBackend::DFlash2;
 }
 
-[[nodiscard]] inline LoadOptions load_options(const EngineOptions& options) noexcept {
-    return {.purpose       = options.purpose,
-            .vision        = options.enable_vision,
-            .speculative   = options.speculative.backend,
-            .proposal_head = options.speculative.proposal_head,
-            .yarn_factor   = options.yarn_factor};
+[[nodiscard]] inline LoadOptions load_options(const EngineOptions& options) {
+    return {.purpose          = options.purpose,
+            .vision           = options.enable_vision,
+            .speculative      = options.speculative.backend,
+            .proposal_head    = options.speculative.proposal_head,
+            .draft_model_path = options.speculative.draft_model_path,
+            .yarn_factor      = options.yarn_factor};
 }
 
 } // namespace ninfer::models

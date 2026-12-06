@@ -194,7 +194,10 @@ execution::BatchView bind_batch(Resources& resources, const Layout& layout,
 execution::BatchView Resources::main_batch(std::int32_t tokens, std::int32_t batch,
                                            std::uint32_t visible, bool sequence) {
     const auto& layout = sequence ? buffers_.batch : buffers_.decode;
-    const auto& ids    = !sequence && tokens > 1 ? buffers_.mtp->verify_ids : layout.ids;
+    const auto& ids    = !sequence && tokens > 1
+                             ? (buffers_.dflash2 ? buffers_.dflash2->verify_ids
+                                                 : buffers_.mtp->verify_ids)
+                             : layout.ids;
     return bind_batch(*this, layout, layout.main_tables, ids, tokens, batch, visible);
 }
 

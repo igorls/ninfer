@@ -213,7 +213,21 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
                                                     false, false, sm_count, offload));
             out.mtp     = std::max(out.mtp, body(p, o, 1, 1, b, false, true, sm_count, nullptr));
             out.history = std::max(out.history, history(p, 1, o.speculative.draft_tokens, b));
+        } else if (p.dflash2) {
+            out.verify = std::max(out.verify, body(p, o, 2, o.speculative.draft_tokens + 1, b,
+                                                   false, false, sm_count, offload));
         }
+    }
+    if (p.dflash2) {
+        out.mtp = std::max(out.mtp,
+                           dflash2::Qwen4DFlash2Drafter::workspace_capacity_bytes(
+                               *p.dflash2, dimension(o.speculative.draft_tokens + 1),
+                               dimension(o.max_concurrency), o.max_context, sm_count, false));
+        out.history = std::max(out.history,
+                               dflash2::Qwen4DFlash2Drafter::context_workspace_capacity_bytes(
+                                   *p.dflash2, dimension(o.max_concurrency),
+                                   dimension(std::min(chunk, p.dflash2->config.sliding_window)),
+                                   dimension(o.speculative.draft_tokens)));
     }
     if (p.mtp) {
         const auto policy    = sequence_parallel_policy(p.local.size);

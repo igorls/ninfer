@@ -31,6 +31,7 @@ enum class Field {
     CostPresets,
     SpecBackend,
     DraftTokens,
+    DraftModel,
     ProposalHead,
     SpecLengthPolicy,
     LookupDraft,

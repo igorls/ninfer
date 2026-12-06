@@ -80,6 +80,8 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
             host(buffers.mtp->draft_steps.front().table_rows)[b] = row.mtp_table.index;
             std::copy(row.previous_rope.begin(), row.previous_rope.end(),
                       host(buffers.mtp->previous_rope) + 3 * b);
+        } else if (buffers.dflash2 && !frame.sequence) {
+            host(buffers.dflash2->extents)[b] = frame.verify ? frame.verify->extents[b] : 0;
         }
         host(io.raw_tail)[2 * b]        = row.ple_raw_tail[0];
         host(io.raw_tail)[2 * b + 1]    = row.ple_raw_tail[1];
@@ -331,9 +333,11 @@ void RankProgramImpl::prepare_main() {
                                    .partition(t, parameters.profile->local.rank)
                              : TokenPartition(t * batch);
     if (f.verify) {
-        const auto channels = dimension(parameters.profile->config.text.residual_width());
-        f.sample            = packed_tensor(layout.pending_sample, {hidden, t, batch});
-        f.conditioning      = packed_tensor(*layout.pending_conditioning, {channels, t, batch});
+        f.sample = packed_tensor(layout.pending_sample, {hidden, t, batch});
+        if (layout.pending_conditioning) {
+            const auto channels = dimension(parameters.profile->config.text.residual_width());
+            f.conditioning      = packed_tensor(*layout.pending_conditioning, {channels, t, batch});
+        }
     } else {
         f.sample = f.sequence ? device_tensor(layout.prefill_sample).slice(1, 0, columns.padded)
                               : packed_tensor(layout.pending_sample, {hidden, t, batch});
@@ -392,14 +396,18 @@ void RankProgramImpl::prepare_main() {
             const bool mtp_aligned = std::ranges::all_of(f.rows, [](const WorkRow& row) {
                 return row.mtp_frontier == (row.main_frontier ? row.main_frontier - 1 : 0);
             });
-            f.optimistic_commit = f.target_replay.decision && parameters.mtp.has_value() &&
-                                  shape.draft_tokens > 0 && mtp_aligned;
+            f.optimistic_commit =
+                f.target_replay.decision && shape.draft_tokens > 0 &&
+                ((parameters.mtp.has_value() && mtp_aligned) ||
+                 parameters.dflash2_drafter.has_value());
             *static_cast<std::int32_t*>(host_tensor(layout.optimistic_commit_enabled).data) =
                 f.optimistic_commit ? 1 : 0;
             if (f.verify) {
                 f.target_replay.readback = needs_mask;
-                const ProposalReplay proposal{.buckets = f.draft_buckets,
-                    .lookup = !std::get<MtpWork>(f.request.work.operation).lookup_drafts.empty()};
+                const bool mtp_lookup =
+                    parameters.mtp.has_value() &&
+                    !std::get<MtpWork>(f.request.work.operation).lookup_drafts.empty();
+                const ProposalReplay proposal{.buckets = f.draft_buckets, .lookup = mtp_lookup};
                 if (graphs->topology() == ProposalTopology::SplitProposal)
                     graphs->launch_proposal(route, proposal);
                 else
@@ -423,6 +431,16 @@ void RankProgramImpl::prepare_main() {
     if (!f.sequence) gpu_timer.begin_target();
     const auto records = f.sequence ? Resources::MainRecords{} : resources.main_records(t, batch);
     bind_hidden_taps();
+    Tensor dflash2_features;
+    if (parameters.dflash2_drafter && layout.dflash2 &&
+        !std::holds_alternative<ScoreWork>(f.request.work.operation)) {
+        const auto feat_width = dimension(parameters.dflash2_drafter->config().feature_width());
+        dflash2_features      = f.sequence
+                                    ? device_tensor(layout.dflash2->prefill_features)
+                                          .slice(1, 0, f.tokens)
+                                    : packed_tensor(layout.dflash2->pending_features,
+                                                    {feat_width, t * batch});
+    }
     const execution::TextExecution execution{resources.workspace,
                                              *resources.states,
                                              *resources.main,
@@ -433,7 +451,8 @@ void RankProgramImpl::prepare_main() {
                                              route_trace ? &*route_trace : nullptr,
                                              parallel ? &*parallel : nullptr,
                                              parallel && !host_ple ? &ple_ready : nullptr,
-                                             f.hidden_taps};
+                                             f.hidden_taps,
+                                             dflash2_features};
     execution::StateUpdate update = execution::StepUpdate{};
     if (f.verify)
         update.emplace<execution::VerifyRecords>(resources.replay(t).records);
@@ -467,16 +486,21 @@ void RankProgramImpl::after_main() {
     if (route_trace && f.tokens && !std::holds_alternative<ScoreWork>(f.request.work.operation))
         route_trace->download_text(static_cast<int>(f.tokens * f.rows.size()), cuda.stream());
     enqueue_prompt_readout();
-    const auto* source    = std::get_if<ForwardWork>(&f.request.work.operation);
-    const bool mtp_decode = parameters.mtp && source && source->kind == ForwardKind::Ordinary;
+    const auto* source     = std::get_if<ForwardWork>(&f.request.work.operation);
+    const bool spec_decode = (parameters.mtp || parameters.dflash2_drafter) && source &&
+                             source->kind == ForwardKind::Ordinary;
     if (f.packed) {
         ops::scatter_ragged_last_columns(
             f.sample.slice(1, 0, f.tokens), f.packed->ragged,
             resources.states->sample_hidden(f.batch.destination_offsets), cuda);
         if (parameters.mtp) align_packed_mtp();
-    } else if (!f.verify && !mtp_decode) {
+        if (parameters.dflash2_drafter && f.tokens) append_dflash2_prefill_context();
+    } else if (!f.verify && !spec_decode) {
         if (parameters.mtp)
             align_mtp(f.rows, f.tokens, f.previous_conditioning, f.conditioning, f.visual);
+        if (parameters.dflash2_drafter && f.tokens &&
+            !std::holds_alternative<ScoreWork>(f.request.work.operation))
+            append_dflash2_prefill_context();
         if (f.sequence) {
             const auto last  = f.sample.slice(1, f.tokens - 1, 1);
             auto destination = resources.states->sample_hidden(

@@ -157,6 +157,13 @@ public:
                             bool count_tokens, const SectionRecorder& repair = {},
                             const SectionRecorder& counts = {});
     void execute_optimistic_mtp_commit(std::int32_t batch, std::int32_t width);
+    void stage_dflash2_lookup(const MtpWork&);
+    void dflash2_propose(std::int32_t batch, std::int32_t width, ops::ContextBucket bucket);
+    void append_dflash2_prefill_context();
+    [[nodiscard]] bool commit_dflash2(const Commit&);
+    void execute_dflash2_commit(std::int32_t batch, std::int32_t width, bool count_tokens,
+                                const SectionRecorder& counts = {});
+    void execute_optimistic_dflash2_commit(std::int32_t batch, std::int32_t width);
     void append_shortlist_device(std::int32_t batch, std::int32_t width);
     [[nodiscard]] std::optional<cudaAccessPolicyWindow>
     compute_gdn_l2_window(std::span<const WorkRow>) const;
@@ -170,7 +177,7 @@ public:
     void stage_lookup(const MtpWork&);
     void replay_lookup(std::int32_t batch, std::int32_t depth);
     void install_decode(std::int32_t batch);
-    [[nodiscard]] Tensor draft_proposals(std::int32_t batch);
+    [[nodiscard]] Tensor draft_proposals(std::int32_t batch, std::int32_t steps = 0);
     [[nodiscard]] Tensor draft_output_ids(std::uint32_t step, std::int32_t batch);
     void sample_forward(std::int32_t batch, bool first_token);
     void accept_forward(std::int32_t batch, std::int32_t width);

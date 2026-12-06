@@ -161,6 +161,10 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
         mix(p.attention_hc);
     else
         attention_mixed_ = false;
+    if (execution_.dflash2_features.data && parameters_.dflash2_drafter) {
+        parameters_.dflash2_drafter->capture_feature(i, roots_.input, execution_.dflash2_features,
+                                                     cuda_);
+    }
     if (const auto* g = std::get_if<GdnParameters>(&p.mixer)) {
         gdn(roots_.input, parameters_.profile->local.gdn, *g, batch_, execution_.states.gdn(),
             state.state_index, update_, config.norm_epsilon, roots_.output, execution_.workspace,

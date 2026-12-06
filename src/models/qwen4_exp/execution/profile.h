@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen4_exp/config.h"
+#include "models/qwen4_exp/dflash2/drafter.h"
 #include "models/common/weights.h"
 #include "models/qwen4_exp/ple/parameters.h"
 #include "ninfer/ops/moe.h"
@@ -97,6 +98,7 @@ struct ModelProfile {
     std::uint32_t control_token_limit = 0;
     TextProfile text;
     std::optional<MtpProfile> mtp;
+    std::optional<dflash2::DrafterProfile> dflash2;
     std::optional<qwen::VisionProfile> vision;
     std::vector<BankLayout> banks;
 };

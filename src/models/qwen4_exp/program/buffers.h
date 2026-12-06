@@ -35,6 +35,14 @@ struct MtpBufferLayout {
     TensorRegion last_columns, active_columns, skip_first, previous_rope, history_base_positions;
 };
 
+struct DFlash2BufferLayout {
+    TensorRegion prefill_features, pending_features;
+    TensorRegion block_ids, block_positions;
+    TensorRegion drafts, candidate_ids, proposal_q;
+    TensorRegion extents, verify_ids, last_columns;
+    TensorRegion lookup_ids, lookup_lengths;
+};
+
 struct PackedInputLayout {
     TensorRegion ids, positions, rope_positions;
     TensorRegion cu_seqlens, seq_lengths, token_to_seq;
@@ -59,6 +67,7 @@ struct BufferLayout {
     TensorRegion ple_records;
     std::optional<GdnReplayRecordLayout> gdn_records;
     std::optional<MtpBufferLayout> mtp;
+    std::optional<DFlash2BufferLayout> dflash2;
     std::optional<TensorRegion> shortlist_ids, logits;
     std::optional<TensorRegion> shortlist_lane_tails, shortlist_lane_seen, shortlist_lane_meta;
     std::optional<TensorRegion> ple_embedding, vocabulary_local, vocabulary_gathered;

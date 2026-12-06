@@ -150,5 +150,9 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
                          p.history(m.layer, this->profile->mtp.value().layer)};
     }
     if (w.vision) vision = qwen::prepare_vision(model.weight_data(), *w.vision);
+    if (const auto* companion = model.dflash2_companion()) {
+        dflash2_drafter.emplace(
+            companion->build_drafter(text.embedding, text.head.weight, this->profile->public_tokens));
+    }
 }
 } // namespace ninfer::models::qwen4_exp::execution

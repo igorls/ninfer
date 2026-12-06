@@ -91,10 +91,10 @@ __global__ void prepare_optimistic_commit_kernel(OptimisticCommitArgs args) {
         args.count_columns[b]              = 0;
         args.commit_live_rows[b]           = 0;
         args.last_columns[b]               = -1;
-        args.active_columns[b]             = -1;
+        if (args.active_columns != nullptr) args.active_columns[b] = -1;
         args.commit_destination_offsets[b] = -1;
-        args.skip_first[b]                 = 0;
-        args.history_base_positions[b]     = 0;
+        if (args.skip_first != nullptr) args.skip_first[b] = 0;
+        if (args.history_base_positions != nullptr) args.history_base_positions[b] = 0;
         if (args.live_rows[b] == 0) continue;
         std::int32_t cnt =
             (args.width > 1 && args.output_counts != nullptr) ? args.output_counts[b] : 1;
@@ -106,23 +106,27 @@ __global__ void prepare_optimistic_commit_kernel(OptimisticCommitArgs args) {
         args.commit_live_rows[b]           = 1;
         args.count_columns[b]              = args.penalty_flags[b] ? cnt : 0;
         args.last_columns[b]               = cnt - 1;
-        args.active_columns[b]             = 0;
+        if (args.active_columns != nullptr) args.active_columns[b] = 0;
         args.commit_destination_offsets[b] = args.destination_offsets[b];
-        const std::uint32_t f        = static_cast<std::uint32_t>(args.base_positions[b]);
-        const std::uint32_t mtp_f    = args.mtp_frontiers != nullptr
-                                           ? static_cast<std::uint32_t>(args.mtp_frontiers[b])
-                                           : (f ? (f - 1u) : 0u);
-        const std::uint32_t end_main = f + static_cast<std::uint32_t>(cnt);
-        const std::uint32_t end_mtp  = end_main ? (end_main - 1u) : 0u;
-        const std::uint32_t pairs    = end_mtp > mtp_f ? (end_mtp - mtp_f) : 0u;
-        const std::uint32_t reused =
-            (f != 0u && mtp_f == f - 1u && cnt > 0 && args.width > 1 && args.mtp_extents[b] > 0)
-                ? 1u
-                : 0u;
-        args.skip_first[b]             = (f == 0u) ? 1 : static_cast<std::int32_t>(reused);
-        args.history_base_positions[b] = static_cast<std::int32_t>(mtp_f + reused);
-        any_commit                     = true;
-        need_repair |= (pairs > reused);
+        if (args.handles.repair && args.mtp_extents != nullptr) {
+            const std::uint32_t f        = static_cast<std::uint32_t>(args.base_positions[b]);
+            const std::uint32_t mtp_f    = args.mtp_frontiers != nullptr
+                                               ? static_cast<std::uint32_t>(args.mtp_frontiers[b])
+                                               : (f ? (f - 1u) : 0u);
+            const std::uint32_t end_main = f + static_cast<std::uint32_t>(cnt);
+            const std::uint32_t end_mtp  = end_main ? (end_main - 1u) : 0u;
+            const std::uint32_t pairs    = end_mtp > mtp_f ? (end_mtp - mtp_f) : 0u;
+            const std::uint32_t reused =
+                (f != 0u && mtp_f == f - 1u && cnt > 0 && args.width > 1 && args.mtp_extents[b] > 0)
+                    ? 1u
+                    : 0u;
+            if (args.skip_first != nullptr)
+                args.skip_first[b] = (f == 0u) ? 1 : static_cast<std::int32_t>(reused);
+            if (args.history_base_positions != nullptr)
+                args.history_base_positions[b] = static_cast<std::int32_t>(mtp_f + reused);
+            need_repair |= (pairs > reused);
+        }
+        any_commit = true;
         need_counts |= (args.count_columns[b] != 0);
     }
     if (args.handles.commit_state)

@@ -24,7 +24,8 @@ PersistentLayout persistent(const execution::ModelProfile& p, const EngineOption
         p.local.size, p.ple_placement == ple::Placement::Device, p.mtp && p.mtp->runtime_shortlist);
     if (o.purpose == EnginePurpose::Generation)
         out.readout = qwen::plan_distribution_readout(b,
-            static_cast<int>(p.config.mtp ? o.speculative.draft_tokens + 1 : 1),
+            static_cast<int>((p.config.mtp || p.config.dflash2) ? o.speculative.draft_tokens + 1
+                                                                : 1),
             static_cast<int>(o.max_concurrency), dimension(p.config.text.hidden));
     out.bytes   = b.finish(256);
     return out;
@@ -67,17 +68,27 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
     if (o.speculative.backend == SpeculativeBackend::None) {
         if (o.speculative.draft_tokens || o.speculative.proposal_head != ProposalHead::Full)
             throw std::invalid_argument("disabled MTP requires zero drafts and the full head");
-    } else if (o.speculative.backend != SpeculativeBackend::Mtp || !o.speculative.draft_tokens ||
-               o.speculative.draft_tokens > 7)
-        throw std::invalid_argument("Qwen4Exp MTP draft count must be in [1,7]");
+    } else if (o.speculative.backend == SpeculativeBackend::Mtp) {
+        if (!o.speculative.draft_tokens || o.speculative.draft_tokens > 7)
+            throw std::invalid_argument("Qwen4Exp MTP draft count must be in [1,7]");
+    } else if (o.speculative.backend == SpeculativeBackend::DFlash2) {
+        if (!o.speculative.draft_tokens || o.speculative.draft_tokens > 15)
+            throw std::invalid_argument("Qwen4Exp DFlash2 draft count must be in [1,15]");
+        if (profile.local.size != 1 || profile.ple_placement != ple::Placement::Device)
+            throw std::invalid_argument("Qwen4Exp DFlash2 requires local Resident Device PLE");
+    } else {
+        throw std::invalid_argument("Qwen4Exp supports native MTP and Causal DFlash2");
+    }
     if (profile.mtp && profile.mtp->runtime_shortlist && profile.local.size != 1)
         throw std::invalid_argument("Qwen4Exp runtime shortlist requires an unsharded head");
     if (o.speculative.lookup_min_match &&
         (o.speculative.lookup_min_match > speculative::kLookupMinMatchMaximum ||
-         o.speculative.backend != SpeculativeBackend::Mtp || !o.use_cuda_graph ||
+         (o.speculative.backend != SpeculativeBackend::Mtp &&
+          o.speculative.backend != SpeculativeBackend::DFlash2) ||
+         (o.speculative.backend == SpeculativeBackend::Mtp && !o.use_cuda_graph) ||
          profile.local.size != 1 || profile.ple_placement != ple::Placement::Device))
-        throw std::invalid_argument("Qwen4Exp lookup requires local graph MTP with device PLE and "
-                                    "a match length in [1,16]");
+        throw std::invalid_argument("Qwen4Exp lookup requires local device PLE with MTP (graph) "
+                                    "or DFlash2 and a match length in [1,16]");
     if (o.purpose == EnginePurpose::CausalScoring &&
         (o.max_concurrency != 1 || o.enable_vision ||
          o.speculative.backend != SpeculativeBackend::None))
@@ -134,7 +145,8 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     if (out.persistent.buffers.mtp && out.profile->ple_placement == ple::Placement::Disk)
         out.pinned_ple_handoff_bytes =
             2ULL * o.speculative.draft_tokens * o.max_concurrency * sizeof(TokenId);
-    if (out.persistent.buffers.mtp && out.profile->ple_placement == ple::Placement::Device)
+    if ((out.persistent.buffers.mtp || out.persistent.buffers.dflash2) &&
+        out.profile->ple_placement == ple::Placement::Device)
         out.pinned_draft_bytes =
             (o.speculative.draft_tokens + 1) * o.max_concurrency * sizeof(TokenId);
     if (out.persistent.buffers.sampled_ids) {
@@ -166,7 +178,8 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
             o.observability.gpu_timing,
             o.speculative.length_policy,
             o.linear_state_dtype,
-            o.speculative.lookup_min_match};
+            o.speculative.lookup_min_match,
+            o.speculative.backend};
 }
 
 std::size_t ExecutionPlan::device_bytes() const {

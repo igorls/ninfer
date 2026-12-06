@@ -167,9 +167,13 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
             throw std::invalid_argument("Qwen4Exp physical shape differs from prepared batch plan");
         const auto described = ExecutionTypes::describe_work(work);
         const auto& geometry = described.speculative;
-        if (static_cast<bool>(geometry) != (decode && mtp && shape.draft_tokens))
+        const bool spec_enabled =
+            (mtp || shape.speculative_backend == SpeculativeBackend::DFlash2) &&
+            shape.draft_tokens != 0;
+        if (static_cast<bool>(geometry) != (decode && spec_enabled))
             throw std::invalid_argument("Qwen4Exp speculative route does not match decode work");
         if (geometry) {
+            const auto backend   = shape.speculative_backend;
             const auto* proposal = std::get_if<MtpWork>(&work.operation);
             const auto& g        = *geometry;
             const auto depth     = proposal && !proposal->draft_extents.empty()
@@ -181,10 +185,10 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                                                 g.mtp_steps,
                                                 g.head_columns,
                                                 g.graph_entry};
-            route.validate(SpeculativeBackend::Mtp, shape.draft_tokens);
+            route.validate(backend, shape.draft_tokens);
             const auto target = described.scheduled_positions;
             if ((proposal != nullptr) != (depth != 0) ||
-                !route.covers(SpeculativeBackend::Mtp, depth) || route.shape != expected ||
+                !route.covers(backend, depth) || route.shape != expected ||
                 g.valid_target_tokens != target || g.owner_target_tokens.size() != 1 ||
                 g.owner_target_tokens.front() != target ||
                 shape.cuda_graph != route.graph_entry.has_value() ||
@@ -333,9 +337,11 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                     tokens(next.raw_tail, vocabulary);
                 }
             } else if constexpr (std::is_same_v<T, MtpWork>) {
-                if (shape.purpose != EnginePurpose::Generation || !mtp || !shape.draft_tokens ||
-                    operation.draft_extents.size() != rows.size())
-                    throw std::invalid_argument("Qwen4Exp MTP work is unavailable");
+                const bool spec_enabled =
+                    mtp || shape.speculative_backend == SpeculativeBackend::DFlash2;
+                if (shape.purpose != EnginePurpose::Generation || !spec_enabled ||
+                    !shape.draft_tokens || operation.draft_extents.size() != rows.size())
+                    throw std::invalid_argument("Qwen4Exp speculative work is unavailable");
                 bool any = false;
                 for (std::size_t i = 0; i < rows.size(); ++i) {
                     const auto extent = operation.draft_extents[i];
@@ -349,11 +355,14 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                 if (!operation.lookup_drafts.empty()) {
                     std::size_t count = 0;
                     for (const auto n : operation.draft_extents) count += n;
-                    if (!shape.lookup_min_match || operation.lookup_drafts.size() != count ||
+                    if (!shape.lookup_min_match ||
+                        (shape.speculative_backend == SpeculativeBackend::Mtp &&
+                         operation.lookup_drafts.size() != count) ||
                         !operation.shortlist_tails.empty())
                         throw std::invalid_argument(
                             "Qwen4Exp lookup candidates differ from the draft extents");
-                    tokens(operation.lookup_drafts, public_tokens);
+                    if (shape.speculative_backend == SpeculativeBackend::Mtp)
+                        tokens(operation.lookup_drafts, public_tokens);
                 }
             } else if constexpr (std::is_same_v<T, ScoreWork>) {
                 if (shape.purpose != EnginePurpose::CausalScoring || operation.row.ids.empty() ||

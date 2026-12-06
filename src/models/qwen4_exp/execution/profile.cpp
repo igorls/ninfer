@@ -160,6 +160,11 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
                          d.block(m.layer, true),     d.final_hc(m.final_hc),  d.history(m.layer),
                          m.runtime_shortlist};
     }
+    if (const auto* manifest = source.dflash2_manifest()) {
+        out->dflash2 = dflash2::DrafterProfile{manifest->config, manifest->context_weight_qtype,
+                                               out->text.head.qtype, out->text.head.n,
+                                               out->text.head.k};
+    }
     if (w.vision)
         out->vision = qwen::describe_vision(*w.vision,
                                             [&](WeightId id) { return weight_input(weights, id); });

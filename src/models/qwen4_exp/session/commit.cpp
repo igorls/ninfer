@@ -291,7 +291,7 @@ CommitResult Session::commit(PendingBatch&& batch,
         auto& s              = p.sequence(tx.members[b]);
         const auto& decision = decisions[b];
         auto& row            = result.rows[b];
-        if (batch.decode_ && p.definition->options().mtp()) {
+        if (batch.decode_ && (p.definition->options().mtp() || p.definition->options().dflash2())) {
             const auto& output = tx.result->rows[b];
             auto* feedback =
                 p.shape.length_policy == SpeculativeLengthPolicy::Adaptive && !tx.used_lookup

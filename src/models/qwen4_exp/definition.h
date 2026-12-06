@@ -5,6 +5,7 @@
 #include "models/common/moe/weights.h"
 #include "models/common/qwen/frontend/resources.h"
 #include "models/qwen4_exp/config.h"
+#include "models/qwen4_exp/dflash2/loader.h"
 #include "models/qwen4_exp/weights.h"
 #include "models/qwen4_exp/ple/parameters.h"
 
@@ -39,6 +40,7 @@ public:
     [[nodiscard]] std::span<const moe::BankDescription> expert_banks() const;
     [[nodiscard]] ops::WeightInput input(WeightId) const;
     [[nodiscard]] const ple::LookupParameters& ple_parameters() const;
+    [[nodiscard]] const dflash2::CompanionManifest* dflash2_manifest() const noexcept;
 
 private:
     struct Impl;

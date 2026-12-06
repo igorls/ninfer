@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/dflash2/config.h"
+#include "models/qwen4_exp/config.h"
 
 #include "artifact/schema.h"
 

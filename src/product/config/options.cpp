@@ -232,6 +232,9 @@ void check_layer(const StartupPatch& patch, EntryPoint entry, const std::filesys
         if (const auto& lookup = assignment(patch, Field::LookupDraft);
             lookup && std::get<std::uint64_t>(lookup->value) != 0)
             fail(Field::LookupDraft, "disabled speculative backend requires zero lookup match");
+        if (const auto& draft_model = assignment(patch, Field::DraftModel);
+            draft_model && !std::get<std::string>(draft_model->value).empty())
+            fail(Field::DraftModel, "disabled speculative backend cannot use a draft model");
     }
     if (entry != EntryPoint::Cli) return;
     if (assignment(patch, Field::Prompt) && assignment(patch, Field::Messages))
@@ -268,6 +271,7 @@ void merge_layer(StartupPatch& merged, StartupPatch layer, EntryPoint entry) {
         assignment(merged, Field::ProposalHead) = Assignment{std::string("full"), backend->source};
         assignment(merged, Field::SpecLengthPolicy) = Assignment{DefaultValue{}, backend->source};
         assignment(merged, Field::LookupDraft)  = Assignment{std::uint64_t{0}, backend->source};
+        assignment(merged, Field::DraftModel)   = Assignment{std::string{}, backend->source};
     }
     if (entry == EntryPoint::Cli) {
         if (assignment(layer, Field::Prompt) || assignment(layer, Field::Messages)) {
@@ -454,6 +458,9 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
             break;
         case Field::DraftTokens:
             engine.speculative.draft_tokens = u32();
+            break;
+        case Field::DraftModel:
+            engine.speculative.draft_model_path = path();
             break;
         case Field::ProposalHead:
             engine.speculative.proposal_head =
@@ -654,7 +661,8 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
     if (engine.artifact_path.empty())
         throw std::invalid_argument("model.path or a model artifact argument is required");
     if (applies_to(field_spec(Field::SpecBackend), entry)) {
-        if (engine.speculative.backend == SpeculativeBackend::DSpark &&
+        if ((engine.speculative.backend == SpeculativeBackend::DSpark ||
+             engine.speculative.backend == SpeculativeBackend::DFlash2) &&
             !assignment(merged, Field::DraftTokens)) {
             engine.speculative.draft_tokens = 7;
         }
@@ -662,6 +670,7 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
             validate_speculative_cli_options(engine.speculative);
         } catch (const std::invalid_argument& error) {
             fail(assignment(merged, Field::DraftTokens)    ? Field::DraftTokens
+                 : assignment(merged, Field::DraftModel)   ? Field::DraftModel
                  : assignment(merged, Field::ProposalHead) ? Field::ProposalHead
                                                            : Field::SpecBackend,
                  error.what());

@@ -1,10 +1,14 @@
 #pragma once
 
+#include "core/cyclic_kv_cache.h"
 #include "core/linear_attention_state.h"
 #include "models/qwen4_exp/state/continuation.h"
 #include "models/qwen4_exp/config.h"
+#include "ninfer/ops/dflash2_context.h"
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/ple.h"
+
+#include <array>
 
 namespace ninfer::models::qwen4_exp {
 struct QsaTailLayout {
@@ -18,6 +22,7 @@ struct StateLayout {
     StateField ple_history, sample_hidden;
     std::optional<StateField> conditioning;
     std::optional<QsaTailLayout> mtp_qsa;
+    std::optional<CyclicKVCacheLayout> dflash2_kv;
 };
 
 [[nodiscard]] StateLayout plan_state_image(const Config&, const GdnConfig&,
@@ -41,10 +46,15 @@ public:
     [[nodiscard]] Tensor sample_hidden(std::int64_t offset) const;
     [[nodiscard]] StateFieldView conditioning(Tensor offsets) const;
     [[nodiscard]] Tensor conditioning(std::int64_t offset) const;
+    [[nodiscard]] std::array<CyclicKVCacheLayerView, ops::dflash2::kContextLayers>
+    dflash2_layers(const Tensor& offsets) const;
+    [[nodiscard]] std::array<ConstCyclicKVCacheLayerView, ops::dflash2::kContextLayers>
+    dflash2_const_layers(const Tensor& offsets) const;
 
 private:
     StateLayout layout_;
     StateImageStorage storage_;
     LinearAttentionStateView gdn_;
+    std::optional<CyclicKVCacheView> dflash2_kv_;
 };
 } // namespace ninfer::models::qwen4_exp

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen4_exp/execution/profile.h"
+#include "models/qwen4_exp/dflash2/drafter.h"
 #include "models/qwen4_exp/model.h"
 #include "models/common/moe/execution.h"
 #include "ninfer/ops/gated_residual.h"
@@ -91,6 +92,7 @@ public:
     const std::shared_ptr<const ModelProfile> profile;
     TextParameters text;
     std::optional<MtpParameters> mtp;
+    std::optional<dflash2::Qwen4DFlash2Drafter> dflash2_drafter;
     std::optional<qwen::VisionParameters> vision;
 };
 } // namespace ninfer::models::qwen4_exp::execution

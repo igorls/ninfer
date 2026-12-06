@@ -51,6 +51,14 @@ public:
 
     [[nodiscard]] std::size_t metadata_bytes() const;
 
+    [[nodiscard]] const dflash2::CompanionStorage* dflash2_companion() const noexcept {
+        return dflash2_companion_.get();
+    }
+
+    void set_dflash2_companion(std::shared_ptr<const dflash2::CompanionStorage> storage) {
+        dflash2_companion_ = std::move(storage);
+    }
+
 private:
     friend std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                          const StartupObserver*);
@@ -67,6 +75,7 @@ private:
     std::vector<moe::ExpertDescription> expert_descriptions_;
     std::vector<WeightParent> local_parents_;
     std::vector<moe::ResidentExpertBank> local_banks_;
+    std::shared_ptr<const dflash2::CompanionStorage> dflash2_companion_;
 };
 
 } // namespace ninfer::models::qwen4_exp

@@ -37,6 +37,8 @@ struct TextExecution {
     const CudaCompletionEvent* first_collective_ready = nullptr;
     // Borrowed for the run; only an unpartitioned single-sequence window may carry taps.
     std::span<const HiddenTap> hidden_taps = {};
+    // Optional DFlash2 concatenated target-feature buffer [num_taps * hidden, tokens * batch].
+    Tensor dflash2_features = {};
 };
 
 // Activations stay live across the Host PLE handoff. All borrowed views follow the Program's

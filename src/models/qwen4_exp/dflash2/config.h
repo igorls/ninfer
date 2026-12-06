@@ -1,13 +1,16 @@
 #pragma once
 
 #include "artifact/schema.h"
-#include "models/qwen4_exp/config.h"
 #include "ninfer/ops/attention_geometry.h"
 #include "ninfer/ops/dflash2_context.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+
+namespace ninfer::models::qwen4_exp {
+struct TextConfig;
+}
 
 namespace ninfer::models::qwen4_exp::dflash2 {
 

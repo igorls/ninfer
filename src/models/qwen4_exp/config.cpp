@@ -1,5 +1,6 @@
 #include "models/qwen4_exp/config.h"
 
+#include "artifact/reader.h"
 #include "artifact/schema.h"
 
 #include <cmath>
@@ -172,10 +173,10 @@ std::uint64_t GdnConfig::conv_channels() const {
 }
 
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
-    if (options.masked_draft() || options.dspark())
-        throw ArtifactError("Qwen4Exp supports native MTP");
+    if (options.dflash() || options.dspark())
+        throw ArtifactError("Qwen4Exp supports native MTP and Causal DFlash2");
     if (options.yarn_factor) throw ArtifactError("Qwen4Exp has no YaRN RoPE scaling");
-    Config out{text_config(directory.component("text").config), {}, options.mtp()};
+    Config out{text_config(directory.component("text").config), {}, options.mtp(), {}};
     if (options.vision) out.vision = vision_config(companion(directory, "vision"), out.text.hidden);
     if (out.mtp) {
         const auto& m = companion(directory, "mtp");
@@ -187,6 +188,15 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         expect(m, "mtp_use_hidden_state_from_layer", nullptr);
         if (positive(m, "rope_theta") != out.text.qsa.rope_theta)
             throw ArtifactError("MTP RoPE differs from Main");
+    }
+    if (options.dflash2()) {
+        if (!options.draft_model_path.empty()) {
+            artifact::Reader draft_reader(options.draft_model_path);
+            out.dflash2 = dflash2::parse_drafter_config(
+                draft_reader.directory().component("dflash2"), out.text);
+        } else {
+            out.dflash2 = dflash2::parse_drafter_config(directory.component("dflash2"), out.text);
+        }
     }
     return out;
 }

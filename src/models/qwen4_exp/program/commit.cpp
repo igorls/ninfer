@@ -348,4 +348,281 @@ void RankProgramImpl::execute_optimistic_mtp_commit(std::int32_t batch, std::int
     });
 }
 
+void RankProgramImpl::append_dflash2_prefill_context() {
+    const auto& f          = *compute;
+    const auto& io         = resources.buffers();
+    const auto& df         = *io.dflash2;
+    const auto& drafter    = *parameters.dflash2_drafter;
+    const auto feat_width  = dimension(drafter.config().feature_width());
+    const auto window      = drafter.config().sliding_window;
+    const auto rank        = parameters.profile->local.rank;
+
+    if (f.packed) {
+        const auto& packed = *f.packed;
+        const bool any_exceeds_window =
+            std::ranges::any_of(packed.segments, [&](std::uint32_t b) {
+                return f.rows[b].ids.size() > window;
+            });
+        if (!any_exceeds_window) {
+            auto features = device_tensor(df.prefill_features).slice(1, 0, f.tokens);
+            drafter.append_context(features, packed.ragged, f.batch.positions,
+                                   resources.states->dflash2_layers(f.batch.destination_offsets),
+                                   resources.workspace, cuda);
+            return;
+        }
+        // Slice the trailing <= sliding_window tokens per segment so no two writes collide
+        // on the same cyclic ring slot (pos % sliding_window).
+        auto all_features = device_tensor(df.prefill_features).slice(1, 0, f.tokens);
+        auto count_host   = static_cast<std::int32_t*>(host_tensor(df.extents).data);
+        auto count_dev    = device_tensor(df.extents).slice(0, 0, 1);
+        auto dest_host    = static_cast<std::int64_t*>(host_tensor(io.commit_destination_offsets).data);
+        auto dest_dev     = device_tensor(io.commit_destination_offsets).slice(0, 0, 1);
+        for (std::uint32_t b : packed.segments) {
+            const auto seg_len = static_cast<std::uint32_t>(f.rows[b].ids.size());
+            if (!seg_len) continue;
+            const auto tail    = std::min(seg_len, window);
+            const auto seg_end = static_cast<std::uint32_t>(packed.last_columns[b] + 1);
+            const auto begin   = seg_end - tail;
+            *count_host        = static_cast<std::int32_t>(tail);
+            *dest_host         = f.rows[b].states.at(rank).destination;
+            copy_bytes_async({count_dev.data, sizeof(std::int32_t), cuda.device()},
+                             {count_host, sizeof(std::int32_t), Device::cpu(), true}, cuda);
+            copy_bytes_async({dest_dev.data, sizeof(std::int64_t), cuda.device()},
+                             {dest_host, sizeof(std::int64_t), Device::cpu(), true}, cuda);
+            auto feat_slice =
+                all_features.slice(1, begin, tail).view({feat_width, static_cast<int>(tail), 1});
+            auto pos_slice =
+                f.batch.positions.slice(0, begin, tail).view({static_cast<int>(tail), 1});
+            drafter.append_context(feat_slice, pos_slice, count_dev,
+                                   resources.states->dflash2_layers(dest_dev), {tail, tail},
+                                   resources.workspace, cuda);
+        }
+        return;
+    }
+
+    if (f.sequence) {
+        const auto tail  = std::min<std::uint32_t>(f.tokens, window);
+        const auto begin = f.tokens - tail;
+        auto* count_host = static_cast<std::int32_t*>(host_tensor(df.extents).data);
+        auto count_dev   = device_tensor(df.extents).slice(0, 0, 1);
+        *count_host      = static_cast<std::int32_t>(tail);
+        copy_bytes_async({count_dev.data, sizeof(std::int32_t), cuda.device()},
+                         {count_host, sizeof(std::int32_t), Device::cpu(), true}, cuda);
+        auto feat_slice = device_tensor(df.prefill_features)
+                              .slice(1, begin, tail)
+                              .view({feat_width, static_cast<int>(tail), 1});
+        auto pos_slice = f.batch.positions.slice(0, begin, tail).view({static_cast<int>(tail), 1});
+        drafter.append_context(feat_slice, pos_slice, count_dev,
+                               resources.states->dflash2_layers(f.batch.destination_offsets),
+                               {tail, tail}, resources.workspace, cuda);
+        return;
+    }
+
+    // Single-token non-sequence forward (e.g., 1-token Control batch).
+    const auto batch = static_cast<std::int32_t>(f.physical.rows);
+    const auto width = static_cast<std::int32_t>(f.tokens);
+    auto features    = packed_tensor(df.pending_features, {feat_width, width, batch});
+    drafter.append_context(features, f.batch.positions.view({width, batch}), f.batch.valid_columns,
+                           resources.states->dflash2_layers(f.batch.destination_offsets),
+                           {0U, static_cast<std::uint32_t>(width)}, resources.workspace, cuda);
+}
+
+bool RankProgramImpl::commit_dflash2(const Commit& commit) {
+    const auto rows     = compute->rows;
+    const auto& buffers = resources.buffers();
+    const auto& df      = *buffers.dflash2;
+    const auto batch    = static_cast<std::int32_t>(compute->physical.rows);
+    auto* accepted      = static_cast<std::int32_t*>(host_tensor(buffers.batch.accepted_columns).data);
+    auto* count_columns = static_cast<std::int32_t*>(host_tensor(buffers.batch.count_columns).data);
+    auto* commit_live   = static_cast<std::int32_t*>(host_tensor(buffers.commit_live_rows).data);
+    auto* destinations =
+        static_cast<std::int64_t*>(host_tensor(buffers.commit_destination_offsets).data);
+    auto* last       = static_cast<std::int32_t*>(host_tensor(df.last_columns).data);
+    const auto width = static_cast<std::int32_t>(compute->tokens);
+    bool any = false, count_tokens = false;
+    for (int b = 0; b < batch; ++b) {
+        accepted[b] = count_columns[b] = commit_live[b] = 0;
+        last[b]                                         = -1;
+        destinations[b]                                 = -1;
+    }
+    const auto rank = parameters.profile->local.rank;
+    const auto eos  = parameters.profile->config.text.ple.eos;
+    for (std::size_t b = 0; b < rows.size(); ++b) {
+        const auto& decision        = commit.rows[b];
+        const auto& work_state      = rows[b].states.at(rank);
+        const auto& commit_state    = decision.states.at(rank);
+        const auto& produced_tokens = compute->result.rows[b].tokens;
+        const bool gpu_committed    = compute->optimistic_commit &&
+                                   can_optimistically_commit_row(
+                                       work_state.source, work_state.destination, eos,
+                                       produced_tokens.data(),
+                                       static_cast<std::int32_t>(produced_tokens.size()));
+        const bool optimistic_matched =
+            gpu_committed && !decision.cancelled && !decision.failed &&
+            decision.accepted == produced_tokens.size() &&
+            commit_state.destination == work_state.destination;
+        if (decision.cancelled || decision.failed || optimistic_matched) continue;
+        if (gpu_committed && work_state.source == commit_state.destination) {
+            // In-place StateImage already advanced; row is terminal and will be released.
+            continue;
+        }
+        accepted[b] = static_cast<std::int32_t>(decision.accepted);
+        if (!accepted[b]) continue;
+        commit_live[b]   = 1;
+        count_columns[b] = rows[b].sampling.presence_penalty || rows[b].sampling.frequency_penalty ||
+                                   rows[b].sampling.repetition_penalty != 1.0F
+                               ? decision.accepted
+                               : 0;
+        count_tokens |= count_columns[b] != 0;
+        last[b]         = accepted[b] - 1;
+        destinations[b] = commit_state.destination;
+        any             = true;
+    }
+    if (!any) return false;
+    copy_bytes_async(
+        buffers.commit_ingress.bind(resources.persistent()),
+        resources.ingress().subspan(buffers.commit_ingress.offset - buffers.host_region.offset,
+                                    buffers.commit_ingress.bytes),
+        cuda);
+    if (compute->graph)
+        graphs->commit(*compute->graph_route, false, count_tokens);
+    else
+        execute_dflash2_commit(batch, width, count_tokens);
+    return true;
+}
+
+void RankProgramImpl::execute_dflash2_commit(std::int32_t batch, std::int32_t width,
+                                             bool count_tokens,
+                                             const SectionRecorder& record_counts) {
+    const auto& io        = resources.buffers();
+    const auto& df        = *io.dflash2;
+    const auto& drafter   = *parameters.dflash2_drafter;
+    const auto hidden     = dimension(parameters.profile->config.text.hidden);
+    const auto feat_width = dimension(drafter.config().feature_width());
+    const auto row        = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
+    auto accepted         = row(io.batch.accepted_columns);
+    auto live             = row(io.commit_live_rows);
+    auto main             = resources.main_batch(width, batch, shape.max_context);
+    main.destination_offsets = row(io.commit_destination_offsets);
+    auto last                = row(df.last_columns);
+    const auto sample        = packed_tensor(io.pending_sample, {hidden, width, batch});
+    if (width > 1) {
+        const auto records = resources.main_records(width, batch);
+        resources.replay(width).fold.execute(main.source_offsets, main.destination_offsets,
+                                             accepted, cuda);
+        ops::qsa_tail_extract(
+            resources.states->main_tail(main.source_offsets),
+            {records.keys, records.coordinates, main.base_positions, main.valid_columns}, accepted,
+            resources.states->main_tail(main.destination_offsets), live, cuda);
+        ops::ple_state_extract(
+            resources.states->ple(main.source_offsets), {records.ple, main.valid_columns}, accepted,
+            resources.states->ple(main.destination_offsets), live, cuda);
+    }
+    const auto features = packed_tensor(df.pending_features, {feat_width, width, batch});
+    drafter.append_context(features, main.positions.view({width, batch}), accepted,
+                           resources.states->dflash2_layers(main.destination_offsets),
+                           {0U, static_cast<std::uint32_t>(width)}, resources.workspace, cuda);
+    const std::array fields{ops::StateColumnScatter{
+        sample, last, resources.states->sample_hidden(main.destination_offsets)}};
+    ops::scatter_state_fields(fields, cuda);
+    const auto update_counts = [&] {
+        auto counts = device_tensor(*io.token_counts);
+        ops::increment_token_counts_batch(packed_tensor(*io.sampled_ids, {width, batch}),
+                                          row(io.batch.count_columns), row(io.batch.count_slots),
+                                          counts, cuda);
+    };
+    if (record_counts)
+        record_counts(update_counts);
+    else if (count_tokens)
+        update_counts();
+}
+
+void RankProgramImpl::execute_optimistic_dflash2_commit(std::int32_t batch, std::int32_t width) {
+    const auto& io    = resources.buffers();
+    const auto& df    = *io.dflash2;
+    const auto stream = cuda.stream();
+    OptimisticCommitHandles handles;
+    if (width > 1) handles.commit_state = create_graph_conditional_handle(stream, 0);
+    handles.commit_tail   = create_graph_conditional_handle(stream, 0);
+    handles.commit_counts = create_graph_conditional_handle(stream, 0);
+
+    OptimisticCommitArgs args;
+    args.optimistic_enabled =
+        static_cast<const std::int32_t*>(device_tensor(io.optimistic_commit_enabled).data);
+    args.live_rows      = static_cast<const std::int32_t*>(device_tensor(io.batch.live_rows).data);
+    args.base_positions = static_cast<const std::int32_t*>(device_tensor(io.batch.base_positions).data);
+    args.source_offsets = static_cast<const std::int64_t*>(device_tensor(io.batch.source_offsets).data);
+    args.destination_offsets =
+        static_cast<const std::int64_t*>(device_tensor(io.batch.destination_offsets).data);
+    args.penalty_flags = static_cast<const std::int32_t*>(device_tensor(io.penalty_flags).data);
+    args.output_counts =
+        width > 1 && io.output_counts
+            ? static_cast<const std::int32_t*>(device_tensor(*io.output_counts).data)
+            : nullptr;
+    args.sampled_ids = static_cast<const TokenId*>(device_tensor(*io.sampled_ids).data);
+    args.commit_destination_offsets =
+        static_cast<std::int64_t*>(device_tensor(io.commit_destination_offsets).data);
+    args.accepted_columns =
+        static_cast<std::int32_t*>(device_tensor(io.batch.accepted_columns).data);
+    args.count_columns    = static_cast<std::int32_t*>(device_tensor(io.batch.count_columns).data);
+    args.commit_live_rows = static_cast<std::int32_t*>(device_tensor(io.commit_live_rows).data);
+    args.last_columns     = static_cast<std::int32_t*>(device_tensor(df.last_columns).data);
+    args.batch            = batch;
+    args.width            = width;
+    args.eos_token        = parameters.profile->config.text.ple.eos;
+    args.handles          = handles;
+    launch_prepare_optimistic_commit(args, cuda);
+
+    if (width > 1) {
+        append_graph_conditional_if(stream, handles.commit_state, [this, batch, width] {
+            const auto& b_io = resources.buffers();
+            const auto row = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
+            auto accepted = row(b_io.batch.accepted_columns);
+            auto live     = row(b_io.commit_live_rows);
+            auto main     = resources.main_batch(width, batch, shape.max_context);
+            main.destination_offsets = row(b_io.commit_destination_offsets);
+            const auto records       = resources.main_records(width, batch);
+            resources.replay(width).fold.execute(main.source_offsets, main.destination_offsets,
+                                                 accepted, cuda);
+            ops::qsa_tail_extract(
+                resources.states->main_tail(main.source_offsets),
+                {records.keys, records.coordinates, main.base_positions, main.valid_columns},
+                accepted, resources.states->main_tail(main.destination_offsets), live, cuda);
+            ops::ple_state_extract(
+                resources.states->ple(main.source_offsets), {records.ple, main.valid_columns},
+                accepted, resources.states->ple(main.destination_offsets), live, cuda);
+        });
+    }
+
+    append_graph_conditional_if(stream, handles.commit_tail, [this, batch, width] {
+        const auto& b_io      = resources.buffers();
+        const auto& b_df      = *b_io.dflash2;
+        const auto& drafter   = *parameters.dflash2_drafter;
+        const auto hidden     = dimension(parameters.profile->config.text.hidden);
+        const auto feat_width = dimension(drafter.config().feature_width());
+        const auto row = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
+        auto accepted     = row(b_io.batch.accepted_columns);
+        auto dest_offsets = row(b_io.commit_destination_offsets);
+        auto last         = row(b_df.last_columns);
+        auto main         = resources.main_batch(width, batch, shape.max_context);
+        const auto sample = packed_tensor(b_io.pending_sample, {hidden, width, batch});
+        const auto features = packed_tensor(b_df.pending_features, {feat_width, width, batch});
+        drafter.append_context(features, main.positions.view({width, batch}), accepted,
+                               resources.states->dflash2_layers(dest_offsets),
+                               {0U, static_cast<std::uint32_t>(width)}, resources.workspace, cuda);
+        const std::array fields{
+            ops::StateColumnScatter{sample, last, resources.states->sample_hidden(dest_offsets)}};
+        ops::scatter_state_fields(fields, cuda);
+    });
+
+    append_graph_conditional_if(stream, handles.commit_counts, [this, batch, width] {
+        const auto& b_io = resources.buffers();
+        const auto row = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
+        auto counts    = device_tensor(*b_io.token_counts);
+        ops::increment_token_counts_batch(packed_tensor(*b_io.sampled_ids, {width, batch}),
+                                          row(b_io.batch.count_columns),
+                                          row(b_io.batch.count_slots), counts, cuda);
+    });
+}
+
 } // namespace ninfer::models::qwen4_exp::detail

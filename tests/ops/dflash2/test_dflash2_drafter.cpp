@@ -1,5 +1,7 @@
+#include "models/qwen4_exp/config.h"
 #include "models/qwen4_exp/dflash2/config.h"
 #include "models/qwen4_exp/dflash2/drafter.h"
+#include "models/qwen4_exp/dflash2/loader.h"
 #include "ops/dflash2/test_dflash2_helpers.h"
 
 #include <chrono>
@@ -447,13 +449,35 @@ int run_full_5layer_drafter_test(int batch, QType quant, bool benchmark) {
 int main(int argc, char** argv) try {
     bool host_only = false;
     bool benchmark = false;
+    std::string companion_path;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--host-only") == 0) host_only = true;
         if (std::strcmp(argv[i], "--bench") == 0) benchmark = true;
+        if (std::strcmp(argv[i], "--inspect-companion") == 0 && i + 1 < argc) {
+            companion_path = argv[++i];
+        }
     }
 
     int failures = 0;
     failures += test_config_and_planning_host_only();
+    if (!companion_path.empty()) {
+        artifact::Reader reader(companion_path);
+        models::qwen4_exp::TextConfig text_cfg{};
+        text_cfg.hidden      = 2048;
+        text_cfg.vocabulary  = 248320;
+        text_cfg.layers.resize(40);
+        const auto manifest = inspect_companion(reader, text_cfg, companion_path, Device::cuda(0));
+        std::cout << "[COMPANION] " << companion_path << ": params=" << manifest.parameters.size()
+                  << " layers=" << manifest.layers.size()
+                  << " device_bytes=" << manifest.device_bytes
+                  << " context_qtype=" << static_cast<int>(manifest.context_weight_qtype)
+                  << " mask_token=" << manifest.config.mask_token_id << std::endl;
+        if (manifest.parameters.size() != 91 || manifest.layers.size() != 5 ||
+            manifest.device_bytes == 0) {
+            std::cerr << "FAIL: unexpected companion manifest stats\n";
+            ++failures;
+        }
+    }
     if (!host_only) {
         failures += run_full_5layer_drafter_test(1, QType::Q8_G32_FP16, benchmark);
         failures += run_full_5layer_drafter_test(8, QType::FP8_E4M3FN_ROW_BF16, benchmark);
