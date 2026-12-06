@@ -358,10 +358,101 @@ int main() {
     failures += test_linear_conv_finish_add(2048, 2048, 8, 1, QType::Q8_G32_FP16, false);
     failures += test_linear_conv_finish_add(2048, 6144, 8, 1, QType::Q8_G32_FP16, false);
     failures += test_linear_conv_finish_add(2048, 2048, 8, 8, QType::FP8_E4M3FN_ROW_BF16, false);
+    failures += test_linear_conv_finish_add(256, 512, 8, 3, QType::Q8_G32_FP16, false);
+    failures += test_linear_conv_finish_add(256, 512, 8, 10, QType::FP8_E4M3FN_ROW_BF16, false);
     failures += test_linear_conv_finish_add(2048, 2048, 16, 2, QType::BF16, false);
     failures += test_linear_conv_finish_add(2048, 2048, 8, 1, QType::Q8_G32_FP16, true);
 
     failures += test_qkv_swiglu_rope_and_pack_tail();
+
+    // Production sliced-K / ColTiles=8 oracle check for linear_qkv_split & linear_swiglu (B=8, cols_k=512)
+    {
+        const int h = 512, hq = 8, hkv = 2, d = 64, inter = 128, w = 8, b = 8;
+        const int tokens = w * b;
+        const auto exec  = cuda_environment().default_execution;
+
+        const int q_rows = hq * d, kv_rows = hkv * d;
+        auto x_h = random_bf16(std::size_t(h) * tokens, 2111);
+        auto w_q = make_fp8_weight(q_rows + 2 * kv_rows, h, 2112, false, 0.1f);
+        auto x_d = to_device<__nv_bfloat16>(x_h);
+        auto q_d = alloc_dev(std::size_t(q_rows) * tokens * sizeof(__nv_bfloat16));
+        auto k_d = alloc_dev(std::size_t(kv_rows) * tokens * sizeof(__nv_bfloat16));
+        auto v_d = alloc_dev(std::size_t(kv_rows) * tokens * sizeof(__nv_bfloat16));
+        Tensor tx(x_d.span(), DType::BF16, {h, tokens});
+        Tensor tq(q_d.span(), DType::BF16, {q_rows, tokens});
+        Tensor tk(k_d.span(), DType::BF16, {kv_rows, tokens});
+        Tensor tv(v_d.span(), DType::BF16, {kv_rows, tokens});
+        ops::dflash2::linear_qkv_split(tx, w_q.weight, tq, tk, tv, exec);
+        cuda_synchronize();
+
+        std::vector<double> v_ref(std::size_t(kv_rows) * tokens, 0.0);
+        for (int col = 0; col < tokens; ++col) {
+            for (int r = 0; r < kv_rows; ++r) {
+                double acc = 0.0;
+                for (int k = 0; k < h; ++k)
+                    acc += w_q.decoded[std::size_t(q_rows + kv_rows + r) * h + k] *
+                           double(bf16_to_f32(x_h[std::size_t(col) * h + k]));
+                v_ref[std::size_t(col) * kv_rows + r] = acc;
+            }
+        }
+        failures += check_close_bf16("linear_qkv_split B=8 FP8 V",
+                                     from_device<__nv_bfloat16>(v_d, v_ref.size()), v_ref, 4e-2,
+                                     2e-2);
+
+        auto w_s   = make_q8_weight(2 * inter, h, 2212, 0.1f);
+        auto out_d = alloc_dev(std::size_t(inter) * tokens * sizeof(__nv_bfloat16));
+        Tensor to(out_d.span(), DType::BF16, {inter, tokens});
+        ops::dflash2::linear_swiglu(tx, w_s.weight, to, exec);
+        cuda_synchronize();
+
+        std::vector<double> s_ref(std::size_t(inter) * tokens, 0.0);
+        for (int col = 0; col < tokens; ++col) {
+            for (int r = 0; r < inter; ++r) {
+                double g = 0.0, u = 0.0;
+                for (int k = 0; k < h; ++k) {
+                    const double xv = double(bf16_to_f32(x_h[std::size_t(col) * h + k]));
+                    g += w_s.decoded[std::size_t(r) * h + k] * xv;
+                    u += w_s.decoded[std::size_t(inter + r) * h + k] * xv;
+                }
+                s_ref[std::size_t(col) * inter + r] = (g / (1.0 + std::exp(-g))) * u;
+            }
+        }
+        failures += check_close_bf16("linear_swiglu B=8 Q8",
+                                     from_device<__nv_bfloat16>(out_d, s_ref.size()), s_ref, 4e-2,
+                                     2e-2);
+    }
+
+    // Regression tests for non-multiple-of-8 tokens (tokens=7, selector_proj geometry) + odd-group Q8 scale alignment
+    {
+        const auto exec = cuda_environment().default_execution;
+        for (int qi = 0; qi < 3; ++qi) {
+            const int rows = 256, cols_k = 576, tokens = 7; // cols_k/32 = 18 (odd per-warp slices + tokens%8!=0)
+            auto x_h = random_bf16(std::size_t(cols_k) * tokens, 3100 + qi);
+            auto w   = (qi == 0) ? make_fp8_weight(rows, cols_k, 3200 + qi, false, 0.1f)
+                       : (qi == 1) ? make_q8_weight(rows, cols_k, 3200 + qi, 0.1f)
+                                   : make_bf16_weight(rows, cols_k, 3200 + qi, 0.1f);
+            auto x_d = to_device<__nv_bfloat16>(x_h);
+            auto y_d = alloc_dev(std::size_t(rows) * tokens * sizeof(__nv_bfloat16));
+            Tensor tx(x_d.span(), DType::BF16, {cols_k, tokens});
+            Tensor ty(y_d.span(), DType::BF16, {rows, tokens});
+            ops::dflash2::linear_proj(tx, w.weight, ty, exec);
+            cuda_synchronize();
+
+            std::vector<double> ref(std::size_t(rows) * tokens, 0.0);
+            for (int col = 0; col < tokens; ++col) {
+                for (int r = 0; r < rows; ++r) {
+                    double acc = 0.0;
+                    for (int k = 0; k < cols_k; ++k)
+                        acc += w.decoded[std::size_t(r) * cols_k + k] *
+                               double(bf16_to_f32(x_h[std::size_t(col) * cols_k + k]));
+                    ref[std::size_t(col) * rows + r] = acc;
+                }
+            }
+            failures += check_close_bf16("linear_proj tokens=7 q=" + std::to_string(qi),
+                                         from_device<__nv_bfloat16>(y_d, ref.size()), ref, 4e-2,
+                                         2e-2);
+        }
+    }
 
     if (failures == 0) std::cout << "PASS: ninfer_dflash2_conv_test\n";
     return failures == 0 ? 0 : 1;

@@ -336,7 +336,103 @@ int run_full_5layer_drafter_test(int batch, QType quant, bool benchmark) {
         }
         std::cout << "[BENCH] Qwen4 5L DFlash2 K=7 B=" << batch
                   << " quant=" << (quant == QType::Q8_G32_FP16 ? "Q8" : "FP8")
-                  << " cold-L2 mean=" << (total_us / kIters) << " us\n";
+                  << " cold-L2 mean=" << (total_us / kIters) << " us" << std::endl;
+
+        // Per-stage cold-L2 breakdown (1 layer x5 scaled + selector) for surgical attribution
+        if (batch == 1 || batch == 8) {
+            const auto& L    = fx.weights.layers[0];
+            const int tokens = W * batch;
+            const auto g     = fx.cfg.attention_geometry();
+            const float sc   = 1.0f / std::sqrt(float(g.head_dim));
+            auto time_stage  = [&](const char* name, auto&& body) {
+                cudaGraph_t sg        = nullptr;
+                cudaGraphExec_t sinst = nullptr;
+                CUDA_CHECK(cudaStreamBeginCapture(stream.stream(), cudaStreamCaptureModeRelaxed));
+                body(exec);
+                CUDA_CHECK(cudaStreamEndCapture(stream.stream(), &sg));
+                CUDA_CHECK(cudaGraphInstantiate(&sinst, sg, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphLaunch(sinst, stream.stream()));
+                CUDA_CHECK(cudaStreamSynchronize(stream.stream()));
+                double us = 0.0;
+                for (int i = 0; i < 10; ++i) {
+                    CUDA_CHECK(cudaMemsetAsync(l2_flush.data(), i & 0xff, l2_flush.size(),
+                                               stream.stream()));
+                    CUDA_CHECK(cudaEventRecord(t0, stream.stream()));
+                    CUDA_CHECK(cudaGraphLaunch(sinst, stream.stream()));
+                    CUDA_CHECK(cudaEventRecord(t1, stream.stream()));
+                    CUDA_CHECK(cudaEventSynchronize(t1));
+                    float ms = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, t0, t1));
+                    us += double(ms) * 1000.0;
+                }
+                CUDA_CHECK(cudaGraphExecDestroy(sinst));
+                CUDA_CHECK(cudaGraphDestroy(sg));
+                std::cout << "  stage " << name << ": " << (us / 10.0) << " us" << std::endl;
+            };
+            auto stage_buf = alloc_dev(32ull * 1024 * 1024);
+            MemoryArena stage_arena(stage_buf.span());
+            auto scope = stage_arena.scope();
+            Tensor res = stage_arena.alloc(DType::BF16, {2048, W, batch});
+            Tensor prp = stage_arena.alloc(DType::BF16, {2048, W, batch});
+            Tensor del = stage_arena.alloc(DType::BF16, {128, 2, W, batch});
+            Tensor q   = stage_arena.alloc(DType::BF16, {128, 16, W, batch});
+            Tensor k   = stage_arena.alloc(DType::BF16, {128, 2, W, batch});
+            Tensor v   = stage_arena.alloc(DType::BF16, {128, 2, W, batch});
+            Tensor ao  = stage_arena.alloc(DType::BF16, {128, 16, W, batch});
+            Tensor mid = stage_arena.alloc(DType::BF16, {6144, W, batch});
+            Tensor th  = stage_arena.alloc(DType::BF16, {2048, K * batch});
+            Tensor ph  = stage_arena.alloc(DType::BF16, {256, K, batch});
+            Tensor scb = stage_arena.alloc(DType::FP32, {16, K, batch});
+            CUDA_CHECK(cudaMemsetAsync(res.data, 0, res.bytes(), stream.stream()));
+            CUDA_CHECK(cudaMemsetAsync(scb.data, 0, scb.bytes(), stream.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(stream.stream()));
+
+            time_stage("conv_prepare(1x)", [&](CudaExecutionView e) {
+                ops::dflash2::rmsnorm_conv_prepare(res, L.input_norm, 1e-6f,
+                                                   L.attention_conv.base_kernel,
+                                                   L.attention_conv.kernel_projection, prp, del,
+                                                   arena, e);
+            });
+            time_stage("qkv_split(1x)", [&](CudaExecutionView e) {
+                auto qf = q.view({2048, tokens});
+                auto kf = k.view({256, tokens});
+                auto vf = v.view({256, tokens});
+                ops::dflash2::linear_qkv_split(prp.view({2048, tokens}), L.qkv_weight, qf, kf, vf,
+                                               e);
+            });
+            time_stage("rope_qk(1x)", [&](CudaExecutionView e) {
+                ops::dflash2::rmsnorm_rope_qk(out.positions, L.query_norm, L.key_norm, 1e-6f, 1e7f,
+                                              q, k, e);
+            });
+            time_stage("causal_swa(1x)", [&](CudaExecutionView e) {
+                ops::dflash2::causal_sliding_window_attention(
+                    q, k, v, out.positions, in.valid_columns, g, 2048, sc, in.context_layers[0],
+                    in.bucket, arena, ao, e, true);
+            });
+            time_stage("o_proj+conv(1x)", [&](CudaExecutionView e) {
+                ops::dflash2::linear_conv_finish_residual_add(
+                    ao.view({2048, W, batch}), L.output_weight, L.attention_conv.base_kernel, del,
+                    res, arena, e);
+            });
+            time_stage("swiglu(1x)", [&](CudaExecutionView e) {
+                auto mf = mid.view({6144, tokens});
+                ops::dflash2::linear_swiglu(prp.view({2048, tokens}), L.gate_up_weight, mf, e);
+            });
+            time_stage("down+conv(1x)", [&](CudaExecutionView e) {
+                ops::dflash2::linear_conv_finish_residual_add(mid, L.down_weight,
+                                                              L.mlp_conv.base_kernel, del, res,
+                                                              arena, e);
+            });
+            time_stage("selector_proj+walk", [&](CudaExecutionView e) {
+                auto pf = ph.view({256, K * batch});
+                ops::dflash2::rmsnorm_pack_tail(res, fx.weights.final_norm, 1e-6f, th, e);
+                ops::dflash2::linear_proj(th, fx.weights.selector_hidden_projection, pf, e);
+                ops::dflash2::candidate_selector(
+                    out.candidate_ids, scb, ph, in.anchors, fx.weights.predecessor_codebook,
+                    fx.weights.successor_codebook, V, in.frontiers, in.sampling, out.drafts,
+                    out.proposal_q, out.confidences, in.live_rows, arena, e);
+            });
+        }
         CUDA_CHECK(cudaEventDestroy(t0));
         CUDA_CHECK(cudaEventDestroy(t1));
         CUDA_CHECK(cudaGraphExecDestroy(instance));
@@ -348,7 +444,7 @@ int run_full_5layer_drafter_test(int batch, QType quant, bool benchmark) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     bool host_only = false;
     bool benchmark = false;
     for (int i = 1; i < argc; ++i) {
@@ -367,6 +463,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (failures == 0) std::cout << "PASS: ninfer_dflash2_drafter_test\n";
+    if (failures == 0) std::cout << "PASS: ninfer_dflash2_drafter_test" << std::endl;
     return failures == 0 ? 0 : 1;
+} catch (const std::exception& e) {
+    std::cerr << "FAIL: ninfer_dflash2_drafter_test uncaught exception: " << e.what() << std::endl;
+    return 1;
 }
