@@ -62,6 +62,8 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     const auto rows      = [&] { return tensor(DType::I32, {batch}, "batch metadata"); };
     BufferLayout out;
     out.anchors                   = rows();
+    out.optimistic_commit_enabled = tensor(DType::I32, {1}, "optimistic commit flag");
+    out.penalty_flags             = rows();
     const auto decode_positions   = tensor(DType::I32, {width * batch}, "decode ordinals");
     const auto decode_rope        = tensor(DType::I32, {width * batch, 3}, "decode coordinates");
     out.batch.live_rows           = rows();
@@ -103,6 +105,7 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     if (c.mtp) {
         auto& mtp         = out.mtp.emplace();
         mtp.extents       = rows();
+        mtp.frontiers     = rows();
         mtp.previous_rope = tensor(DType::I32, {3, batch}, "previous anchor coordinates");
         for (int step = 0; step < width - 1; ++step)
             mtp.draft_steps.push_back(metadata(batch, {}, false));
@@ -113,6 +116,7 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         out.anchors.region.offset,
         last_ingress.region.offset + last_ingress.region.bytes - out.anchors.region.offset, 256};
     out.commit_destination_offsets = tensor(DType::I64, {batch}, "committed State offsets");
+    out.commit_live_rows           = rows();
     out.batch.accepted_columns     = rows();
     out.batch.count_columns        = rows();
     TensorRegion last_commit       = out.batch.count_columns;
@@ -172,6 +176,14 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
                        "packed MTP conditioning");
     }
     if (out.mtp) out.mtp->verify_ids = tensor(DType::I32, {width * batch}, "verify IDs");
+    if (runtime_shortlist) {
+        const auto seen_words    = dimension((public_tokens + 31U) / 32U);
+        out.shortlist_lane_tails = tensor(DType::I32, {shortlist::capacity, batch},
+                                          "MTP shortlist lane tails");
+        out.shortlist_lane_seen =
+            tensor(DType::I32, {seen_words, batch}, "MTP shortlist lane seen bits");
+        out.shortlist_lane_meta = tensor(DType::I32, {2, batch}, "MTP shortlist lane metadata");
+    }
     if (o.expert_route_observer)
         out.route_trace = tensor(
             DType::I32,
@@ -304,6 +316,8 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
     };
     const auto row                = [&] { return plane(DType::I32, {n}); };
     out.anchors                   = row();
+    out.optimistic_commit_enabled = plane(DType::I32, {1});
+    out.penalty_flags             = row();
     out.decode.positions          = plane(DType::I32, {dimension(std::uint64_t(width) * rows)});
     out.decode.rope_positions     = plane(DType::I32, {dimension(std::uint64_t(width) * rows), 3});
     out.batch.live_rows           = row();
@@ -321,6 +335,7 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
         out.sampling = plane(DType::I32, {static_cast<int>(sizeof(ops::SamplingConfig) / 4), n});
     if (out.mtp) {
         out.mtp->extents       = row();
+        out.mtp->frontiers     = row();
         out.mtp->previous_rope = plane(DType::I32, {3, n});
         for (std::size_t step = 0; step < out.mtp->draft_steps.size(); ++step) {
             auto& draft               = out.mtp->draft_steps[step];
@@ -341,6 +356,7 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
     out.ingress = {backing.ingress.offset, layout.end() - backing.ingress.offset, 256};
     out.commit_destination_offsets = plane(DType::I64, {n});
     const auto commit_begin        = out.commit_destination_offsets.region.offset;
+    out.commit_live_rows           = row();
     out.batch.accepted_columns     = row();
     out.batch.count_columns        = row();
     if (out.mtp) {

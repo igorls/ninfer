@@ -6,6 +6,7 @@
 #include "models/qwen4_exp/program/resources.h"
 #include "models/qwen4_exp/program/ple_pipeline.h"
 #include "models/qwen4_exp/program/graph_inputs.h"
+#include "models/qwen4_exp/program/graph_kernels.h"
 #include "models/qwen4_exp/execution/text.h"
 #include "models/qwen4_exp/execution/mtp.h"
 #include "models/common/graph/suite.h"
@@ -73,7 +74,7 @@ struct ComputeFrame {
     bool decision_requested = false, sequence = false;
     bool release_vision = false;
     bool first_sample = false, timer_started = false;
-    bool graph_main = false;
+    bool graph_main = false, optimistic_commit = false;
     std::vector<ops::ContextBucket> draft_buckets;
     std::uint32_t tokens = 0, visible = 0, layer = 0;
     std::uint32_t score_at = 0, score_count = 0;
@@ -151,10 +152,15 @@ public:
     void align_packed_mtp();
     void align_mtp(std::span<const WorkRow>, std::uint32_t tokens, const Tensor& previous,
                    const Tensor& conditioning, std::optional<models::vision::EmbeddingView>);
-    void commit_mtp(const Commit&);
+    [[nodiscard]] bool commit_mtp(const Commit&);
     void execute_mtp_commit(std::int32_t batch, std::int32_t width, bool rebuild_history,
                             bool count_tokens, const SectionRecorder& repair = {},
                             const SectionRecorder& counts = {});
+    void execute_optimistic_mtp_commit(std::int32_t batch, std::int32_t width);
+    void append_shortlist_device(std::int32_t batch, std::int32_t width);
+    [[nodiscard]] std::optional<cudaAccessPolicyWindow>
+    compute_gdn_l2_window(std::span<const WorkRow>) const;
+    void apply_gdn_l2_persistence(const std::optional<cudaAccessPolicyWindow>& window);
     [[nodiscard]] execution::MtpRun draft_run(std::uint32_t step, std::int32_t batch,
                                               std::uint32_t visible);
     void draft_forward(std::uint32_t step, std::int32_t batch, std::uint32_t visible,
@@ -215,6 +221,8 @@ public:
     std::optional<ComputeFrame> compute;
     std::optional<ContextFrame> context;
     std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
+    std::vector<LaneShortlistState> lane_shortlist;
+    bool l2_persistence_enabled = true;
     bool drained = false;
 };
 

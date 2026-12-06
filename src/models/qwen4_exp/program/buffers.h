@@ -31,7 +31,7 @@ struct MtpBufferLayout {
     std::vector<MtpBatchLayout> draft_steps;
     TensorRegion base_conditioning, alignment_conditioning, hidden, sample;
     TensorRegion tail_keys, tail_coordinates, tail_key_offsets, tail_coordinate_offsets;
-    TensorRegion drafts, extents, verify_ids;
+    TensorRegion drafts, extents, frontiers, verify_ids;
     TensorRegion last_columns, active_columns, skip_first, previous_rope, history_base_positions;
 };
 
@@ -46,8 +46,9 @@ struct PackedInputLayout {
 struct BufferLayout {
     BatchLayout batch, decode;
     TensorRegion anchors;
+    TensorRegion optimistic_commit_enabled, penalty_flags;
     LayoutRegion ingress, commit_ingress, host_region;
-    TensorRegion commit_destination_offsets;
+    TensorRegion commit_destination_offsets, commit_live_rows;
     TensorRegion prefill_sample;
     std::optional<TensorRegion> prefill_conditioning;
     std::optional<PackedInputLayout> packed_main, packed_history;
@@ -59,6 +60,7 @@ struct BufferLayout {
     std::optional<GdnReplayRecordLayout> gdn_records;
     std::optional<MtpBufferLayout> mtp;
     std::optional<TensorRegion> shortlist_ids, logits;
+    std::optional<TensorRegion> shortlist_lane_tails, shortlist_lane_seen, shortlist_lane_meta;
     std::optional<TensorRegion> ple_embedding, vocabulary_local, vocabulary_gathered;
     std::optional<TensorRegion> sampled_ids, output_counts;
     std::optional<TensorRegion> top1_probabilities, draft_confidences;
@@ -77,5 +79,5 @@ void select_buffer_rows(BufferLayout&, const BufferLayout& backing, std::uint32_
                                         std::uint32_t chunk, std::uint32_t public_tokens,
                                         const GdnConfig&, std::uint32_t local_vocabulary,
                                         std::uint32_t ranks, bool device_ple,
-                                        bool runtime_shortlist);
+                                        bool runtime_shortlist = false);
 } // namespace ninfer::models::qwen4_exp

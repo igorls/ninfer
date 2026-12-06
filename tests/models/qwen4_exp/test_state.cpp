@@ -1,6 +1,7 @@
 #include "models/qwen4_exp/state/state_image.h"
 #include "models/qwen4_exp/state/kv_cache.h"
 #include "models/qwen4_exp/program/buffers.h"
+#include "models/qwen4_exp/program/graph_kernels.h"
 #include "models/qwen4_exp/work.h"
 #include "core/buffer.h"
 #include "core/transfer.h"
@@ -53,7 +54,7 @@ void controls() {
         const auto c = config(mtp);
         LayoutBuilder builder;
         const auto backing =
-            q4::plan_buffers(builder, c, options, 1024, 128, c.text.gdn, 128, 2, true);
+            q4::plan_buffers(builder, c, options, 1024, 128, c.text.gdn, 128, 2, true, mtp);
         HostBuffer host(backing.host_region.bytes);
         auto view = backing;
         for (const std::uint32_t rows : {1U, 9U, 10U, 64U, 128U, 1U}) {
@@ -61,11 +62,13 @@ void controls() {
             const auto& b   = view.batch;
             const auto bind = [&](const TensorRegion& r) { (void)r.bind(host.span()); };
             for (const auto* r : std::initializer_list<const TensorRegion*>{
-                     &view.anchors, &view.decode.positions, &view.decode.rope_positions,
+                     &view.anchors, &view.optimistic_commit_enabled, &view.penalty_flags,
+                     &view.decode.positions, &view.decode.rope_positions,
                      &b.live_rows, &b.valid_columns, &b.source_offsets, &b.destination_offsets,
                      &b.main_tables, &b.base_positions, &b.record_offsets, &b.raw_tail,
                      &b.raw_tail_offsets, &b.count_slots, &b.sampling_positions,
-                     &view.commit_destination_offsets, &b.accepted_columns, &b.count_columns})
+                     &view.commit_destination_offsets, &view.commit_live_rows, &b.accepted_columns,
+                     &b.count_columns})
                 bind(*r);
             bind(*view.sampling);
             require(b.live_rows.shape[0] == int(rows) && b.source_offsets.shape[0] == int(rows) &&
@@ -84,6 +87,8 @@ void controls() {
                 require(view.ingress.bytes < backing.ingress.bytes / 4,
                         "single-row controls still transfer resident capacity");
             if (!mtp) continue;
+            bind(view.mtp->extents);
+            bind(view.mtp->frontiers);
             for (const auto& step : view.mtp->draft_steps) {
                 bind(step.live_rows);
                 bind(step.source_offsets);
@@ -234,12 +239,83 @@ void cache(DeviceContext& device, KvCacheStorage storage, std::uint32_t layers,
                 "QSA record copy/Host roundtrip dropped a plane");
     }
 }
+void shortlist_lane_sync_contract() {
+    using q4::detail::kShortlistReuseDevice;
+    using q4::detail::LaneShortlistState;
+    using q4::detail::resolve_shortlist_stage;
+    using q4::detail::ShortlistStageAction;
+
+    const std::array<TokenId, 1> reuse_sentinel{kShortlistReuseDevice};
+    const std::vector<TokenId> empty_tail;
+    const std::vector<TokenId> rare_tail{q4::shortlist::base_rows, q4::shortlist::base_rows + 5};
+    std::array<LaneShortlistState, 4> lanes{};
+
+    // 1. Initial sync of a legitimately empty tail must UploadAndSync (never mistaken for reuse).
+    require(resolve_shortlist_stage(lanes[1], 42, 1, 10, 5, empty_tail) ==
+                ShortlistStageAction::UploadAndSync,
+            "legitimately empty initial shortlist tail did not upload");
+    lanes[1] = {42, 1, 10, 5, true};
+
+    // 2. Subsequent synced round on the same lane + residency generation reuses device ring.
+    require(resolve_shortlist_stage(lanes[1], 42, 1, 10, 5, reuse_sentinel) ==
+                ShortlistStageAction::ReuseDevice,
+            "synced shortlist lane rejected reuse sentinel");
+
+    // 3. Lane reassignment (pause/resume onto lane 2) must reject stale reuse sentinel
+    //    instead of wiping lane 2, and accept a full resync tail.
+    bool rejected = false;
+    try {
+        (void)resolve_shortlist_stage(lanes[2], 42, 1, 11, 5, reuse_sentinel);
+    } catch (const std::logic_error&) { rejected = true; }
+    require(rejected, "reassigned unsynced lane silently accepted shortlist reuse");
+    require(resolve_shortlist_stage(lanes[2], 42, 1, 11, 5, rare_tail) ==
+                ShortlistStageAction::UploadAndSync,
+            "reassigned lane did not resync full shortlist tail");
+    lanes[2] = {42, 1, 11, 5, true};
+
+    // 4. Pause/resume back onto the same physical lane bumps residency_generation -> must reject
+    //    reuse sentinel until resynced.
+    rejected = false;
+    try {
+        (void)resolve_shortlist_stage(lanes[2], 42, 1, 12, 5, reuse_sentinel);
+    } catch (const std::logic_error&) { rejected = true; }
+    require(rejected, "new residency generation on same lane accepted stale shortlist reuse");
+
+    // 5. Invalidation after cancel / optimistic mismatch must reject reuse sentinel and allow resync.
+    lanes[2].valid = false;
+    rejected       = false;
+    try {
+        (void)resolve_shortlist_stage(lanes[2], 42, 1, 11, 5, reuse_sentinel);
+    } catch (const std::logic_error&) { rejected = true; }
+    require(rejected, "invalidated shortlist lane silently accepted reuse");
+    require(resolve_shortlist_stage(lanes[2], 42, 1, 11, 5, rare_tail) ==
+                ShortlistStageAction::UploadAndSync,
+            "invalidated lane failed to resync full tail");
+    lanes[2] = {42, 1, 11, 5, true};
+
+    // 6. Frontier drift must reject reuse sentinel.
+    rejected = false;
+    try {
+        (void)resolve_shortlist_stage(lanes[2], 42, 1, 11, 8, reuse_sentinel);
+    } catch (const std::logic_error&) { rejected = true; }
+    require(rejected, "frontier drift accepted shortlist reuse");
+
+    // 7. Oversize tail must be rejected with invalid_argument.
+    std::vector<TokenId> oversize(q4::shortlist::capacity + 1, q4::shortlist::base_rows);
+    bool rejected_size = false;
+    try {
+        (void)resolve_shortlist_stage(lanes[2], 42, 1, 11, 5, oversize);
+    } catch (const std::invalid_argument&) { rejected_size = true; }
+    require(rejected_size, "oversize shortlist tail was not rejected");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         controls();
         binding_contract();
+        shortlist_lane_sync_contract();
         {
             const auto c    = config(false);
             const auto fp32 = q4::plan_state_image(c, c.text.gdn, LinearStateDType::Float32);

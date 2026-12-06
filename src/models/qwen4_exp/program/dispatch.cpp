@@ -287,8 +287,9 @@ void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSe
     auto& f = *compute;
     gpu_timer.resolve();
     const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+    bool gpu_submitted  = false;
     if (f.verify || (parameters.mtp && forward && forward->kind == ForwardKind::Ordinary))
-        commit_mtp(commit);
+        gpu_submitted = commit_mtp(commit);
     else if (const auto* work = std::get_if<ForwardWork>(&f.request.work.operation);
              work && work->sample != SampleKind::None) {
         const auto& io = resources.buffers();
@@ -313,14 +314,20 @@ void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSe
             ops::increment_token_counts_batch(
                 packed_tensor(*io.sampled_ids, {1, batch}), columns,
                 device_tensor(io.batch.count_slots).slice(0, 0, batch), counts, cuda);
+            gpu_submitted = true;
         }
     }
     for (const auto& row : commit.rows)
         f.release_vision |= row.cancelled || row.failed || row.terminal;
-    resources.compute_actions->submit(
-        local_actions(commit.actions, parameters.profile->local.rank));
-    gpu_timer.record_retirement();
-    compute_done.record(cuda.stream());
+    const auto& commit_actions = local_actions(commit.actions, parameters.profile->local.rank);
+    if (!commit_actions.empty()) {
+        resources.compute_actions->submit(commit_actions);
+        gpu_submitted = true;
+    }
+    if (gpu_submitted || shape.gpu_timing) {
+        gpu_timer.record_retirement();
+        compute_done.record(cuda.stream());
+    }
     f.retirement = command;
     f.phase      = ComputePhase::Retiring;
 }
@@ -340,6 +347,8 @@ void RankProgramImpl::discard(runtime::ExecutionTicket ticket, runtime::CommandS
             event);
     });
     auto& f = *compute;
+    for (const auto& row : f.rows)
+        lane_shortlist[row.member.residency.lane.value].valid = false;
     gpu_timer.resolve();
     f.release_vision = true;
     f.retirement     = command;
@@ -422,6 +431,7 @@ void RankProgramImpl::drain() {
     if (resources.experts) attempt([&] { resources.experts->cancel(); });
     if (host_ple) attempt([&] { host_ple->drain(); });
     attempt([&] { resources.synchronize(); });
+    attempt([&] { device.reset_stream_access_policy_window(); });
     compute.reset();
     context.reset();
     events.clear();

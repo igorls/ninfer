@@ -37,6 +37,19 @@ ninfer_add_test(ninfer_qwen4_exp_loading_test
 ninfer_add_test(ninfer_qwen4_exp_shortlist_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_shortlist.cpp"
   LIBRARIES ninfer_model_control)
+
+add_executable(ninfer_qwen4_exp_startup_test "${CMAKE_CURRENT_LIST_DIR}/test_startup.cpp")
+ninfer_test_includes(ninfer_qwen4_exp_startup_test)
+target_link_libraries(ninfer_qwen4_exp_startup_test PRIVATE ninfer_model_execution)
+add_test(NAME ninfer_qwen4_exp_startup_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_startup.py"
+    $<TARGET_FILE:ninfer_qwen4_exp_startup_test>)
+set_tests_properties(ninfer_qwen4_exp_startup_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
+
+ninfer_add_test(ninfer_qwen4_exp_graph_kernels_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_graph_kernels.cu"
+  LIBRARIES ninfer_model_execution)
+set_tests_properties(ninfer_qwen4_exp_graph_kernels_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 30)
 ninfer_add_test(ninfer_qwen4_exp_state_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_state.cpp"
   LIBRARIES ninfer_model_execution)

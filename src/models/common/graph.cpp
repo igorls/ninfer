@@ -59,4 +59,9 @@ const CommunicationGraphWork& MtpGraphSteps::set_depth(const DecodeGraphExecutab
     return work_[depth - 1];
 }
 
+void MtpGraphSteps::reset_installed_cache() noexcept {
+    for (auto& step : steps_) step.reset_enabled_cache();
+    installed_depth_ = static_cast<unsigned>(work_.size());
+}
+
 } // namespace ninfer::models

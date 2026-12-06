@@ -17,6 +17,7 @@ void RankProgramImpl::advance_context() {
             auto& resident = binding(id);
             if (host_ple) host_ple->cancel_sequence(resident.member.sequence.value);
             retire_vision(resident);
+            lane_shortlist[id.lane.value] = {};
             bindings[id.lane.value].reset();
         }
         // Fork: each binding stages its counts and prompt-membership bits in its own pinned
@@ -25,6 +26,7 @@ void RankProgramImpl::advance_context() {
             const auto& input = work.bindings[b];
             const auto lane   = input.member.residency.lane.value;
             if (bindings[lane]) retire_vision(*bindings[lane]);
+            lane_shortlist[lane] = {};
             bindings[lane].emplace(ResidentBinding{input.member});
             if (input.sampling.repetition_penalty != 1.0F) {
                 auto bits = device_tensor(*resources.buffers().prompt_presence).slice(1, lane, 1);

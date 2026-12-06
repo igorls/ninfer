@@ -7,16 +7,16 @@
 
 #include "ninfer/ops/linear_indexed_gather.h"
 #include "models/qwen4_exp/shortlist.h"
-#include "core/transfer.h"
+#include "models/qwen4_exp/program/graph_kernels.h"
 
 #include <algorithm>
 
 namespace ninfer::models::qwen4_exp::detail {
 void RankProgramImpl::initialize_shortlist() {
-    const auto& region = resources.buffers().shortlist_ids;
-    if (!region) return;
-    auto host       = host_tensor(*region);
-    auto device_ids = device_tensor(*region);
+    const auto& buffers = resources.buffers();
+    if (!buffers.shortlist_ids) return;
+    auto host       = host_tensor(*buffers.shortlist_ids);
+    auto device_ids = device_tensor(*buffers.shortlist_ids);
     auto* ids       = static_cast<TokenId*>(host.data);
     for (int lane = 0; lane < host.ne[1]; ++lane) {
         auto* row = ids + lane * shortlist::rows;
@@ -26,26 +26,59 @@ void RankProgramImpl::initialize_shortlist() {
     }
     copy_bytes_async({device_ids.data, host.bytes(), cuda.device()},
                      {host.data, host.bytes(), Device::cpu(), true}, cuda);
+    if (buffers.shortlist_lane_tails) {
+        const auto public_tokens = static_cast<std::int32_t>(parameters.profile->public_tokens);
+        const auto seen_words    = (public_tokens + 31) / 32;
+        auto* tails = static_cast<std::int32_t*>(device_tensor(*buffers.shortlist_lane_tails).data);
+        auto* seen  = static_cast<std::uint32_t*>(device_tensor(*buffers.shortlist_lane_seen).data);
+        auto* meta  = static_cast<std::int32_t*>(device_tensor(*buffers.shortlist_lane_meta).data);
+        for (std::uint32_t lane = 0; lane < shape.max_concurrency; ++lane) {
+            launch_shortlist_sync_lane(tails + static_cast<std::size_t>(lane) * shortlist::capacity,
+                                       seen + static_cast<std::size_t>(lane) * seen_words,
+                                       meta + static_cast<std::size_t>(lane) * 2, 0, public_tokens,
+                                       seen_words, cuda);
+            lane_shortlist[lane] = {};
+        }
+    }
     CUDA_CHECK(cudaStreamSynchronize(cuda.stream()));
 }
 
 void RankProgramImpl::stage_shortlist(const MtpWork& work) {
-    const auto& region = resources.buffers().shortlist_ids;
-    if (!region) return;
+    const auto& buffers = resources.buffers();
+    if (!buffers.shortlist_ids || !buffers.shortlist_lane_tails) return;
     if (work.shortlist_tails.size() != work.rows.size())
         throw std::invalid_argument("Qwen4Exp MTP shortlist requires a tail per active row");
-    auto* host   = static_cast<TokenId*>(host_tensor(*region).data);
-    auto* target = static_cast<TokenId*>(device_tensor(*region).data);
+    const auto public_tokens = static_cast<std::int32_t>(parameters.profile->public_tokens);
+    const auto seen_words    = (public_tokens + 31) / 32;
+    auto* host_staging = static_cast<TokenId*>(host_tensor(*buffers.shortlist_ids).data);
+    auto* lane_tails =
+        static_cast<std::int32_t*>(device_tensor(*buffers.shortlist_lane_tails).data);
+    auto* lane_seen = static_cast<std::uint32_t*>(device_tensor(*buffers.shortlist_lane_seen).data);
+    auto* lane_meta = static_cast<std::int32_t*>(device_tensor(*buffers.shortlist_lane_meta).data);
     for (std::size_t b = 0; b < work.rows.size(); ++b) {
-        const auto& tail = work.shortlist_tails[b];
-        if (tail.size() > shortlist::capacity)
-            throw std::invalid_argument("Qwen4Exp MTP shortlist exceeds capacity");
-        const auto offset = b * shortlist::rows + shortlist::fixed;
-        std::copy(tail.begin(), tail.end(), host + offset);
-        std::fill(host + offset + tail.size(), host + offset + shortlist::capacity, -1);
-        constexpr auto bytes = shortlist::capacity * sizeof(TokenId);
-        copy_bytes_async({target + offset, bytes, cuda.device()},
-                         {host + offset, bytes, Device::cpu(), true}, cuda);
+        const auto& row      = work.rows[b];
+        const auto lane      = row.member.residency.lane.value;
+        const auto expected  = row.main_frontier + 1;
+        const auto& tail     = work.shortlist_tails[b];
+        auto& state          = lane_shortlist[lane];
+        const auto action    = resolve_shortlist_stage(
+            state, row.member.sequence.value, row.member.sequence.generation,
+            row.member.residency.generation, expected, tail);
+        if (action == ShortlistStageAction::ReuseDevice) continue;
+        auto* dst_tail = lane_tails + static_cast<std::size_t>(lane) * shortlist::capacity;
+        if (!tail.empty()) {
+            auto* staging = host_staging + b * shortlist::rows + shortlist::fixed;
+            std::copy(tail.begin(), tail.end(), staging);
+            const auto bytes = tail.size() * sizeof(TokenId);
+            copy_bytes_async({dst_tail, bytes, cuda.device()},
+                             {staging, bytes, Device::cpu(), true}, cuda);
+        }
+        launch_shortlist_sync_lane(dst_tail, lane_seen + static_cast<std::size_t>(lane) * seen_words,
+                                   lane_meta + static_cast<std::size_t>(lane) * 2,
+                                   static_cast<std::int32_t>(tail.size()), public_tokens,
+                                   seen_words, cuda);
+        state = {row.member.sequence.value, row.member.sequence.generation,
+                 row.member.residency.generation, expected, true};
     }
 }
 
@@ -256,6 +289,14 @@ void RankProgramImpl::install_decode(std::int32_t batch) {
         ops::StateGather{tail.raw_keys, live, packed_tensor(mtp.tail_keys, {key_count, batch})},
         ops::StateGather{tail.first_rope, live, packed_tensor(mtp.tail_coordinates, {3, batch})}};
     ops::gather_state_fields(fields, cuda);
+    if (io.shortlist_ids && io.shortlist_lane_tails) {
+        launch_shortlist_gather(
+            static_cast<const std::int32_t*>(device_tensor(*io.shortlist_lane_tails).data),
+            static_cast<const std::int32_t*>(device_tensor(io.batch.live_rows).data),
+            static_cast<const std::int32_t*>(device_tensor(io.batch.count_slots).data),
+            static_cast<std::int32_t*>(device_tensor(*io.shortlist_ids).data), batch,
+            static_cast<std::int32_t>(shape.max_concurrency), cuda);
+    }
 }
 
 void RankProgramImpl::align_mtp(std::span<const WorkRow> rows, std::uint32_t tokens,

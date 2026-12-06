@@ -161,12 +161,22 @@ void GraphInputs::batch(execution::BatchView call, std::uint32_t visible) {
                                owner_.cuda);
     write_values<std::int32_t>(owner_.resources.tensor(io.sampling_positions).slice(0, 0, b),
                                sampling_positions, owner_.cuda);
+    const std::int32_t opt_disabled = 0;
+    write_values<std::int32_t>(owner_.resources.tensor(buffers.optimistic_commit_enabled),
+                               {&opt_disabled, 1}, owner_.cuda);
+    write_values<std::int32_t>(owner_.resources.tensor(buffers.penalty_flags).slice(0, 0, b),
+                               std::vector<std::int32_t>(b, 0), owner_.cuda);
     write_values<std::int32_t>(
         owner_.resources.tensor(buffers.anchors).slice(0, 0, b),
         std::vector<std::int32_t>(b, owner_.parameters.profile->config.text.ple.eos), owner_.cuda);
-    if (buffers.mtp)
+    if (buffers.mtp) {
+        std::vector<std::int32_t> mtp_frontiers(b, 0);
+        for (std::uint32_t row = 0; row < live; ++row) mtp_frontiers[row] = base ? base - 1 : 0;
         write_values<std::int32_t>(owner_.resources.tensor(buffers.mtp->extents).slice(0, 0, b),
                                    extents, owner_.cuda);
+        write_values<std::int32_t>(owner_.resources.tensor(buffers.mtp->frontiers).slice(0, 0, b),
+                                   mtp_frontiers, owner_.cuda);
+    }
     write_values<std::int32_t>(
         owner_.resources.packed(io.raw_tail, {2, b}),
         std::vector<std::int32_t>(2 * b, owner_.parameters.profile->config.text.ple.eos),
@@ -185,11 +195,12 @@ void GraphInputs::stage_commit(std::uint32_t rows, std::uint32_t width) {
     const auto valid    = std::min(width, p.shape.max_context);
     const auto frontier = p.shape.max_context - valid;
     std::vector<std::int32_t> bases(rows), previous_rope(3 * rows), accepted(rows), skip(rows),
-        last(rows, -1), active(rows, -1);
+        live_rows(rows), last(rows, -1), active(rows, -1);
     for (std::uint32_t b = 0; b < live; ++b) {
-        accepted[b] = valid;
-        skip[b]     = !frontier || width > 1;
-        bases[b]    = frontier ? frontier - 1 + (width > 1) : 0;
+        accepted[b]  = valid;
+        live_rows[b] = 1;
+        skip[b]      = !frontier || width > 1;
+        bases[b]     = frontier ? frontier - 1 + (width > 1) : 0;
         std::fill_n(previous_rope.begin() + 3 * b, 3, frontier ? frontier - 1 : 0);
         last[b]   = valid - 1;
         active[b] = 0;
@@ -197,6 +208,7 @@ void GraphInputs::stage_commit(std::uint32_t rows, std::uint32_t width) {
     const auto write = [&](const TensorRegion& region, std::span<const std::int32_t> values) {
         write_values<std::int32_t>(r.tensor(region), values, p.cuda);
     };
+    write(io.commit_live_rows, live_rows);
     write(io.batch.accepted_columns, accepted);
     write(io.mtp->skip_first, skip);
     write(io.mtp->last_columns, last);

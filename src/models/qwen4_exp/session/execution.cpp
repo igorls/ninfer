@@ -316,6 +316,7 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
             options.mtp()
                 ? std::make_shared<const SpeculativeExecutionGeometry>(tx.round->geometry(path))
                 : nullptr;
+        std::vector<std::pair<SequenceHandle, std::uint32_t>> synced_shortlists;
         if (tx.round->route().mtp_steps) {
             tx.kind = Kind::Mtp;
             MtpWork mtp{tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
@@ -324,11 +325,23 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                     mtp.lookup_drafts.insert(mtp.lookup_drafts.end(), candidates[b].tokens.begin(),
                                              candidates[b].tokens.begin() + extents[b]);
             } else if (p.definition->weights().mtp->runtime_shortlist) {
+                constexpr TokenId kShortlistReuseDevice = -1;
                 for (auto member : members) {
-                    auto& s = p.sequence(member);
-                    s.proposal_history.update(s.ledger,
-                                              p.definition->resources().text.public_token_count);
-                    mtp.shortlist_tails.push_back(s.proposal_history.ids);
+                    auto& s             = p.sequence(member);
+                    const auto expected = s.continuation.metadata.main_frontier + 1;
+                    const bool can_reuse =
+                        s.shortlist_synced_generation != 0 &&
+                        s.shortlist_synced_generation == s.binding_generation &&
+                        s.shortlist_synced_lane == s.lane &&
+                        s.shortlist_synced_frontier == expected;
+                    if (can_reuse) {
+                        mtp.shortlist_tails.push_back({kShortlistReuseDevice});
+                    } else {
+                        s.proposal_history.update(
+                            s.ledger, p.definition->resources().text.public_token_count);
+                        mtp.shortlist_tails.push_back(s.proposal_history.ids);
+                        synced_shortlists.emplace_back(member, expected);
+                    }
                 }
             }
             work.operation = std::move(mtp);
@@ -340,6 +353,12 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         }
         p.compute = std::move(pending);
         submit(p, std::move(*reservation), std::move(work));
+        for (const auto& [member, expected] : synced_shortlists) {
+            auto& s                       = p.sequence(member);
+            s.shortlist_synced_frontier   = expected;
+            s.shortlist_synced_lane       = s.lane;
+            s.shortlist_synced_generation = s.binding_generation;
+        }
         return tx.ticket;
     } catch (const std::exception& error) {
         if (prepared) p.executor->fail(error.what());

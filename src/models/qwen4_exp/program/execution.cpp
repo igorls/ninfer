@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace ninfer::models::qwen4_exp::detail {
 
@@ -57,6 +58,11 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
     for (std::size_t b = 0; b < rows.size(); ++b) {
         host(io.live_rows)[b]     = 1;
         const auto& row           = rows[b];
+        host(buffers.penalty_flags)[b] =
+            row.sampling.presence_penalty || row.sampling.frequency_penalty ||
+                    row.sampling.repetition_penalty != 1.0F
+                ? 1
+                : 0;
         const auto valid          = frame.verify ? frame.verify->extents[b] + 1 : row.ids.size();
         host(io.valid_columns)[b] = valid;
         active_tokens += valid;
@@ -69,7 +75,8 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
         host(io.sampling_positions)[b] = row.sampling_position;
         if (!frame.sequence) host(buffers.anchors)[b] = row.ids.front();
         if (buffers.mtp && !frame.sequence) {
-            host(buffers.mtp->extents)[b] = frame.verify ? frame.verify->extents[b] : 0;
+            host(buffers.mtp->extents)[b]   = frame.verify ? frame.verify->extents[b] : 0;
+            host(buffers.mtp->frontiers)[b] = row.mtp_frontier;
             host(buffers.mtp->draft_steps.front().table_rows)[b] = row.mtp_table.index;
             std::copy(row.previous_rope.begin(), row.previous_rope.end(),
                       host(buffers.mtp->previous_rope) + 3 * b);
@@ -274,6 +281,45 @@ void RankProgramImpl::prepare_forward() {
     request_decision();
 }
 
+std::optional<cudaAccessPolicyWindow>
+RankProgramImpl::compute_gdn_l2_window(std::span<const WorkRow> rows) const {
+    if (!l2_persistence_enabled || rows.empty() || rows.size() > 2) return {};
+    const auto max_persisting = device.max_persisting_l2_cache_size();
+    const auto max_window     = device.max_access_policy_window_size();
+    const auto budget         = std::min(max_persisting, max_window);
+    if (budget == 0) return {};
+    const auto recurrent  = resources.states->gdn().all_layers_view().recurrent;
+    const auto rec_offset = recurrent.field.tensor.region.offset;
+    const auto rec_bytes =
+        static_cast<std::size_t>(recurrent.field.layer_stride) * recurrent.field.layers;
+    if (rec_bytes == 0 || rec_bytes > budget) return {};
+    const auto base_addr =
+        reinterpret_cast<std::uintptr_t>(resources.states->storage().backing().data);
+    const auto rank   = parameters.profile->local.rank;
+    std::uintptr_t lo = std::numeric_limits<std::uintptr_t>::max();
+    std::uintptr_t hi = 0;
+    for (const auto& row : rows) {
+        const auto src_offset = row.states.at(rank).source;
+        const auto begin      = base_addr + static_cast<std::uintptr_t>(src_offset) + rec_offset;
+        const auto end        = begin + rec_bytes;
+        lo                    = std::min(lo, begin);
+        hi                    = std::max(hi, end);
+    }
+    if (hi <= lo || (hi - lo) > budget) return {};
+    return cudaAccessPolicyWindow{reinterpret_cast<void*>(lo), hi - lo, 1.0F,
+                                  cudaAccessPropertyPersisting, cudaAccessPropertyStreaming};
+}
+
+void RankProgramImpl::apply_gdn_l2_persistence(
+    const std::optional<cudaAccessPolicyWindow>& window) {
+    if (window && window->num_bytes > 0) {
+        device.set_persisting_l2_cache_size(window->num_bytes);
+        device.set_stream_access_policy_window(*window);
+    } else {
+        device.reset_stream_access_policy_window();
+    }
+}
+
 void RankProgramImpl::prepare_main() {
     auto& f            = *compute;
     const auto& layout = resources.buffers();
@@ -314,6 +360,7 @@ void RankProgramImpl::prepare_main() {
         }
     }
     if (f.sequence) {
+        apply_gdn_l2_persistence(std::nullopt);
         if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation))
             f.visual = prepare_vision(forward->visual, f.rows.front().main_frontier, f.tokens);
         prefill_timer.start();
@@ -326,6 +373,9 @@ void RankProgramImpl::prepare_main() {
         for (auto extent : f.verify->extents) f.attention.valid_positions += extent + 1;
     else
         for (const auto& row : f.rows) f.attention.valid_positions += row.ids.size();
+    const auto l2_window = f.sequence ? std::optional<cudaAccessPolicyWindow>{}
+                                      : compute_gdn_l2_window(f.rows);
+    if (!f.sequence) apply_gdn_l2_persistence(l2_window);
     if (f.graph_route && !f.sequence) {
         const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
         const auto& route   = *f.graph_route;
@@ -333,12 +383,23 @@ void RankProgramImpl::prepare_main() {
         f.target_replay     = {.bucket        = ops::select_context_bucket(f.visible),
                                .head          = f.verify || forward->sample != SampleKind::None,
                                .active_tokens = dimension(f.batch.active_tokens)};
+        if (l2_persistence_enabled && device.max_persisting_l2_cache_size() > 0) {
+            f.target_replay.access_policy_window = l2_window.value_or(cudaAccessPolicyWindow{
+                nullptr, 0, 0.0F, cudaAccessPropertyNormal, cudaAccessPropertyNormal});
+        }
         if (!host_ple) {
             const bool needs_mask = std::ranges::any_of(f.rows, &WorkRow::constrained);
             // Ordinary decode ingress already carries every sampling control except a host
             // grammar mask. The resident target can select and copy its result in one replay.
             f.target_replay.decision = f.target_replay.head && !f.first_sample && !needs_mask &&
                                        !resources.experts && !parallel;
+            const bool mtp_aligned = std::ranges::all_of(f.rows, [](const WorkRow& row) {
+                return row.mtp_frontier == (row.main_frontier ? row.main_frontier - 1 : 0);
+            });
+            f.optimistic_commit = f.target_replay.decision && parameters.mtp.has_value() &&
+                                  shape.draft_tokens > 0 && mtp_aligned;
+            *static_cast<std::int32_t*>(host_tensor(layout.optimistic_commit_enabled).data) =
+                f.optimistic_commit ? 1 : 0;
             if (f.verify) {
                 f.target_replay.readback = needs_mask;
                 const ProposalReplay proposal{.buckets = f.draft_buckets,
@@ -426,7 +487,7 @@ void RankProgramImpl::after_main() {
                 f.rows[0].states.at(parameters.profile->local.rank).destination);
             copy_bytes_async({destination.data, destination.bytes(), cuda.device()},
                              {last.data, last.bytes(), cuda.device()}, cuda);
-        } else {
+        } else if (!(f.graph && !resources.experts)) {
             auto sample =
                 f.sample.view({dimension(parameters.profile->config.text.hidden),
                                static_cast<std::int32_t>(f.sequence ? 1 : f.physical.rows)});

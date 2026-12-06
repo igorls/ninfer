@@ -25,6 +25,7 @@ public:
     [[nodiscard]] bool empty() const noexcept { return work_.empty(); }
 
     [[nodiscard]] const CommunicationGraphWork& set_depth(const DecodeGraphExecutable&, unsigned);
+    void reset_installed_cache() noexcept;
 
 private:
     std::vector<DecodeGraphSection> steps_;

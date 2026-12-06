@@ -1,6 +1,7 @@
 #include "models/qwen4_exp/program/internal.h"
 
 #include "core/nvtx.h"
+#include "ninfer/ops/indexing.h"
 #include "ninfer/ops/sequence.h"
 
 #include <algorithm>
@@ -138,23 +139,35 @@ void consume_host_ple(RankProgramImpl& p, execution::TextRun& run, execution::Ba
     ple.consumed.record_external(stream);
 }
 
-void forward_resident(RankProgramImpl& p, execution::TextRun& run, execution::TextOutputs output,
-                      const execution::QsaSubmit& submit, const GraphBody& ple,
-                      const GraphBody& head) {
+void forward_resident(RankProgramImpl& p, execution::TextRun& run, execution::BatchView batch,
+                      execution::TextOutputs output, const execution::QsaSubmit& submit,
+                      const GraphBody& ple, const GraphBody& head,
+                      const SectionRecorder& gdn_policy = {}) {
     run.stem();
     for (std::uint32_t layer = 0; layer < p.parameters.text.layers.size(); ++layer) {
         if (layer == p.parameters.profile->config.text.ple.layer) ple();
-        run.mixer(layer, submit);
+        if (gdn_policy && std::holds_alternative<execution::GdnParameters>(
+                              p.parameters.text.layers[layer].mixer))
+            gdn_policy([&] { run.mixer(layer, submit); });
+        else
+            run.mixer(layer, submit);
         run.resident_moe(layer);
         run.combine(layer);
     }
     run.finish(output);
+    if (!p.parameters.mtp && batch.tokens == 1) {
+        auto sample = output.sample.view({output.sample.ne[0], batch.batch});
+        ops::scatter(sample, p.resources.states->sample_hidden(batch.destination_offsets),
+                     batch.live_rows, p.cuda);
+    }
     head();
 }
 
 ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange buckets,
                                     execution::BatchView batch) {
     ResidentTargetCapture capture;
+    auto gdn_policy = std::make_shared<SectionRecorder>();
+    if (batch.batch <= 2) capture.access_policy_recorder = gdn_policy.get();
     std::vector<execution::QsaReadout> expected;
     {
         // The fused proposal and target reuse workspace. Bind the target without holding its
@@ -176,7 +189,7 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
         };
     const auto output = main_outputs(p, batch);
     capture.head      = bind_head(p, batch, output.sample);
-    capture.body      = [&p, batch, output, expected = std::move(expected)](
+    capture.body      = [&p, batch, output, gdn_policy, expected = std::move(expected)](
                        const ReadoutRecorder& record, const GraphBody& handoff,
                        const GraphBody& head, const StreamSectionRecorder& readback) {
         const bool verify = batch.tokens > 1;
@@ -188,7 +201,7 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
         auto run         = main_run(p, batch, p.cuda);
         std::size_t next = 0;
         forward_resident(
-            p, run, output,
+            p, run, batch, output,
             [&](const execution::QsaReadout& actual) {
                 record_qsa(record, expected.at(next++), actual);
             },
@@ -200,7 +213,7 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
                     run.consume_ple(p.device_embedding(batch.tokens, batch.batch));
                 }
             },
-            head);
+            head, *gdn_policy);
         if (!p.host_ple) p.gpu_timer.end_target(true);
     };
     return capture;
@@ -301,7 +314,7 @@ void warmup_target(RankProgramImpl& p, execution::BatchView batch) {
         run.finish(output);
         head();
     } else {
-        forward_resident(p, run, output, {}, ple, head);
+        forward_resident(p, run, batch, output, {}, ple, head);
     }
     if (!p.host_ple) p.gpu_timer.end_target();
 }
@@ -316,6 +329,7 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
         return initialize_graphs(GraphPreparationMode::Capture);
     }
     nvtx::ScopedRange range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
+    apply_gdn_l2_persistence(std::nullopt);
     GraphPreparation observation(device, mode);
     graph_inputs = std::make_unique<GraphInputs>(*this);
     graph_inputs->prepare();
@@ -383,8 +397,14 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     bindings.target = [&](const speculative::RoundRoute& route) -> TargetCapture {
         if (resources.experts) return bind_offloaded(*this, buckets, main);
         auto capture = bind_resident(*this, buckets, main);
-        if (!host_ple && !parallel)
+        if (!host_ple && !parallel) {
             capture.decision = [&, route] { bindings.decision(route); };
+            if (speculative == SpeculativeBackend::Mtp) {
+                capture.optimistic_commit = [this, b = main.batch, w = main.tokens] {
+                    execute_optimistic_mtp_commit(b, w);
+                };
+            }
+        }
         return capture;
     };
     if (speculative == SpeculativeBackend::Mtp)
@@ -395,6 +415,7 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     graphs->prepare(*resources.plan.batches, *resources.plan.decode_routes, observation, bindings);
     observation.checkpoint();
     graph_inputs.reset();
+    initialize_shortlist();
     const auto result = observation.sample();
     if (!graph_memory) graph_memory.emplace();
     if (observation.capturing()) {
