@@ -25,6 +25,7 @@ struct ResolvedExecutionOptions {
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
     bool allow_prefix_publication         = true;
+    bool allow_packed_prefill             = false;
     ThinkingControlOptions thinking;
     TokenLogprobOptions logprobs;
     // Prompt position whose final-normalized hidden row the Program copies out during prefill.

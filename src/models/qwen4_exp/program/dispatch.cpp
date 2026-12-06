@@ -41,11 +41,10 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
                 f.rows = {&work.row, 1};
         },
         f.request.work.operation);
-    // Fork readouts are collected only by the unpacked route; their requests are exclusive.
-    const bool readouts =
-        forward && (forward->readout ||
-                    std::ranges::any_of(f.rows, [](const auto& row) { return row.logprobs.enabled; }));
-    if (forward && forward->kind == ForwardKind::Prefill && !forward->visual && !readouts) {
+    // Prompt-wide readouts (prompt_positions, reasoning feature, hidden taps) require the unpacked
+    // route; generated-token logprobs are supported per sampled slot on the packed route.
+    const bool prompt_readouts = forward && forward->readout.has_value();
+    if (forward && forward->kind == ForwardKind::Prefill && !forward->visual && !prompt_readouts) {
         auto& packed = f.packed.emplace();
         packed.last_columns.reserve(f.rows.size());
         for (std::uint32_t b = 0; b < f.rows.size(); ++b) {
@@ -241,6 +240,14 @@ void RankProgramImpl::finish_result() {
                 .subspan(buffers.output_counts->region.offset - buffers.sampled_ids->region.offset)
                 .data);
     }
+    if (f.packed) {
+        const auto& members = f.packed->sampled_members;
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            auto& row          = result.rows[members[i]];
+            row.tokens         = {ids[i]};
+            row.dead_positions = f.dead_positions[members[i]];
+        }
+    }
     for (std::size_t b = 0; b < f.rows.size(); ++b) {
         auto& row     = result.rows[b];
         row.processed = f.verify ? 0 : f.rows[b].ids.size();
@@ -269,14 +276,6 @@ void RankProgramImpl::finish_result() {
         if (auto ns = collect_vision_timing(binding(f.rows[b].member.residency)))
             f.gpu.add_vision(*ns);
         collect_readout(b, row);
-    }
-    if (f.packed) {
-        const auto& members = f.packed->sampled_members;
-        for (std::size_t i = 0; i < members.size(); ++i) {
-            auto& row          = result.rows[members[i]];
-            row.tokens         = {ids[i]};
-            row.dead_positions = f.dead_positions[members[i]];
-        }
     }
     if (f.timer_started)
         f.gpu.add_prefill(

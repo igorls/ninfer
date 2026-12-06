@@ -88,6 +88,10 @@ struct ForwardWork {
     std::optional<qwen::VisionWork> visual;
     PhysicalBatchShape shape;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    // False when no row in this forward can later read the speculative context ring (e.g.
+    // read-only max_tokens=1 branches or non-tail prefill chunks overwritten before any
+    // checkpoint or decode).
+    bool need_speculative_context = true;
 };
 
 struct MtpWork {

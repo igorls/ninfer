@@ -31,17 +31,59 @@ std::optional<PlePrefetch> prefetch(const detail::SessionImpl& p, const detail::
                        {begin >= 2 ? s.ledger[begin - 2] : eos, begin ? s.ledger[begin - 1] : eos},
                        std::move(tokens)};
 }
+
+bool needs_dflash2_prefill_context(const detail::SessionImpl& p, const detail::Sequence& s,
+                                   std::uint32_t begin, std::uint32_t end) noexcept {
+    const auto& dflash2 = p.definition->config().dflash2;
+    if (!dflash2 || p.shape.speculative_backend != SpeculativeBackend::DFlash2 ||
+        p.shape.draft_tokens == 0 || end <= begin || dflash2->sliding_window == 0)
+        return false;
+    const std::uint64_t window = dflash2->sliding_window;
+    const auto prompt          = s.request->summary.prompt_tokens;
+    const bool publish         = s.request->summary.publish_continuation;
+    const bool decode_after    = s.request->summary.requested_output_tokens > 1;
+    // Read-only single-token requests neither decode nor publish a reusable checkpoint.
+    if (!decode_after && !publish) return false;
+    if (prompt >= end && std::uint64_t(prompt - end) < window) return true;
+    if (!publish) return false;
+    for (std::size_t i = s.next_capture; i < s.captures.size(); ++i) {
+        const auto frontier = s.captures[i].frontier;
+        if (frontier >= end && std::uint64_t(frontier - end) < window) return true;
+    }
+    const auto& advice = s.request->prompt.context_cache;
+    if (advice.automatic_checkpoints) {
+        const std::uint64_t interval = p.plan.checkpoint_interval;
+        if (interval == 0) return true;
+        // runtime::intermediate_capture can pick a semantic boundary up to interval/4 before
+        // last_saved + interval; keep DFlash2 active once end is within window of that earliest
+        // possible automatic checkpoint.
+        const std::uint64_t next_target = std::uint64_t(s.last_saved) + interval;
+        if (std::uint64_t(end) + window + interval / 4 >= next_target) return true;
+    }
+    return false;
+}
+
+bool needs_dflash2_replay_context(const detail::SessionImpl& p, const detail::Sequence& s,
+                                  std::uint32_t begin, std::uint32_t end) noexcept {
+    const auto& dflash2 = p.definition->config().dflash2;
+    if (!dflash2 || p.shape.speculative_backend != SpeculativeBackend::DFlash2 ||
+        p.shape.draft_tokens == 0 || end <= begin || dflash2->sliding_window == 0)
+        return false;
+    const std::uint64_t window = dflash2->sliding_window;
+    return end >= s.replay_target || std::uint64_t(s.replay_target - end) < window;
+}
 } // namespace
 
-// Fork: one request per prefill step. Several prompts in one launch change its token count, and
-// this architecture's routes for short launches follow that count, so a prompt's first token
-// would depend on which requests arrived with it.
+// Fork: opt-in multi-sequence packed prefill. Default Chat/Anthropic/Responses requests set
+// allow_packed_prefill=false and remain exclusive (one request per prefill step), preserving
+// single-request width invariance. Multi-branch scoring workloads (System One, /v1/rerank,
+// /v1/score) set allow_packed_prefill=true so eligible branches coalesce up to max_concurrency.
 runtime::PrefillBudgetPolicy Session::prefill_budget_policy() const noexcept {
     const auto& shape = impl_->shape;
     return {.max_tokens_global           = shape.prefill_chunk,
             .max_tokens_per_placement    = shape.prefill_chunk,
-            .max_sequences_per_step      = 1,
-            .max_sequences_per_placement = 1};
+            .max_sequences_per_step      = shape.max_concurrency,
+            .max_sequences_per_placement = shape.max_concurrency};
 }
 
 runtime::PrefillCandidateInfo Session::prefill_candidate(SequenceHandle handle) const {
@@ -53,14 +95,14 @@ runtime::PrefillCandidateInfo Session::prefill_candidate(SequenceHandle handle) 
     const auto prompt  = s.request->summary.prompt_tokens;
     const auto end     = p.unit_end(s, ExecutionUnitKind::Prefill, 0);
     const bool capture = s.capture && s.captures[s.next_capture].frontier == begin;
-    // Fork readouts (prompt logprobs, reasoning feature, hidden taps, generated-token logprobs) run alone
-    // through the unpacked prefill route that collects them.
-    const bool readouts = s.request->logprobs.enabled ||
-                          !s.request->logprobs.prompt_positions.empty() ||
-                          s.request->reasoning_feature_position.has_value() ||
-                          !s.request->hidden_layers.empty();
+    // Prompt-wide readouts (prompt_positions, reasoning feature, hidden taps) run alone through
+    // the unpacked prefill route. Generated-token logprobs are supported in packed prefill when
+    // allow_packed_prefill is set; default Chat requests stay exclusive.
+    const bool prompt_readouts = !s.request->logprobs.prompt_positions.empty() ||
+                                 s.request->reasoning_feature_position.has_value() ||
+                                 !s.request->hidden_layers.empty();
     const bool exclusive =
-        readouts ||
+        !s.request->allow_packed_prefill || prompt_readouts ||
         (s.request->vision && begin < end &&
          std::ranges::any_of(s.request->vision->units, [&](const models::vision::Unit& unit) {
              return unit.token_begin < end && begin < unit.end();
@@ -117,12 +159,14 @@ Session::start_prefill(std::span<const SequenceHandle> members,
         tx.members.assign(members.begin(), members.end());
         tx.rows.reserve(members.size());
         ForwardWork forward;
-        forward.kind = ForwardKind::Prefill;
+        forward.kind                     = ForwardKind::Prefill;
+        forward.need_speculative_context = false;
         for (std::size_t b = 0; b < members.size(); ++b) {
             auto& s            = p.sequence(members[b]);
             const auto begin   = s.continuation.metadata.main_frontier;
             const auto end     = ends[b];
             const bool capture = s.capture && s.captures[s.next_capture].frontier == end;
+            forward.need_speculative_context |= needs_dflash2_prefill_context(p, s, begin, end);
             if (end > begin) p.prepare_write(s, end, tx.context);
             auto row              = p.work_row(s, end - begin);
             row.sample            = end == s.request->summary.prompt_tokens && !capture;
@@ -181,8 +225,9 @@ std::optional<runtime::ExecutionTicket> Session::start_replay(SequenceHandle han
         if (end > begin) p.prepare_write(s, end, tx.context);
         tx.rows.push_back(p.work_row(s, end - begin));
         ForwardWork forward;
-        forward.kind   = ForwardKind::Replay;
-        forward.rows   = tx.rows;
+        forward.kind                     = ForwardKind::Replay;
+        forward.need_speculative_context = needs_dflash2_replay_context(p, s, begin, end);
+        forward.rows                     = tx.rows;
         forward.visual = p.prepare_visual(s, begin, end);
         if (forward.visual) tx.vision_id = forward.visual->window.id;
         forward.prefetch = prefetch(p, s, end, s.replay_target);

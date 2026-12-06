@@ -196,6 +196,7 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings& inpu
                 out.u32(v.shape.attention_rows);
                 out.u8(static_cast<std::uint8_t>(v.kind));
                 out.u8(static_cast<std::uint8_t>(v.sample));
+                out.boolean(v.need_speculative_context);
                 rows(out, v.rows, rank);
                 out.boolean(static_cast<bool>(v.speculative));
                 if (v.speculative) decode_route(out, *v.speculative);
@@ -252,9 +253,10 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
     case 1: {
         ForwardWork v;
         v.shape  = {in.u32(), in.u32()};
-        v.kind   = static_cast<ForwardKind>(in.u8());
-        v.sample = static_cast<SampleKind>(in.u8());
-        v.rows   = rows(in, rank);
+        v.kind                     = static_cast<ForwardKind>(in.u8());
+        v.sample                   = static_cast<SampleKind>(in.u8());
+        v.need_speculative_context = in.boolean();
+        v.rows                     = rows(in, rank);
         if (in.boolean()) v.speculative = decode_route(in, v.shape, v.rows.size());
         if (in.boolean()) {
             const auto id = in.u64();

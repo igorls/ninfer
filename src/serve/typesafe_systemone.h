@@ -11,6 +11,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -28,7 +29,9 @@ using SystemOneJson = nlohmann::ordered_json;
 // Image assets (Jev 1.14). `assets` maps opaque reference strings to images; wherever a reference
 // appears as plain text in a string of `state`, a question's `instructions` or its `criteria`,
 // the model sees the image there. A request with assets needs this header set to `true`.
-inline constexpr const char* kSystemOneImagesHeader = "TypeSafe-Danger-Zone-Images";
+inline constexpr const char* kSystemOneImagesHeader         = "TypeSafe-Danger-Zone-Images";
+inline constexpr const char* kSystemOnePromptCacheKeyHeader = "X-Prompt-Cache-Key";
+constexpr std::size_t kSystemOnePublishStateMinTokens       = 128;
 constexpr std::size_t kMaximumAssetReferenceBytes   = 1024;
 constexpr std::size_t kMaximumAssetReferencesBytes  = 65536; // all references together
 constexpr std::size_t kMaximumAssetImageBytes       = 16ULL << 20; // per image, after base64
@@ -40,10 +43,14 @@ constexpr std::size_t kMaximumImageOccurrences    = 1024;
 
 struct SystemOneImage {
     std::string reference;
-    // The image as a base64 data URI, its JPEG EXIF orientation cleared: TypeSafe drops image
-    // metadata, so the model sees the stored pixel grid.
-    std::string data_uri;
+    std::string media_type; // e.g. "image/png" or "image/jpeg"
+    // Decoded image bytes with JPEG EXIF orientation cleared: TypeSafe drops image metadata, so
+    // the model sees the stored pixel grid. Shared across internal branches without base64 churn.
+    std::shared_ptr<const std::vector<std::uint8_t>> raw_bytes;
     std::size_t bytes = 0; // decoded size
+
+    // Lazily formats a base64 data URI for external Chat Completions JSON rendering and tests.
+    [[nodiscard]] std::string data_uri() const;
 };
 
 // Prompt content in reading order: text, and images by index into SystemOneRequest::images.
@@ -93,6 +100,7 @@ struct SystemOneUpload {
 // What a request carries beside its JSON body.
 struct SystemOneTransport {
     bool images_enabled = false; // `TypeSafe-Danger-Zone-Images: true`
+    std::string prompt_cache_key; // optional `X-Prompt-Cache-Key` header hint
     std::vector<SystemOneUpload> uploads;
 };
 
@@ -180,7 +188,16 @@ struct SystemOneRequest {
     double temperature = 1.0;
     std::vector<SystemOneQuestion> questions;
     ninfer::product::SystemOnePolicy policy;
+    // Optional cache hint supplied via `X-Prompt-Cache-Key` (never a JSON body field).
+    std::string prompt_cache_key;
 };
+
+// Whether the first branch should publish the shared `state` prefix checkpoint. Always false for
+// read-only callers (e.g. `/v1/rerank`). Single-question requests publish when they carry images,
+// an explicit cache hint, or a state long enough to amortise checkpoint storage.
+[[nodiscard]] bool should_publish_systemone_state(const SystemOneRequest& request,
+                                                  std::size_t state_tokens,
+                                                  bool read_only) noexcept;
 
 // Parses the JSON body text; malformed or empty bodies fail with Jev's 422 `json_invalid`/`missing`.
 [[nodiscard]] SystemOneJson parse_systemone_body(std::string_view text);
@@ -205,11 +222,41 @@ struct SystemOneRequest {
 
 struct SystemOneTurn {
     enum class Role : std::uint8_t { System, User, Assistant };
+    // Optional in-turn prefix cache boundary inside `content.parts()[part]`, placed right after
+    // `text_bytes` bytes (or after the image part when `parts()[part].image` is set). Lowering
+    // splits that text part into two adjacent text parts with zero separator, keeping rendered
+    // bytes and tokens 100% identical while publishing a MessagePartBoundary checkpoint.
+    struct PrefixBreakpoint {
+        std::size_t part       = 0;
+        std::size_t text_bytes = 0;
+    };
+
     Role role = Role::User;
     SystemOneContent content;
     bool cache_breakpoint = false; // an explicit prompt-cache boundary after this turn
+    std::optional<PrefixBreakpoint> prefix_breakpoint;
 };
 using SystemOneMessages = std::vector<SystemOneTurn>;
+
+struct SystemOneBranchOptions {
+    std::uint32_t max_tokens = 1;
+    bool logprobs            = true;
+    std::vector<ninfer::TokenId> candidates;
+    bool publish              = false;
+    bool allow_packed_prefill = true;
+    bool enable_thinking      = false;
+    std::optional<std::uint32_t> thinking_budget;
+    ninfer::PromptContinuationMode continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+    std::optional<ninfer::OutputConstraint> constraint;
+    std::string constraint_param;
+};
+
+// Lowers System One turns and decoded image bytes directly into a protocol-neutral
+// GenerationRequest, bypassing OpenAI JSON serialisation/parsing and base64 round-trips.
+[[nodiscard]] GenerationRequest
+build_systemone_generation_request(const SystemOneMessages& messages,
+                                   const std::vector<SystemOneImage>& images,
+                                   const SystemOneBranchOptions& options);
 
 // The Chat Completions messages a prompt runs as. Content without images stays a string, so a
 // text-only prompt keeps its bytes; images become `image_url` parts with the asset's data URI.
@@ -312,6 +359,14 @@ public:
     [[nodiscard]] std::optional<std::string> next() const;
     // Expands `node`, which must be the one next() names.
     void supply(const std::string& node, const SystemOneDigits& digits);
+    // Seeds every prefix of `greedy` using the distributions already observed during greedy
+    // generation, leaving only off-greedy nodes queued in BFS order.
+    void seed_greedy_path(std::string_view greedy, std::span<const SystemOneDigits> greedy_path);
+    // Drains all currently queued nodes in exact BFS order for batched execution.
+    [[nodiscard]] std::vector<std::string> take_wave();
+    // Supplies distributions for the exact wave previously returned by take_wave().
+    void supply_wave(const std::vector<std::string>& nodes,
+                     std::span<const SystemOneDigits> distributions);
     // Value -> probability mass reached so far, before normalisation.
     [[nodiscard]] const std::vector<std::pair<std::uint32_t, double>>& values() const noexcept {
         return values_;
@@ -321,12 +376,47 @@ public:
 
 private:
     void add_value(std::uint32_t value, double mass);
+    void expand(const std::string& node, double mass, const SystemOneDigits& digits);
 
     double prune_;
     std::vector<std::pair<std::string, double>> pending_; // FIFO: node, path mass
     std::size_t front_ = 0;
+    std::vector<std::pair<std::string, double>> active_wave_;
     std::vector<std::pair<std::uint32_t, double>> values_;
     std::size_t supplied_ = 0;
+};
+
+struct SystemOneBoxRead {
+    std::size_t edge = 0;
+    std::string prefix;
+    std::string node;
+};
+
+// Coordinates all four independent edge trees of one Box question in deterministic cross-edge BFS
+// waves (depth <= 2, or 3 only when "100" expands to "1000"), enforcing the shared read budget.
+class SystemOneBoxConfidencePlanner {
+public:
+    SystemOneBoxConfidencePlanner(std::string_view head, const SystemOneBoxPath& path,
+                                  double prune = kBoxTreePrune);
+
+    // Returns the next cross-edge wave in deterministic (edge, bfs_order) order and deducts its
+    // size from `reads_left`. Returns empty when all four trees finish or when the wave exceeds
+    // `reads_left` (zeroing `reads_left` and marking confidence unavailable).
+    [[nodiscard]] std::vector<SystemOneBoxRead> next_wave(std::size_t& reads_left);
+
+    void supply_wave(std::span<const SystemOneDigits> distributions);
+
+    [[nodiscard]] bool done() const noexcept { return done_; }
+    [[nodiscard]] bool budget_exhausted() const noexcept { return exhausted_; }
+    [[nodiscard]] std::optional<double> confidence() const;
+
+private:
+    std::array<std::string, 4> prefixes_;
+    std::array<SystemOneEdgeTree, 4> trees_;
+    std::array<std::vector<std::string>, 4> active_nodes_;
+    std::size_t active_total_ = 0;
+    bool done_                = false;
+    bool exhausted_           = false;
 };
 
 struct SystemOneAnswer {

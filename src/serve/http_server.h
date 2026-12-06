@@ -141,7 +141,7 @@ private:
     void handle_systemone(const httplib::Request& req, httplib::Response& res);
     void handle_rerank(const httplib::Request& req, httplib::Response& res);
     // Runs a parsed System One request on the loaded model. `http_request_id` is the response's
-    // request id and `endpoint` the request-log name; every branch's log record carries both.
+    // request id and `endpoint` the request-log name; one coalesced parent log record is emitted.
     // A read-only run publishes and captures nothing in the prompt cache; it only reads.
     [[nodiscard]] SystemOneExecution execute_systemone(const SystemOneRequest& request,
                                                        const httplib::Request& http_request,

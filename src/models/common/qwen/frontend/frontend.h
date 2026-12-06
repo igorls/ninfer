@@ -57,6 +57,11 @@ public:
                                              const PreparationControl& control = {}) const;
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;
+    // Clones an already-prepared continuation prompt and appends raw text tokens without
+    // re-running Jinja rendering, media preprocessing, or tokenization.
+    [[nodiscard]] PreparedPrompt
+    append_continuation_tokens(const PreparedPrompt& base, std::span<const TokenId> suffix,
+                               bool clear_cache_opportunities = true) const;
     [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text) const;
     // Exact bytes one token decodes to; special tokens keep their literal text. The bytes of a
     // single token need not be valid UTF-8 on their own.
