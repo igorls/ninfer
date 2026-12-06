@@ -76,8 +76,9 @@ RequestBasePlan Session::plan_request(qwen::PreparedPrompt&& prompt,
                           ? FinishReason::OutputLimit
                           : FinishReason::ContextCapacity,
                       plan->reuse};
-    plan->sampling = options.sampling;
-    plan->logprobs = options.logprobs;
+    plan->sampling             = options.sampling;
+    plan->logprobs             = options.logprobs;
+    plan->allow_packed_prefill = options.allow_packed_prefill;
     plan->reasoning_feature_position = options.reasoning_feature_position;
     if (options.capture_prompt_hidden_states) {
         plan->hidden_layers = options.hidden_states_layers;

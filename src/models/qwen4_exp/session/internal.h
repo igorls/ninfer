@@ -46,7 +46,8 @@ struct RequestPlan {
     // Requested hidden taps in output order; empty requests no capture.
     std::vector<std::int32_t> hidden_layers;
     std::uint32_t maximum_reuse = std::numeric_limits<std::uint32_t>::max();
-    bool reuse = true;
+    bool reuse                  = true;
+    bool allow_packed_prefill   = false;
 
     [[nodiscard]] bool can_checkpoint(std::uint32_t frontier) const;
 };

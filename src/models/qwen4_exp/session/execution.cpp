@@ -74,15 +74,16 @@ bool needs_dflash2_replay_context(const detail::SessionImpl& p, const detail::Se
 }
 } // namespace
 
-// Fork: one request per prefill step. Several prompts in one launch change its token count, and
-// this architecture's routes for short launches follow that count, so a prompt's first token
-// would depend on which requests arrived with it.
+// Fork: opt-in multi-sequence packed prefill. Default Chat/Anthropic/Responses requests set
+// allow_packed_prefill=false and remain exclusive (one request per prefill step), preserving
+// single-request width invariance. Multi-branch scoring workloads (System One, /v1/rerank,
+// /v1/score) set allow_packed_prefill=true so eligible branches coalesce up to max_concurrency.
 runtime::PrefillBudgetPolicy Session::prefill_budget_policy() const noexcept {
     const auto& shape = impl_->shape;
     return {.max_tokens_global           = shape.prefill_chunk,
             .max_tokens_per_placement    = shape.prefill_chunk,
-            .max_sequences_per_step      = 1,
-            .max_sequences_per_placement = 1};
+            .max_sequences_per_step      = shape.max_concurrency,
+            .max_sequences_per_placement = shape.max_concurrency};
 }
 
 runtime::PrefillCandidateInfo Session::prefill_candidate(SequenceHandle handle) const {
@@ -94,14 +95,14 @@ runtime::PrefillCandidateInfo Session::prefill_candidate(SequenceHandle handle) 
     const auto prompt  = s.request->summary.prompt_tokens;
     const auto end     = p.unit_end(s, ExecutionUnitKind::Prefill, 0);
     const bool capture = s.capture && s.captures[s.next_capture].frontier == begin;
-    // Fork readouts (prompt logprobs, reasoning feature, hidden taps, generated-token logprobs) run alone
-    // through the unpacked prefill route that collects them.
-    const bool readouts = s.request->logprobs.enabled ||
-                          !s.request->logprobs.prompt_positions.empty() ||
-                          s.request->reasoning_feature_position.has_value() ||
-                          !s.request->hidden_layers.empty();
+    // Prompt-wide readouts (prompt_positions, reasoning feature, hidden taps) run alone through
+    // the unpacked prefill route. Generated-token logprobs are supported in packed prefill when
+    // allow_packed_prefill is set; default Chat requests stay exclusive.
+    const bool prompt_readouts = !s.request->logprobs.prompt_positions.empty() ||
+                                 s.request->reasoning_feature_position.has_value() ||
+                                 !s.request->hidden_layers.empty();
     const bool exclusive =
-        readouts ||
+        !s.request->allow_packed_prefill || prompt_readouts ||
         (s.request->vision && begin < end &&
          std::ranges::any_of(s.request->vision->units, [&](const models::vision::Unit& unit) {
              return unit.token_begin < end && begin < unit.end();

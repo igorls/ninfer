@@ -486,7 +486,8 @@ void RankProgramImpl::after_main() {
     if (!f.sequence && !f.graph_main) gpu_timer.end_target();
     f.run.reset();
     if (route_trace && f.tokens && !std::holds_alternative<ScoreWork>(f.request.work.operation))
-        route_trace->download_text(static_cast<int>(f.tokens * f.rows.size()), cuda.stream());
+        route_trace->download_text(
+            static_cast<int>(f.packed ? f.tokens : f.tokens * f.rows.size()), cuda.stream());
     enqueue_prompt_readout();
     const auto* source     = std::get_if<ForwardWork>(&f.request.work.operation);
     const bool spec_decode = (parameters.mtp || parameters.dflash2_drafter) && source &&

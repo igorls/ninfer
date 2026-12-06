@@ -286,7 +286,8 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
                     .metadata_budget_bytes = 4 << 20};
     Executor executor(spec);
     q4::Session session(q4::prepare_session(definition, std::move(plan)), executor);
-    const auto bind = [&](std::uint32_t lane, std::uint32_t count, bool capture = false) {
+    const auto bind = [&](std::uint32_t lane, std::uint32_t count, bool capture = false,
+                          bool allow_packed = true, bool logprobs_enabled = false) {
         models::qwen::PreparedPromptData prompt;
         prompt.token_ids.assign(count, static_cast<TokenId>(lane));
         prompt.token_types.resize(count);
@@ -294,9 +295,12 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
         for (std::uint32_t axis = 0; axis < 3; ++axis)
             std::iota(prompt.positions.begin() + axis * count,
                       prompt.positions.begin() + (axis + 1) * count, 0);
-        auto base =
-            session.plan_request(models::qwen::FrontendTestAccess::from_data(std::move(prompt)),
-                                 {.requested_output_tokens = 4, .allow_prefix_reuse = capture});
+        rt::ResolvedExecutionOptions opts{.requested_output_tokens = 4,
+                                          .allow_prefix_reuse      = capture,
+                                          .allow_packed_prefill    = allow_packed};
+        opts.logprobs.enabled = logprobs_enabled;
+        auto base = session.plan_request(models::qwen::FrontendTestAccess::from_data(std::move(prompt)),
+                                         opts);
         const auto source = session.inspect_source(base, {});
         require(source && session.start_binding(base, {lane}, *source, nullptr,
                                                 q4::ExecutionUnitKind::Prefill, count),
@@ -305,7 +309,19 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
         require(progress.published && progress.sequence, "prefill binding was not published");
         return *progress.sequence;
     };
-    const std::array members{bind(0, 2), bind(1, 9), bind(2, 6, true), bind(3, 8)};
+    // Default requests (allow_packed_prefill=false) stay exclusive to preserve Chat width
+    // invariance; opt-in packed requests with generated-token logprobs are packable.
+    const auto chat_solo = bind(0, 3, false, false, false);
+    require(session.prefill_candidate(chat_solo).exclusive,
+            "default non-packed request escaped exclusivity");
+    require(session.abort(chat_solo).status == rt::ConsumeStatus::Consumed,
+            "could not release default exclusivity probe");
+
+    const std::array members{bind(0, 2, false, true, true), bind(1, 9, false, true, false),
+                             bind(2, 6, true, true, true), bind(3, 8, false, true, false)};
+    require(!session.prefill_candidate(members[0]).exclusive &&
+                !session.prefill_candidate(members[2]).exclusive,
+            "opt-in packed logprobs request was marked exclusive");
     const q4::ExecutionUnit boundary{members[2], q4::ExecutionUnitKind::Prefill, 6};
     require(bool(session.reserve_units({&boundary, 1})),
             "could not reserve the checkpoint-boundary prefill");
@@ -323,10 +339,10 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
     std::array<q4::ExecutionUnit, batch> units;
     for (std::size_t b = 0; b < batch; ++b)
         units[b] = {members[b], q4::ExecutionUnitKind::Prefill, grants[b].max_tokens};
-    // The fork schedules one request per prefill step; the Session still executes the packed
-    // membership it is handed, which the rest of this case drives directly.
-    require(session.prefill_budget_policy().max_sequences_per_step == 1,
-            "the prefill policy admits more than one request per step");
+    // Opt-in packed prefill admits up to max_concurrency sequences per step; default Chat
+    // requests stay exclusive via prefill_candidate().
+    require(session.prefill_budget_policy().max_sequences_per_step == batch,
+            "the prefill policy did not admit max_concurrency sequences per step");
     require(session.reserve_units(units) && session.start_prefill(members, grants),
             "mixed prefill could not start all members");
     auto progress = next<q4::PrefillProgress>(session);

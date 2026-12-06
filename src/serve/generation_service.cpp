@@ -352,8 +352,23 @@ GenerationService::GenerationService(product::ServeOptions options,
         std::_Exit(1);
     };
     engine_           = std::make_unique<ninfer::Engine>(std::move(engine_options));
-    request_capacity_ = std::make_shared<RequestCapacity>(
-        static_cast<std::size_t>(options_.launch.engine.max_concurrency) + options_.launch.engine.max_pending_requests);
+    const std::size_t max_capacity =
+        static_cast<std::size_t>(options_.launch.engine.max_concurrency) +
+        options_.launch.engine.max_pending_requests;
+    request_capacity_ = std::make_shared<RequestCapacity>(max_capacity);
+    branch_fanout_    = std::make_unique<BranchFanoutLimiter>(
+        static_cast<std::size_t>(options_.launch.engine.max_concurrency), max_capacity);
+}
+
+BranchFanoutLimiter::Lease
+GenerationService::try_acquire_branch_fanout(std::size_t desired_extra) const noexcept {
+    if (!branch_fanout_ || !request_capacity_ || desired_extra == 0) { return {}; }
+    std::size_t current_active = 0;
+    {
+        std::lock_guard lock(request_capacity_->mutex);
+        current_active = request_capacity_->active;
+    }
+    return branch_fanout_->try_acquire_extra(desired_extra, current_active);
 }
 
 std::shared_ptr<RequestLifetime>

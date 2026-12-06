@@ -4,6 +4,7 @@
 // adapters normalize before this layer and render IDs, usage, and response events after it.
 
 #include "ninfer/engine.h"
+#include "serve/branch_fanout.h"
 #include "serve/expert_route_recorder.h"
 #include "product/config/options.h"
 #include "serve/request.h"
@@ -196,6 +197,11 @@ public:
 
     void request_stop() noexcept { engine_->request_stop(); }
 
+    // Non-blocking shared fan-out reservation for multi-branch serving endpoints. Returns a lease
+    // whose width() is at least 1 (the caller's own thread) and never blocks or oversubscribes.
+    [[nodiscard]] BranchFanoutLimiter::Lease
+    try_acquire_branch_fanout(std::size_t desired_extra) const noexcept;
+
 private:
     [[nodiscard]] ninfer::PromptInput acquire_prompt_input(
         const GenerationRequest& req, std::chrono::steady_clock::time_point deadline,
@@ -225,6 +231,7 @@ private:
     std::shared_ptr<ExpertRouteRecorder> expert_route_recorder_;
     std::unique_ptr<ninfer::Engine> engine_;
     std::shared_ptr<RequestCapacity> request_capacity_;
+    std::unique_ptr<BranchFanoutLimiter> branch_fanout_;
 };
 
 } // namespace ninfer::serve

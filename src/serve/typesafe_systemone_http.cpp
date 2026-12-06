@@ -1,5 +1,6 @@
 #include "serve/typesafe_systemone.h"
 
+#include "serve/branch_fanout.h"
 #include "serve/http_server.h"
 #include "serve/http_transport.h"
 #include "serve/openai_chat.h"
@@ -7,11 +8,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -178,7 +181,7 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
     RequestLimits limits;
     limits.default_max_tokens = options_.launch.generation.max_tokens;
     const auto branch_request = [&](Json messages, Json candidates, bool publish) {
-        return parse_chat_completion_request(
+        OpenAIChatRequest chat = parse_chat_completion_request(
             Json{{"model", served_model_names_.id},
                  {"messages", std::move(messages)},
                  {"max_tokens", 1},
@@ -189,6 +192,8 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                  {"prompt_cache_options", Json{{"mode", publish ? "explicit" : "implicit"}}},
                  {"chat_template_kwargs", Json{{"enable_thinking", false}}}},
             limits);
+        chat.generation.allow_packed_prefill = true;
+        return chat;
     };
     const auto letter_ids = [&](const SystemOneLetterPrompt& prompt) {
         Json ids = Json::array();
@@ -297,30 +302,54 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
     SystemOneUsage usage;
     usage.policy  = policy.active();
     usage.readout = policy.readout == ninfer::product::SystemOnePolicy::Readout::Averaged ? "averaged" : "single";
+    const std::string client_name = client_label(req);
+    std::mutex state_mutex;
+    std::mutex disconnect_mutex;
+    const auto is_transient_overload = [](const std::exception_ptr& error) {
+        try {
+            if (error) { std::rethrow_exception(error); }
+        } catch (const ApiException& ex) {
+            return ex.error().status == 429;
+        } catch (...) {
+            return false;
+        }
+        return false;
+    };
+    const auto cancelled_check = [&](const std::atomic<bool>* aborted) {
+        return [&req, &disconnect_mutex, aborted] {
+            if (aborted != nullptr && aborted->load(std::memory_order_acquire)) { return true; }
+            std::lock_guard lock(disconnect_mutex);
+            return client_disconnected(req);
+        };
+    };
     // One Engine request through the shared product path: prepared, logged, run to completion.
-    const auto run_chat = [&](const OpenAIChatRequest& chat) {
+    const auto run_chat_with_control = [&](const OpenAIChatRequest& chat, bool is_extra_worker,
+                                           const std::atomic<bool>* aborted) {
         const std::uint64_t req_id = ++request_seq_;
         const RequestLogMetadata metadata{.http_request_id        = http_request_id,
                                           .model                  = chat.model,
                                           .stream                 = false,
                                           .output_tokens_explicit = true};
+        const auto is_cancelled = cancelled_check(aborted);
         PreparedRequest prepared;
         try {
             prepared = service_->prepare(
                 chat.generation, GenerationConsumerMode::Aggregate,
                 ninfer::GenerationObservationOptions{.constraint_timings = true, .route_tag = req_id},
-                [&req] { return client_disconnected(req); });
+                is_cancelled);
         } catch (const ApiException& exception) {
-            record_request_rejected(make_request_rejection_log_context(
-                req_id, protocol, chat.generation, metadata, exception.error(), client_label(req)));
+            if (!is_extra_worker || exception.error().status != 429) {
+                record_request_rejected(make_request_rejection_log_context(
+                    req_id, protocol, chat.generation, metadata, exception.error(), client_name));
+            }
             throw;
         }
 
         auto lifecycle = begin_request(make_request_log_context(
-            req_id, protocol, chat.generation, metadata, prepared, client_label(req)));
+            req_id, protocol, chat.generation, metadata, prepared, client_name));
         GenerationOutcome outcome;
         try {
-            outcome = service_->run(prepared, nullptr, [&req] { return client_disconnected(req); });
+            outcome = service_->run(prepared, nullptr, is_cancelled);
             lifecycle->done(outcome);
         } catch (const ApiException& exception) {
             lifecycle->failure(make_generation_request_failure(exception.error()));
@@ -331,19 +360,57 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
             throw;
         }
 
-        if (!lifetime) { lifetime = prepared.lifetime; }
-        // The largest prompt's count, so a state's images shared by every branch count once.
-        usage.vision_tokens = std::max(usage.vision_tokens, prepared.preparation.vision_tokens);
+        {
+            std::lock_guard lock(state_mutex);
+            if (!lifetime) { lifetime = prepared.lifetime; }
+            // The largest prompt's count, so a state's images shared by every branch count once.
+            usage.vision_tokens = std::max(usage.vision_tokens, prepared.preparation.vision_tokens);
+        }
         return outcome;
     };
-    for (SystemOneBranch& branch : branches) {
+    const auto run_chat = [&](const OpenAIChatRequest& chat) {
+        return run_chat_with_control(chat, false, nullptr);
+    };
+    const auto execute_branch = [&](SystemOneBranch& branch, bool is_extra_worker,
+                                    const std::atomic<bool>* aborted) {
         OpenAIChatRequest chat = branch_request(
             systemone_chat_messages(branch.messages, request.images), branch.candidates,
             branch.publish);
         if (branch.letter) {
             chat.generation.continuation = ninfer::PromptContinuationMode::ContinueFinalAssistant;
         }
-        branch.outcome = run_chat(chat);
+        branch.outcome = run_chat_with_control(chat, is_extra_worker, aborted);
+    };
+    if (!branches.empty()) {
+        std::size_t start = 0;
+        // Publish the shared `base` state prefix first so every sibling branch hits the checkpoint
+        // (including vision embeddings) instead of cold-prefilling `state` concurrently.
+        if (branches[0].publish) {
+            execute_branch(branches[0], false, nullptr);
+            start = 1;
+        }
+        std::vector<std::size_t> primary_wave;
+        std::vector<std::size_t> letter_wave;
+        primary_wave.reserve(branches.size() - start);
+        for (std::size_t idx = start; idx < branches.size(); ++idx) {
+            if (branches[idx].letter) {
+                letter_wave.push_back(idx);
+            } else {
+                primary_wave.push_back(idx);
+            }
+        }
+        const auto run_branch_indices = [&](const std::vector<std::size_t>& indices) {
+            if (indices.empty()) { return; }
+            auto lease = service_->try_acquire_branch_fanout(indices.size() - 1);
+            run_branch_wave(
+                indices.size(), lease.width(),
+                [&](std::size_t pos, bool is_extra, const std::atomic<bool>& aborted) {
+                    execute_branch(branches[indices[pos]], is_extra, &aborted);
+                },
+                is_transient_overload);
+        };
+        run_branch_indices(primary_wave);
+        run_branch_indices(letter_wave);
     }
 
     std::vector<SystemOneAnswer> answers(request.questions.size());
