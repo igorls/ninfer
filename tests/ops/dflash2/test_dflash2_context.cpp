@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cmath>
+#include <exception>
 #include <iostream>
 #include <vector>
 
@@ -293,7 +294,13 @@ int test_context_materialize_ragged(int total_tokens, int num_seqs, QType qtype)
     Tensor t_tok2seq(tok2seq_d.span(), DType::I32, {total_tokens});
     Tensor t_cu(cu_d.span(), DType::I32, {num_seqs + 1});
     Tensor t_off(off_d.span(), DType::I64, {num_seqs});
-    ops::RaggedSequenceView ragged{t_cu, t_tok2seq};
+    std::vector<std::int32_t> seq_lengths_h(num_seqs);
+    for (int s = 0; s < num_seqs; ++s) {
+        seq_lengths_h[s] = seq_offsets[s + 1] - seq_offsets[s];
+    }
+    auto seq_len_d = to_device<std::int32_t>(seq_lengths_h);
+    Tensor t_seq_len(seq_len_d.span(), DType::I32, {num_seqs});
+    ops::RaggedSequenceView ragged{t_cu, t_seq_len, t_tok2seq, seq_offsets};
 
     std::array<ops::dflash2::ContextLayerView, ops::dflash2::kContextLayers> layers;
     for (std::size_t l = 0; l < ops::dflash2::kContextLayers; ++l) {
@@ -368,15 +375,20 @@ int test_context_materialize_ragged(int total_tokens, int num_seqs, QType qtype)
 } // namespace
 
 int main() {
-    int failures = 0;
-    failures += test_context_materialize_batched(1, 8, QType::Q8_G32_FP16, false);
-    failures += test_context_materialize_batched(3, 8, QType::FP8_E4M3FN_ROW_BF16, false);
-    failures += test_context_materialize_batched(2, 8, QType::BF16, true);
-    failures += test_context_materialize_batched(8, 8, QType::FP8_E4M3FN_ROW_BF16, true);
-    failures += test_context_materialize_batched(8, 16, QType::FP8_E4M3FN_ROW_BF16, false);
-    failures += test_context_materialize_ragged(137, 3, QType::FP8_E4M3FN_ROW_BF16);
-    failures += test_feature_projection_and_hc_mean();
+    try {
+        int failures = 0;
+        failures += test_context_materialize_batched(1, 8, QType::Q8_G32_FP16, false);
+        failures += test_context_materialize_batched(3, 8, QType::FP8_E4M3FN_ROW_BF16, false);
+        failures += test_context_materialize_batched(2, 8, QType::BF16, true);
+        failures += test_context_materialize_batched(8, 8, QType::FP8_E4M3FN_ROW_BF16, true);
+        failures += test_context_materialize_batched(8, 16, QType::FP8_E4M3FN_ROW_BF16, false);
+        failures += test_context_materialize_ragged(137, 3, QType::FP8_E4M3FN_ROW_BF16);
+        failures += test_feature_projection_and_hc_mean();
 
-    if (failures == 0) std::cout << "PASS: ninfer_dflash2_context_test\n";
-    return failures == 0 ? 0 : 1;
+        if (failures == 0) std::cout << "PASS: ninfer_dflash2_context_test\n";
+        return failures == 0 ? 0 : 1;
+    } catch (const std::exception& e) {
+        std::cerr << "FAIL: uncaught exception: " << e.what() << '\n';
+        return 1;
+    }
 }
