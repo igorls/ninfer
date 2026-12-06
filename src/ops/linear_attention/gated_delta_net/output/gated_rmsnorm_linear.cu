@@ -34,7 +34,8 @@ inline constexpr int kGdnHeadDim = 128;
 inline constexpr int kGdnHeads   = 32;
 inline constexpr int kGdnK       = kGdnHeadDim * kGdnHeads; // 4096
 inline constexpr int kGdnN       = 2048;
-inline constexpr int kDecodeMaxM = 3;
+inline constexpr int kDecodeMaxM    = 3;
+inline constexpr int kA16SlicedMaxM = 8;
 
 bool valid_gate(GatedRmsNormGate g) {
     return g == GatedRmsNormGate::SiLU || g == GatedRmsNormGate::Sigmoid;
@@ -74,6 +75,7 @@ __global__ __launch_bounds__(256, 4) void fused_gated_rmsnorm_fp8_m1_kernel(
     __shared__ float partial_sum[kRowsPerCta];
 
     const int tid  = static_cast<int>(threadIdx.x);
+    if (tid == 0) pdl::trigger_dependents();
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
@@ -122,24 +124,39 @@ __global__ __launch_bounds__(256, 4) void fused_gated_rmsnorm_fp8_m1_kernel(
     float acc1 = 0.0F;
 #pragma unroll
     for (int step = 0; step < 4; ++step) {
-        const int k        = step * 512 + lane * 16;
-        const uint4 codes  = common::load_ldg<uint4>(w_row + k);
-        const uint4 a_lo   = *reinterpret_cast<const uint4*>(a_half + k);
-        const uint4 a_hi   = *reinterpret_cast<const uint4*>(a_half + k + 8);
+        const int k       = step * 512 + lane * 16;
+        const uint4 codes = common::streaming_load(reinterpret_cast<const uint4*>(w_row + k));
+        const uint4 a_lo  = *reinterpret_cast<const uint4*>(a_half + k);
+        const uint4 a_hi  = *reinterpret_cast<const uint4*>(a_half + k + 8);
         const unsigned cw[4]{codes.x, codes.y, codes.z, codes.w};
         const unsigned aw[8]{a_lo.x, a_lo.y, a_lo.z, a_lo.w, a_hi.x, a_hi.y, a_hi.z, a_hi.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const unsigned lo_w = common::fp8_e4m3x2_to_bf16x2_bits(cw[i] & 0xffffu);
             const unsigned hi_w = common::fp8_e4m3x2_to_bf16x2_bits(cw[i] >> 16);
-            const float2 wf0    = common::bf16x2_bits_to_float2(lo_w);
-            const float2 wf1    = common::bf16x2_bits_to_float2(hi_w);
-            const float2 av0    = common::bf16x2_bits_to_float2(aw[i * 2]);
-            const float2 av1    = common::bf16x2_bits_to_float2(aw[i * 2 + 1]);
-            acc0                = fmaf(wf0.x, av0.x, acc0);
-            acc1                = fmaf(wf0.y, av0.y, acc1);
-            acc0                = fmaf(wf1.x, av1.x, acc0);
-            acc1                = fmaf(wf1.y, av1.y, acc1);
+#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
+            asm("{ .reg .b16 w0, w1, x0, x1;\n"
+                "  mov.b32 {w0,w1}, %2; mov.b32 {x0,x1}, %3;\n"
+                "  fma.rn.f32.bf16 %0, w0, x0, %0;\n"
+                "  fma.rn.f32.bf16 %1, w1, x1, %1; }"
+                : "+f"(acc0), "+f"(acc1)
+                : "r"(lo_w), "r"(aw[i * 2]));
+            asm("{ .reg .b16 w0, w1, x0, x1;\n"
+                "  mov.b32 {w0,w1}, %2; mov.b32 {x0,x1}, %3;\n"
+                "  fma.rn.f32.bf16 %0, w0, x0, %0;\n"
+                "  fma.rn.f32.bf16 %1, w1, x1, %1; }"
+                : "+f"(acc0), "+f"(acc1)
+                : "r"(hi_w), "r"(aw[i * 2 + 1]));
+#else
+            const float2 wf0 = common::bf16x2_bits_to_float2(lo_w);
+            const float2 wf1 = common::bf16x2_bits_to_float2(hi_w);
+            const float2 av0 = common::bf16x2_bits_to_float2(aw[i * 2]);
+            const float2 av1 = common::bf16x2_bits_to_float2(aw[i * 2 + 1]);
+            acc0             = fmaf(wf0.x, av0.x, acc0);
+            acc1             = fmaf(wf0.y, av0.y, acc1);
+            acc0             = fmaf(wf1.x, av1.x, acc0);
+            acc1             = fmaf(wf1.y, av1.y, acc1);
+#endif
         }
     }
     const float sum = common::warp_sum(acc0 + acc1);
@@ -170,6 +187,7 @@ __global__ __launch_bounds__(256, 2) void fused_gated_rmsnorm_fp8_decode_kernel(
     __shared__ __align__(16) __nv_bfloat16 act_smem[Columns][kGroupK];
 
     const int tid  = static_cast<int>(threadIdx.x);
+    if (tid == 0) pdl::trigger_dependents();
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int row  = static_cast<int>(blockIdx.x) * kWarps + warp;
@@ -227,15 +245,14 @@ __global__ __launch_bounds__(256, 2) void fused_gated_rmsnorm_fp8_decode_kernel(
 #pragma unroll
         for (int step = 0; step < kSteps; ++step) {
             const int local_k = step * 512 + lane * 16;
-            const uint4 codes = common::load_ldg<uint4>(w_row + k_base + local_k);
+            const uint4 codes =
+                common::streaming_load(reinterpret_cast<const uint4*>(w_row + k_base + local_k));
             const unsigned cw[4]{codes.x, codes.y, codes.z, codes.w};
-            float2 wf[8];
+            unsigned wb[8];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const unsigned lo_w = common::fp8_e4m3x2_to_bf16x2_bits(cw[i] & 0xffffu);
-                const unsigned hi_w = common::fp8_e4m3x2_to_bf16x2_bits(cw[i] >> 16);
-                wf[i * 2]           = common::bf16x2_bits_to_float2(lo_w);
-                wf[i * 2 + 1]       = common::bf16x2_bits_to_float2(hi_w);
+                wb[i * 2]     = common::fp8_e4m3x2_to_bf16x2_bits(cw[i] & 0xffffu);
+                wb[i * 2 + 1] = common::fp8_e4m3x2_to_bf16x2_bits(cw[i] >> 16);
             }
 #pragma unroll
             for (int t = 0; t < Columns; ++t) {
@@ -247,9 +264,19 @@ __global__ __launch_bounds__(256, 2) void fused_gated_rmsnorm_fp8_decode_kernel(
                     float a = acc[t];
 #pragma unroll
                     for (int p = 0; p < 8; ++p) {
+#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
+                        asm("{ .reg .b16 w0, w1, x0, x1;\n"
+                            "  mov.b32 {w0,w1}, %1; mov.b32 {x0,x1}, %2;\n"
+                            "  fma.rn.f32.bf16 %0, w0, x0, %0;\n"
+                            "  fma.rn.f32.bf16 %0, w1, x1, %0; }"
+                            : "+f"(a)
+                            : "r"(wb[p]), "r"(aw[p]));
+#else
+                        const float2 wf = common::bf16x2_bits_to_float2(wb[p]);
                         const float2 av = common::bf16x2_bits_to_float2(aw[p]);
-                        a               = fmaf(wf[p].x, av.x, a);
-                        a               = fmaf(wf[p].y, av.y, a);
+                        a               = fmaf(wf.x, av.x, a);
+                        a               = fmaf(wf.y, av.y, a);
+#endif
                     }
                     acc[t] = a;
                 }
@@ -332,6 +359,7 @@ __global__ __launch_bounds__(256) void gated_rmsnorm_fp8_a8_quantize_kernel(
     constexpr int kWarps = 8;
     const int lane       = static_cast<int>(threadIdx.x) & 31;
     const int warp       = static_cast<int>(threadIdx.x) >> 5;
+    if (threadIdx.x == 0) pdl::trigger_dependents();
     const auto base      = std::int64_t(blockIdx.x) * kGdnK;
     __shared__ float maxima[kWarps];
     float values[4][4];
@@ -357,7 +385,64 @@ __global__ __launch_bounds__(256) void gated_rmsnorm_fp8_a8_quantize_kernel(
                                                      __NV_SATFINITE, __NV_E4M3);
         common::store_vec(codes + base + head * kGdnHeadDim + lane * 4, lo | (hi << 16));
     }
-    if (threadIdx.x == 0) pdl::trigger_dependents();
+}
+
+// Fast 1-warp-per-head BF16 gated RMSNorm for M=4..8: zero SMEM, zero barriers, feeds exact A16
+// Tensor Core sliced-K MMA without A8 activation quantization or 16-token padding.
+template <Epilogue Gate>
+__global__ __launch_bounds__(128, 4) void gated_rmsnorm_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ norm_weight,
+    const __nv_bfloat16* __restrict__ gate, float eps, __nv_bfloat16* __restrict__ out) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) pdl::trigger_dependents();
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int head  = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int token = static_cast<int>(blockIdx.y);
+    const std::int64_t offset =
+        std::int64_t(token) * kGdnK + head * kGdnHeadDim + lane * 4;
+
+    const uint2 gain_vec = common::load_vec<uint2>(norm_weight + lane * 4);
+    const uint2 xp       = common::load_ldg<uint2>(x + offset);
+    const uint2 zp       = common::load_ldg<uint2>(gate + offset);
+    const auto* wv       = reinterpret_cast<const __nv_bfloat16*>(&gain_vec);
+    const auto* xv       = reinterpret_cast<const __nv_bfloat16*>(&xp);
+    const auto* zv       = reinterpret_cast<const __nv_bfloat16*>(&zp);
+
+    float xf[4];
+    float sq = 0.0F;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        xf[i] = __bfloat162float(xv[i]);
+        sq    = fmaf(xf[i], xf[i], sq);
+    }
+    const float inv = rsqrtf(common::warp_sum(sq) * (1.0F / 128.0F) + eps);
+
+    __nv_bfloat16 out_vals[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        out_vals[i] = __float2bfloat16_rn(
+            apply_epilogue<Gate>(xf[i], inv, __bfloat162float(wv[i]), __bfloat162float(zv[i])));
+    }
+    common::store_vec(out + offset, *reinterpret_cast<const uint2*>(out_vals));
+}
+
+template <Epilogue Gate, class Scale>
+void launch_a16_sliced_m4_8(const Tensor& x, const Tensor& norm_weight, const Tensor& gate,
+                            float eps, const Weight& weight, const Tensor& normalized, Tensor& out,
+                            cudaStream_t stream) {
+    using namespace detail;
+    using SlicedM8 = Fp8ScheduleInstance<Fp8SlicedInstance<8, 8, 2>, kGdnK>;
+    const int tokens = x.ne[2];
+    gated_rmsnorm_bf16_kernel<Gate><<<dim3(kGdnHeads / 4, tokens), 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data),
+        static_cast<const __nv_bfloat16*>(norm_weight.data),
+        static_cast<const __nv_bfloat16*>(gate.data), eps,
+        static_cast<__nv_bfloat16*>(normalized.data));
+    CUDA_CHECK(cudaGetLastError());
+    const auto op = fp8_a16_operands<Scale>(normalized, weight);
+    const LinearBf16Output dst{static_cast<__nv_bfloat16*>(out.data), kGdnN};
+    launch_fp8_a16_sliced_k_mma<SlicedM8>(op, dst, LinearIdentityEpilogue{}, stream);
 }
 
 template <class Schedule, class Tag>
@@ -459,8 +544,17 @@ std::size_t gated_rmsnorm_linear_workspace_capacity_bytes(
 
     if (is_fused_gdn_fp8(qtype, output_rows, input_rows, head_dim)) {
         if (max_tokens <= kDecodeMaxM) return 0;
+        std::size_t sliced_bytes = 0;
+        if (min_tokens <= kA16SlicedMaxM) {
+            WorkspaceLayoutBuilder sliced_layout;
+            (void)sliced_layout.alloc(DType::BF16,
+                                      {input_rows, std::min(max_tokens, kA16SlicedMaxM)}, 256);
+            sliced_bytes = sliced_layout.peak_bytes(1);
+            if (max_tokens <= kA16SlicedMaxM) return sliced_bytes;
+        }
         if (allows_a8(policy)) {
-            return detail::fp8_a8_workspace_capacity_bytes(max_tokens, input_rows, 0);
+            return std::max(sliced_bytes,
+                            detail::fp8_a8_workspace_capacity_bytes(max_tokens, input_rows, 0));
         }
     }
 
@@ -513,7 +607,7 @@ void gated_rmsnorm_linear(const Tensor& x, const Tensor& norm_weight, const Tens
         operand::disjoint(q_range, out_range, op);
         operand::disjoint(s_range, out_range, op);
 
-        // Regime 1: M=1..8 single-kernel fusion (zero workspace, zero intermediate DRAM traffic).
+        // Regime 1: M=1..3 single-kernel fusion (zero workspace, zero intermediate DRAM traffic).
         if (tokens <= kDecodeMaxM) {
             if (weight.qtype == QType::FP8_E4M3FN_ROW_FP32) {
                 if (gate_type == GatedRmsNormGate::SiLU)
@@ -531,6 +625,35 @@ void gated_rmsnorm_linear(const Tensor& x, const Tensor& norm_weight, const Tens
                 else
                     launch_fused_decode<Epilogue::SigmoidGated, __nv_bfloat16>(
                         x, norm_weight, gate, eps, weight, out, execution.stream());
+            }
+            return;
+        }
+
+        // Regime 1b: M=4..8 fast 1-warp/head BF16 norm -> exact A16 Tensor Core sliced-K MMA
+        // (128 CTAs x 8 warps = 1024 warps, unpadded, exact A16 under both AllowA8 and A16Only).
+        if (tokens <= kA16SlicedMaxM) {
+            auto scope       = workspace.scope();
+            auto normalized  = workspace.alloc(DType::BF16, {kGdnK, tokens}, 256);
+            const auto ws_r  = operand::range(normalized, op);
+            operand::disjoint(ws_r, out_range, op);
+            for (const Tensor* in : {&x, &norm_weight, &gate})
+                operand::disjoint(ws_r, operand::range(*in, op), op);
+            operand::disjoint(ws_r, q_range, op);
+            operand::disjoint(ws_r, s_range, op);
+            if (weight.qtype == QType::FP8_E4M3FN_ROW_FP32) {
+                if (gate_type == GatedRmsNormGate::SiLU)
+                    launch_a16_sliced_m4_8<Epilogue::SiluGated, float>(
+                        x, norm_weight, gate, eps, weight, normalized, out, execution.stream());
+                else
+                    launch_a16_sliced_m4_8<Epilogue::SigmoidGated, float>(
+                        x, norm_weight, gate, eps, weight, normalized, out, execution.stream());
+            } else {
+                if (gate_type == GatedRmsNormGate::SiLU)
+                    launch_a16_sliced_m4_8<Epilogue::SiluGated, __nv_bfloat16>(
+                        x, norm_weight, gate, eps, weight, normalized, out, execution.stream());
+                else
+                    launch_a16_sliced_m4_8<Epilogue::SigmoidGated, __nv_bfloat16>(
+                        x, norm_weight, gate, eps, weight, normalized, out, execution.stream());
             }
             return;
         }

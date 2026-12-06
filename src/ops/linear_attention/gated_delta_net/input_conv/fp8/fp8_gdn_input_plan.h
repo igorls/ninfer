@@ -27,6 +27,19 @@ using Fp8GdnRecordFusedLaunch = void (*)(const Tensor& x, const Weight& weight,
                                          const Tensor& conv_weight, const ConstStateFieldView& conv_states,
                                          const Tensor& valid_columns, Tensor& conv_record, Tensor& query, Tensor& key,
                                          Tensor& value, Tensor& z, cudaStream_t stream);
+using Fp8GdnSnapshotFusedA8Launch = void (*)(const Tensor& x, const Weight& weight,
+                                             const Tensor& conv_weight,
+                                             const ConstStateFieldView& conv_states,
+                                             const Tensor& valid_columns,
+                                             const gdn_input::HistoryDestination& destination,
+                                             Tensor& query, Tensor& key, Tensor& value, Tensor& z,
+                                             Fp8A8Workspace workspace, cudaStream_t stream);
+using Fp8GdnRecordFusedA8Launch = void (*)(const Tensor& x, const Weight& weight,
+                                           const Tensor& conv_weight,
+                                           const ConstStateFieldView& conv_states,
+                                           const Tensor& valid_columns, Tensor& conv_record,
+                                           Tensor& query, Tensor& key, Tensor& value, Tensor& z,
+                                           Fp8A8Workspace workspace, cudaStream_t stream);
 
 // One registered row-scaled FP8 [N,K] q/k/value/z parent. N, K and the stored row-scale word fix
 // its kernel instances, which one translation unit per profile owns. Route frontiers shared by
@@ -38,8 +51,10 @@ struct Fp8GdnInputProfile {
     Fp8GdnInputA16Launch a16; // every positive T
     Fp8GdnInputA8Launch a8;   // activation quantization + A8 contraction, T >= 17
     std::size_t (*a8_partial_bytes)(std::int32_t max_tokens);
-    Fp8GdnSnapshotFusedLaunch snapshot_fused; // K5120: B=1,W<=8; K2048/K2560: B<=8,W<=6.
+    Fp8GdnSnapshotFusedLaunch snapshot_fused; // K5120/K2048: B=1,W<=8; K2048/K2560: B<=8,W<=6.
     Fp8GdnRecordFusedLaunch record_fused;     // Same bounds, W>=2 for record publication.
+    Fp8GdnSnapshotFusedA8Launch snapshot_fused_a8 = nullptr; // K2048: B=5..8, W=8, AllowA8.
+    Fp8GdnRecordFusedA8Launch record_fused_a8     = nullptr;
 };
 
 // Qwen3.8-27B: FP8_E4M3FN_ROW_BF16 [16384,5120].

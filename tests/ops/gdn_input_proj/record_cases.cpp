@@ -65,8 +65,11 @@ std::vector<RecordCase> cases(Profile p) {
             }
             if (!fp8 && policy == Policy::A16Only)
                 result.push_back({8, 4, ragged(8, 4), 1671U, policy});
-            if (fp8)
+            if (fp8) {
                 for (int b : {2, 3, 4}) result.push_back({4, b, ragged(4, b), 1810U + b, policy});
+                result.push_back({8, 5, ragged(8, 5), 1825U, policy});
+                result.push_back({8, 8, {}, 1828U, policy});
+            }
         }
     }
     append_batch_cases(result, p);
