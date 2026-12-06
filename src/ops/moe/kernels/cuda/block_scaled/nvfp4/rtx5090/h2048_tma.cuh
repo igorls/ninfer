@@ -215,7 +215,7 @@ __device__ void consume(Tile<S>& tile, int row_begin, int lane, int warp, int co
         const int scale_slot = (step / S::scale_pack_steps) % S::stages;
         common::cta_mbarrier_wait(&tile.full[stage], (step / S::stages) & 1);
         if (column_begin >= columns) {
-            if (!lane) common::cta_mbarrier_arrive(&tile.empty[stage]);
+            common::cta_mbarrier_arrive(&tile.empty[stage]);
             continue;
         }
 #pragma unroll
@@ -259,8 +259,12 @@ __device__ void consume(Tile<S>& tile, int row_begin, int lane, int warp, int co
                 }
             }
         }
+        // LDMATRIX and scale loads use the generic proxy; the next TMA write uses the async proxy.
+        // Order every lane's reads across that boundary and have each reader lane supply its own
+        // release arrival before the producer can reuse this stage.
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncwarp();
-        if (!lane) common::cta_mbarrier_arrive(&tile.empty[stage]);
+        common::cta_mbarrier_arrive(&tile.empty[stage]);
     }
 }
 
@@ -413,7 +417,7 @@ __global__ __launch_bounds__(S::threads, MinBlocks) void persistent_tma_kernel(
 #pragma unroll
         for (int s = 0; s < S::stages; ++s) {
             common::cta_mbarrier_init(&tile.full[s], 1);
-            common::cta_mbarrier_init(&tile.empty[s], S::warps);
+            common::cta_mbarrier_init(&tile.empty[s], S::warps * 32);
         }
         common::cta_mbarrier_fence_init();
     }
