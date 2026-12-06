@@ -176,8 +176,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
         common::cta_mbarrier_wait(full + stage, (kt / S) & 1U);
         fp8_mma_compute_stage<Schedule>(activation + stage * BT * BK, weight + stage * BR * BK,
                                         accumulators, warp, lane);
-        // Each shared-memory reader releases its own accesses before the producer can reuse
-        // this stage. A representative lane's arrival does not supply that per-reader edge.
+        // LDMATRIX reads use the generic proxy; the next TMA write uses the async proxy.
+        // Order every lane's reads across that boundary and have each shared-memory reader
+        // release its own accesses before the producer can reuse this stage.
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncwarp();
         common::cta_mbarrier_arrive(empty + stage);
     }
