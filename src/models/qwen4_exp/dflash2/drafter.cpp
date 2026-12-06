@@ -53,9 +53,9 @@ std::size_t Qwen4DFlash2Drafter::workspace_capacity_bytes(const DrafterProfile& 
         (void)arena.alloc(DType::BF16, {h, width, b}); // residual
 
         const auto prep_bytes =
-            ops::dflash2::rmsnorm_conv_prepare_workspace_capacity_bytes(h, width, width, b, b);
+            ops::dflash2::rmsnorm_conv_prepare_workspace_capacity_bytes(h, 2, width, b, b);
         const auto attn_bytes = ops::dflash2::causal_sliding_window_attention_workspace_capacity_bytes(
-            g, c.sliding_window, buckets, b, width, width, c.is_causal, multiprocessor_count);
+            g, c.sliding_window, buckets, b, 2, width, c.is_causal, multiprocessor_count);
 
         // Attention branch peak
         {
@@ -69,7 +69,7 @@ std::size_t Qwen4DFlash2Drafter::workspace_capacity_bytes(const DrafterProfile& 
             reserve_scratch(arena, prep_bytes);
             reserve_scratch(arena, attn_bytes);
             reserve_scratch(arena, ops::dflash2::linear_conv_finish_residual_add_workspace_capacity_bytes(
-                                       h, g.head_dim * g.query_heads, width, width, b, b));
+                                       h, g.head_dim * g.query_heads, 2, width, b, b));
         }
 
         // MLP branch peak
@@ -80,7 +80,7 @@ std::size_t Qwen4DFlash2Drafter::workspace_capacity_bytes(const DrafterProfile& 
             (void)arena.alloc(DType::BF16, {inter, width, b});        // swiglu intermediate
             reserve_scratch(arena, prep_bytes);
             reserve_scratch(arena, ops::dflash2::linear_conv_finish_residual_add_workspace_capacity_bytes(
-                                       h, inter, width, width, b, b));
+                                       h, inter, 2, width, b, b));
         }
 
         // Finish stage peak (tail RMSNorm + head top-16 + selector projection + path walk)
@@ -94,10 +94,10 @@ std::size_t Qwen4DFlash2Drafter::workspace_capacity_bytes(const DrafterProfile& 
             if (!use_external_head) {
                 reserve_scratch(arena, ops::linear_topk_workspace_capacity_bytes(
                                            profile.head_qtype, profile.head_rows, profile.head_cols,
-                                           columns, columns));
+                                           1, columns));
             }
             reserve_scratch(arena, ops::dflash2::candidate_selector_workspace_capacity_bytes(
-                                       steps, steps, b, b));
+                                       1, steps, b, b));
         }
     }
     return arena.peak_bytes();

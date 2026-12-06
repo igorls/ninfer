@@ -11,6 +11,14 @@
 
 namespace ninfer::models::qwen4_exp {
 namespace {
+bool dflash2_runtime_shortlist(const execution::ModelProfile& p, const EngineOptions& o) {
+    return o.speculative.backend == SpeculativeBackend::DFlash2 &&
+           o.speculative.proposal_head == ProposalHead::Optimized && p.dflash2 &&
+           p.local.size == 1 && p.dflash2->head_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+           p.dflash2->head_rows == 248320 && p.dflash2->head_cols == 2048 &&
+           p.public_tokens == 248077;
+}
+
 PersistentLayout persistent(const execution::ModelProfile& p, const EngineOptions& o) {
     LayoutBuilder b;
     PersistentLayout out;
@@ -19,9 +27,11 @@ PersistentLayout persistent(const execution::ModelProfile& p, const EngineOption
                                o.max_concurrency, o.kv_cache);
     if (p.mtp)
         out.mtp = plan_qsa_cache(b, p.local.qsa, 1, o.max_context, o.max_concurrency, o.kv_cache);
+    const bool runtime_shortlist =
+        (p.mtp && p.mtp->runtime_shortlist) || dflash2_runtime_shortlist(p, o);
     out.buffers = plan_buffers(
         b, p.config, o, o.prefill_chunk, p.public_tokens, p.local.gdn, p.local.vocabulary,
-        p.local.size, p.ple_placement == ple::Placement::Device, p.mtp && p.mtp->runtime_shortlist);
+        p.local.size, p.ple_placement == ple::Placement::Device, runtime_shortlist);
     if (o.purpose == EnginePurpose::Generation)
         out.readout = qwen::plan_distribution_readout(b,
             static_cast<int>((p.config.mtp || p.config.dflash2) ? o.speculative.draft_tokens + 1
@@ -76,6 +86,11 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
             throw std::invalid_argument("Qwen4Exp DFlash2 draft count must be in [1,15]");
         if (profile.local.size != 1 || profile.ple_placement != ple::Placement::Device)
             throw std::invalid_argument("Qwen4Exp DFlash2 requires local Resident Device PLE");
+        if (o.speculative.proposal_head == ProposalHead::Optimized &&
+            !dflash2_runtime_shortlist(profile, o))
+            throw std::invalid_argument(
+                "Qwen4Exp DFlash2 optimized proposal head requires the FP8_E4M3FN_ROW_BF16 "
+                "2048-wide dense head");
     } else {
         throw std::invalid_argument("Qwen4Exp supports native MTP and Causal DFlash2");
     }
@@ -122,7 +137,7 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     if (out.shape.cuda_graph)
         out.decode_routes = std::make_shared<const speculative::DecodeGraphRoutes>(
             *out.batches, o.speculative.backend, out.shape.draft_tokens,
-            out.shape.mtp_verify_widths());
+            out.shape.speculative_verify_widths());
     out.persistent        = persistent(*out.profile, o);
     out.workspace         = execution::plan_workspace(*out.profile, o, o.prefill_chunk,
                                                       device.multiprocessor_count(), schedule);
@@ -185,7 +200,8 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
             o.speculative.length_policy,
             o.linear_state_dtype,
             o.speculative.lookup_min_match,
-            o.speculative.backend};
+            o.speculative.backend,
+            dflash2_runtime_shortlist(profile, o)};
 }
 
 std::size_t ExecutionPlan::device_bytes() const {

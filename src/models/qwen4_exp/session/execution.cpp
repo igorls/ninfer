@@ -264,24 +264,42 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         if (p.shape.lookup_min_match && !selection.budgets.empty() &&
             std::ranges::any_of(limits, &speculative::RoundMember::granted_limit)) {
             if (options.dflash2()) {
-                // DFlash2 runs hybrid GPU merge_lookup_proposals inside the same draft graph:
-                // collect per-row prompt-copy hits without clamping neural depth or skipping neural draft.
-                candidates.resize(members.size());
+                // DFlash2 supports BOTH in-graph lookup-first bypass (skipping the 5L neural
+                // drafter when every active row has a strong >=12-token match that beats the
+                // drafter in LookupArbiter) AND hybrid fallback via merge_lookup_proposals.
+                tx.lookup_choices.resize(members.size());
+                const std::uint32_t bypass_min =
+                    std::max(p.shape.lookup_min_match, kDFlash2LookupBypassMinMatch);
+                bool any_speculative   = false;
+                bool all_prefer_bypass = true;
                 for (std::size_t b = 0; b < members.size(); ++b) {
                     auto& s          = p.sequence(members[b]);
                     const auto depth = limits[b].granted_limit;
                     if (!depth) continue;
+                    any_speculative = true;
                     if (!s.lookup) s.lookup.emplace(p.shape.lookup_min_match, p.shape.max_context);
-                    s.lookup->sync(s.ledger.view());
-                    auto& candidate     = candidates[b];
-                    const auto proposed = std::span(candidate.tokens).first(depth);
-                    if (s.lookup->propose(proposed) &&
-                        !std::ranges::any_of(proposed, [&](TokenId id) {
+                    s.lookup->index.sync(s.ledger.view());
+                    auto& choice        = tx.lookup_choices[b];
+                    const auto proposed = std::span(choice.drafts.tokens).first(depth);
+                    const auto match    = s.lookup->index.propose(proposed);
+                    if (match && !std::ranges::any_of(proposed, [&](TokenId id) {
                             return static_cast<std::uint32_t>(id) >=
                                    p.definition->resources().text.public_token_count;
                         })) {
-                        candidate.count = depth;
+                        choice.match        = match;
+                        choice.drafts.count = depth;
+                        if (match >= bypass_min && s.lookup->arbiter.prefer_lookup(match, depth)) {
+                            choice.used = true;
+                        } else {
+                            all_prefer_bypass = false;
+                        }
+                    } else {
+                        all_prefer_bypass = false;
                     }
+                }
+                tx.used_lookup = any_speculative && all_prefer_bypass;
+                if (!tx.used_lookup) {
+                    for (auto& choice : tx.lookup_choices) choice.used = false;
                 }
             } else {
                 bool all_matched = true;
@@ -291,11 +309,11 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                     const auto depth = limits[b].granted_limit;
                     if (!depth) continue;
                     if (!s.lookup) s.lookup.emplace(p.shape.lookup_min_match, p.shape.max_context);
-                    s.lookup->sync(s.ledger.view());
+                    s.lookup->index.sync(s.ledger.view());
                     auto& candidate     = candidates[b];
                     candidate.count     = depth;
                     const auto proposed = std::span(candidate.tokens).first(depth);
-                    if (!s.lookup->propose(proposed) ||
+                    if (!s.lookup->index.propose(proposed) ||
                         std::ranges::any_of(proposed, [&](TokenId id) {
                             return static_cast<std::uint32_t>(id) >=
                                    p.definition->resources().text.public_token_count;
@@ -347,24 +365,7 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         if (tx.round->route().mtp_steps || tx.round->route().head_columns) {
             tx.kind = Kind::Mtp;
             MtpWork mtp{tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
-            if (options.dflash2()) {
-                if (!candidates.empty() &&
-                    std::ranges::any_of(candidates, [](const auto& c) { return c.count > 0; })) {
-                    const auto k = p.shape.draft_tokens;
-                    mtp.lookup_drafts.assign(members.size() * k, -1);
-                    tx.row_lookup_lengths.assign(members.size(), 0);
-                    for (std::size_t b = 0; b < members.size(); ++b) {
-                        const auto hit = std::min(candidates[b].count, extents[b]);
-                        tx.row_lookup_lengths[b] = hit;
-                        std::copy_n(candidates[b].tokens.begin(), hit,
-                                    mtp.lookup_drafts.begin() + b * k);
-                    }
-                }
-            } else if (tx.used_lookup) {
-                for (std::size_t b = 0; b < members.size(); ++b)
-                    mtp.lookup_drafts.insert(mtp.lookup_drafts.end(), candidates[b].tokens.begin(),
-                                             candidates[b].tokens.begin() + extents[b]);
-            } else if (p.definition->weights().mtp->runtime_shortlist) {
+            const auto collect_shortlist = [&] {
                 constexpr TokenId kShortlistReuseDevice = -1;
                 for (auto member : members) {
                     auto& s             = p.sequence(member);
@@ -383,6 +384,29 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                         synced_shortlists.emplace_back(member, expected);
                     }
                 }
+            };
+            if (options.dflash2()) {
+                if (!tx.lookup_choices.empty() &&
+                    std::ranges::any_of(tx.lookup_choices,
+                                        [](const auto& c) { return c.drafts.count > 0; })) {
+                    const auto k = p.shape.draft_tokens;
+                    mtp.lookup_drafts.assign(members.size() * k, -1);
+                    tx.row_lookup_lengths.assign(members.size(), 0);
+                    for (std::size_t b = 0; b < members.size(); ++b) {
+                        const auto hit = std::min(tx.lookup_choices[b].drafts.count, extents[b]);
+                        tx.row_lookup_lengths[b] = hit;
+                        std::copy_n(tx.lookup_choices[b].drafts.tokens.begin(), hit,
+                                    mtp.lookup_drafts.begin() + b * k);
+                    }
+                    mtp.bypass_neural_proposal = tx.used_lookup;
+                }
+                if (p.shape.dflash2_shortlist && !mtp.bypass_neural_proposal) collect_shortlist();
+            } else if (tx.used_lookup) {
+                for (std::size_t b = 0; b < members.size(); ++b)
+                    mtp.lookup_drafts.insert(mtp.lookup_drafts.end(), candidates[b].tokens.begin(),
+                                             candidates[b].tokens.begin() + extents[b]);
+            } else if (p.definition->weights().mtp->runtime_shortlist) {
+                collect_shortlist();
             }
             work.operation = std::move(mtp);
         } else {

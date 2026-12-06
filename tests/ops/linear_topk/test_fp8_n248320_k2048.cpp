@@ -345,6 +345,181 @@ int test_linear_topk_fp8_n248320_k2048() {
     return failed;
 }
 
+int test_linear_split_shortlist_topk_fp8() {
+    auto exec = cuda_environment().context.execution_view();
+    auto head = make_fp8_head(QType::FP8_E4M3FN_ROW_BF16);
+    auto rows = populate_head(head);
+
+    constexpr std::int32_t kShortlistRows = 32768;
+    constexpr std::int32_t kPrefixRows    = 28672;
+    constexpr std::int32_t kTailRows      = kShortlistRows - kPrefixRows; // 4096
+
+    int failed = 0;
+    const std::size_t ws_bytes = ops::linear_split_shortlist_topk_workspace_capacity_bytes(
+        QType::FP8_E4M3FN_ROW_BF16, kFullRows, kHidden, kPrefixRows, kTailRows, 1, 56);
+    DeviceBuffer ws_buf(exec.device(), std::max<std::size_t>(ws_bytes, 256));
+    MemoryArena arena(ws_buf.span());
+
+    struct Case {
+        int batch;
+        int steps;
+        bool use_graph;
+    };
+    const std::array<Case, 6> cases{{
+        {1, 1, false},
+        {1, 7, true},
+        {2, 3, false},
+        {4, 7, false},
+        {8, 3, true},
+        {8, 7, true},
+    }};
+
+    for (const auto& tc : cases) {
+        const int cols = tc.batch * tc.steps;
+        auto h_bits    = make_hidden_bits(cols, cols + tc.batch * 5);
+        DeviceBuffer d_x(exec.device(), h_bits.size() * sizeof(std::uint16_t));
+        d_x.copy_from_host(h_bits.data(), h_bits.size() * sizeof(std::uint16_t));
+
+        // Build a strided [32768, batch] shortlist table and slice [28672..32768) zero-copy,
+        // matching Qwen4DFlash2Drafter's exact production call pattern.
+        std::vector<std::int32_t> h_shortlist(
+            static_cast<std::size_t>(kShortlistRows) * tc.batch, -1);
+        std::vector<std::vector<std::int32_t>> row_active_tails(tc.batch);
+        for (int b = 0; b < tc.batch; ++b) {
+            auto* dst = h_shortlist.data() + static_cast<std::size_t>(b) * kShortlistRows +
+                        kPrefixRows;
+            // Include control token 248076, out-of-range 248077 (must be ignored!),
+            // duplicate-prefix id 128 (must be ignored!), and distinct high-vocab rows per batch.
+            dst[0] = 248076;
+            dst[1] = 248077; // >= valid_rows -> ignored
+            dst[2] = 128;    // < prefix_rows -> ignored (no duplicate with prefix!)
+            row_active_tails[b].push_back(248076);
+            if ((b & 1) == 0) {
+                // Place rows across different 64-slot tail groups, leaving most groups all -1
+                // to exercise both sparse CTA early-out and warp early-out.
+                dst[5]    = 32767;
+                dst[70]   = 131071;
+                dst[71]   = 196607; // tie partner of 131071
+                row_active_tails[b].push_back(32767);
+                row_active_tails[b].push_back(131071);
+                row_active_tails[b].push_back(196607);
+            } else {
+                dst[300] = 65535;
+                dst[301] = 196607;
+                row_active_tails[b].push_back(65535);
+                row_active_tails[b].push_back(196607);
+            }
+        }
+        DeviceBuffer d_shortlist(exec.device(), h_shortlist.size() * sizeof(std::int32_t));
+        d_shortlist.copy_from_host(h_shortlist.data(), h_shortlist.size() * sizeof(std::int32_t));
+
+        DeviceBuffer d_ids(exec.device(),
+                           static_cast<std::size_t>(kTopK) * cols * sizeof(std::int32_t));
+        DeviceBuffer d_scores(exec.device(),
+                              static_cast<std::size_t>(kTopK) * cols * sizeof(float));
+
+        Tensor x(d_x.data(), exec.device(), DType::BF16, {kHidden, cols});
+        Tensor full_shortlist(d_shortlist.data(), exec.device(), DType::I32,
+                              {kShortlistRows, tc.batch});
+        Tensor tail_ids = full_shortlist.slice(0, kPrefixRows, kTailRows);
+        Tensor ids(d_ids.data(), exec.device(), DType::I32, {kTopK, cols});
+        Tensor scores(d_scores.data(), exec.device(), DType::FP32, {kTopK, cols});
+
+        if (tc.use_graph) {
+            DecodeGraphDefinition def;
+            DecodeGraphExecutable graph;
+            def.capture(exec.stream(), [&] {
+                ops::linear_split_shortlist_topk(x, head.weight, kPrefixRows, tail_ids, kValidRows,
+                                                 tc.steps, ids, scores, arena, exec);
+            });
+            graph.instantiate(def);
+            graph.launch(exec.stream());
+        } else {
+            ops::linear_split_shortlist_topk(x, head.weight, kPrefixRows, tail_ids, kValidRows,
+                                             tc.steps, ids, scores, arena, exec);
+        }
+        cuda_synchronize(exec.stream());
+
+        std::vector<std::int32_t> got_ids(static_cast<std::size_t>(kTopK) * cols);
+        std::vector<float> got_scores(static_cast<std::size_t>(kTopK) * cols);
+        d_ids.copy_to_host(got_ids.data(), got_ids.size() * sizeof(std::int32_t));
+        d_scores.copy_to_host(got_scores.data(), got_scores.size() * sizeof(float));
+
+        for (int b = 0; b < tc.batch; ++b) {
+            for (int s = 0; s < tc.steps; ++s) {
+                const int col     = b * tc.steps + s;
+                const auto* x_col = h_bits.data() + static_cast<std::size_t>(col) * kHidden;
+                std::vector<std::pair<double, std::int32_t>> expected;
+                for (const auto& r : rows) {
+                    const bool in_prefix = r.row < kPrefixRows;
+                    const bool in_tail   = std::find(row_active_tails[b].begin(),
+                                                     row_active_tails[b].end(),
+                                                     r.row) != row_active_tails[b].end();
+                    if (!in_prefix && !in_tail) continue;
+                    expected.emplace_back(fp64_dot(r, x_col), r.row);
+                }
+                for (std::int32_t z = 1; z <= 32; ++z) {
+                    if (std::find(kActiveRows.begin(), kActiveRows.end(), z) == kActiveRows.end()) {
+                        expected.emplace_back(0.0, z);
+                    }
+                }
+                std::sort(expected.begin(), expected.end(), [](const auto& a, const auto& b_item) {
+                    if (std::abs(a.first - b_item.first) > 1e-6) return a.first > b_item.first;
+                    return a.second < b_item.second;
+                });
+
+                for (int rank = 0; rank < kTopK; ++rank) {
+                    const std::int32_t gid = got_ids[static_cast<std::size_t>(col) * kTopK + rank];
+                    const float gsc = got_scores[static_cast<std::size_t>(col) * kTopK + rank];
+                    const bool allowed =
+                        (gid >= 0 && gid < kPrefixRows) ||
+                        (std::find(row_active_tails[b].begin(), row_active_tails[b].end(), gid) !=
+                         row_active_tails[b].end());
+                    if (!allowed) {
+                        std::cerr << "split_shortlist returned disallowed id=" << gid
+                                  << " B=" << tc.batch << " K=" << tc.steps << " b=" << b
+                                  << " s=" << s << "\n";
+                        ++failed;
+                    }
+                    if (rank > 0) {
+                        const float prev_sc =
+                            got_scores[static_cast<std::size_t>(col) * kTopK + rank - 1];
+                        const std::int32_t prev_id =
+                            got_ids[static_cast<std::size_t>(col) * kTopK + rank - 1];
+                        if (gid == prev_id || gsc > prev_sc || (gsc == prev_sc && gid < prev_id)) {
+                            std::cerr << "split_shortlist order/dup violation B=" << tc.batch
+                                      << " K=" << tc.steps << " col=" << col << " rank=" << rank
+                                      << "\n";
+                            ++failed;
+                        }
+                    }
+                    const float ref_sc = static_cast<float>(expected[rank].first);
+                    if (std::abs(gsc - ref_sc) >
+                        std::max(1.0F / 256.0F, std::abs(ref_sc) * (2.0F / 256.0F))) {
+                        std::cerr << "split_shortlist score mismatch B=" << tc.batch
+                                  << " K=" << tc.steps << " col=" << col << " rank=" << rank
+                                  << " got=" << gsc << " ref=" << ref_sc << "\n";
+                        ++failed;
+                    }
+                    if (gid != expected[rank].second &&
+                        std::abs(expected[rank].first -
+                                 (rank + 1 < static_cast<int>(expected.size())
+                                      ? expected[rank + 1].first
+                                      : -1e9)) > 1e-3 &&
+                        std::abs(expected[rank].first -
+                                 (rank > 0 ? expected[rank - 1].first : 1e9)) > 1e-3) {
+                        std::cerr << "split_shortlist id mismatch B=" << tc.batch
+                                  << " K=" << tc.steps << " col=" << col << " rank=" << rank
+                                  << " got=" << gid << " ref=" << expected[rank].second << "\n";
+                        ++failed;
+                    }
+                }
+            }
+        }
+    }
+    return failed;
+}
+
 } // namespace
 
 int main() {
@@ -357,11 +532,12 @@ int main() {
         failed += test_linear_fp8_n248320_k2048(QType::FP8_E4M3FN_ROW_FP32,
                                                 ops::LinearPolicy::AllowA8);
         failed += test_linear_topk_fp8_n248320_k2048();
+        failed += test_linear_split_shortlist_topk_fp8();
         if (failed != 0) {
             std::cerr << "FP8 n248320_k2048 suite failed with " << failed << " errors\n";
             return 1;
         }
-        std::cout << "FP8 n248320_k2048 linear + linear_topk oracle tests PASSED\n";
+        std::cout << "FP8 n248320_k2048 linear + linear_topk + split_shortlist oracle tests PASSED\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Unhandled exception: " << e.what() << "\n";

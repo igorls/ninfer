@@ -1,5 +1,7 @@
 #include "models/qwen4_exp/program/graph_kernels.h"
 
+#include <climits>
+
 namespace ninfer::models::qwen4_exp::detail {
 namespace {
 
@@ -140,6 +142,38 @@ __global__ void prepare_optimistic_commit_kernel(OptimisticCommitArgs args) {
         cudaGraphSetConditional(args.handles.commit_counts, (any_commit && need_counts) ? 1u : 0u);
 }
 
+__global__ void prepare_dflash2_proposal_branch_kernel(
+    const std::int32_t* skip_proposal, cudaGraphConditionalHandle run_drafter,
+    cudaGraphConditionalHandle run_lookup_only) {
+    const bool skip = (*skip_proposal != 0);
+    if (run_drafter) cudaGraphSetConditional(run_drafter, skip ? 0u : 1u);
+    if (run_lookup_only) cudaGraphSetConditional(run_lookup_only, skip ? 1u : 0u);
+}
+
+__global__ __launch_bounds__(32) void dflash2_lookup_bypass_kernel(
+    const TokenId* __restrict__ lookup_ids, const std::int32_t* __restrict__ lookup_lengths,
+    const std::int32_t* __restrict__ live_rows, TokenId* __restrict__ candidate_ids,
+    TokenId* __restrict__ drafts, float* __restrict__ proposal_q, float* __restrict__ confidence,
+    std::int32_t steps, std::int32_t top_k) {
+    const int b    = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    const bool live = (live_rows == nullptr) || (live_rows[b] != 0);
+    const int len   = live ? min(max(lookup_lengths[b], 0), steps) : 0;
+    for (int i = 0; i < steps; ++i) {
+        const std::int64_t col = static_cast<std::int64_t>(b) * steps + i;
+        const bool active      = (i < len);
+        const TokenId tok      = active ? lookup_ids[col] : TokenId{0};
+        if (lane == 0) {
+            drafts[col] = tok;
+            if (confidence != nullptr) confidence[col] = active ? 1.0f : 0.0f;
+        }
+        for (int k = lane; k < top_k; k += 32) {
+            candidate_ids[col * top_k + k] = (active && k == 0) ? tok : INT_MAX;
+            proposal_q[col * top_k + k]    = (active && k == 0) ? 1.0f : 0.0f;
+        }
+    }
+}
+
 } // namespace
 
 void launch_shortlist_sync_lane(std::int32_t* lane_tail, std::uint32_t* lane_seen,
@@ -176,6 +210,27 @@ void launch_shortlist_append(const TokenId* sampled_ids, const std::int32_t* acc
 
 void launch_prepare_optimistic_commit(const OptimisticCommitArgs& args, CudaExecutionView cuda) {
     prepare_optimistic_commit_kernel<<<1, 1, 0, cuda.stream()>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_prepare_dflash2_proposal_branch(const std::int32_t* skip_proposal,
+                                            cudaGraphConditionalHandle run_drafter,
+                                            cudaGraphConditionalHandle run_lookup_only,
+                                            CudaExecutionView cuda) {
+    prepare_dflash2_proposal_branch_kernel<<<1, 1, 0, cuda.stream()>>>(skip_proposal, run_drafter,
+                                                                       run_lookup_only);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_dflash2_lookup_bypass(const TokenId* lookup_ids, const std::int32_t* lookup_lengths,
+                                  const std::int32_t* live_rows, TokenId* candidate_ids,
+                                  TokenId* drafts, float* proposal_q, float* confidence,
+                                  std::int32_t steps, std::int32_t top_k, std::int32_t batch,
+                                  CudaExecutionView cuda) {
+    if (batch <= 0 || steps <= 0 || top_k <= 0) return;
+    dflash2_lookup_bypass_kernel<<<static_cast<unsigned>(batch), 32, 0, cuda.stream()>>>(
+        lookup_ids, lookup_lengths, live_rows, candidate_ids, drafts, proposal_q, confidence, steps,
+        top_k);
     CUDA_CHECK(cudaGetLastError());
 }
 

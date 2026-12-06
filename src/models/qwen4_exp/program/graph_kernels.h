@@ -122,4 +122,15 @@ void launch_shortlist_append(const TokenId* sampled_ids, const std::int32_t* acc
 
 void launch_prepare_optimistic_commit(const OptimisticCommitArgs& args, CudaExecutionView cuda);
 
+void launch_prepare_dflash2_proposal_branch(const std::int32_t* skip_proposal,
+                                            cudaGraphConditionalHandle run_drafter,
+                                            cudaGraphConditionalHandle run_lookup_only,
+                                            CudaExecutionView cuda);
+
+void launch_dflash2_lookup_bypass(const TokenId* lookup_ids, const std::int32_t* lookup_lengths,
+                                  const std::int32_t* live_rows, TokenId* candidate_ids,
+                                  TokenId* drafts, float* proposal_q, float* confidence,
+                                  std::int32_t steps, std::int32_t top_k, std::int32_t batch,
+                                  CudaExecutionView cuda);
+
 } // namespace ninfer::models::qwen4_exp::detail

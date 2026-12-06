@@ -101,7 +101,7 @@ struct Sequence {
     std::uint32_t shortlist_synced_lane       = 0;
     std::uint64_t shortlist_synced_generation = 0;
     bool skip_continuation_publish            = false;
-    std::optional<speculative::SuffixLookup> lookup;
+    std::optional<speculative::LookupDraftState> lookup;
     context::PrefixBuilder prefix;
     Continuation continuation;
     Image write_destination;
@@ -247,6 +247,7 @@ struct ComputeTransaction {
     bool record_online_cost = true;
     bool used_lookup        = false;
     std::vector<std::uint32_t> row_lookup_lengths;
+    std::vector<speculative::LookupChoice> lookup_choices;
     std::optional<ComputeResult> result;
     ExecutionSample observed_result;
     std::vector<runtime::CommitDecision> decisions;

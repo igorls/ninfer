@@ -106,6 +106,8 @@ public:
 private:
     struct Survival {
         float kept = 0.0f, tested = 0.0f;
+        float realized_kept = 0.0f, rounds = 0.0f;
+        std::uint32_t observations = 0, rejections = 0;
     };
 
     [[nodiscard]] std::size_t match_class(std::uint32_t match) const noexcept;
@@ -117,7 +119,8 @@ private:
 
 // Derived per-request state: the index over the request's ledger and the source statistics.
 struct LookupDraftState {
-    explicit LookupDraftState(std::uint32_t min_match) : index(min_match), arbiter(min_match) {}
+    explicit LookupDraftState(std::uint32_t min_match, std::uint32_t reserve_tokens = 0)
+        : index(min_match, reserve_tokens), arbiter(min_match) {}
 
     SuffixLookup index;
     LookupArbiter arbiter;

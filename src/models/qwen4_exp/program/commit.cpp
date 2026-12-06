@@ -449,6 +449,7 @@ bool RankProgramImpl::commit_dflash2(const Commit& commit) {
     const auto eos  = parameters.profile->config.text.ple.eos;
     for (std::size_t b = 0; b < rows.size(); ++b) {
         const auto& decision        = commit.rows[b];
+        const auto lane             = rows[b].member.residency.lane.value;
         const auto& work_state      = rows[b].states.at(rank);
         const auto& commit_state    = decision.states.at(rank);
         const auto& produced_tokens = compute->result.rows[b].tokens;
@@ -461,10 +462,20 @@ bool RankProgramImpl::commit_dflash2(const Commit& commit) {
             gpu_committed && !decision.cancelled && !decision.failed &&
             decision.accepted == produced_tokens.size() &&
             commit_state.destination == work_state.destination;
-        if (decision.cancelled || decision.failed || optimistic_matched) continue;
-        if (gpu_committed && work_state.source == commit_state.destination) {
-            // In-place StateImage already advanced; row is terminal and will be released.
+        if (decision.cancelled || decision.failed) {
+            lane_shortlist[lane].valid = false;
             continue;
+        }
+        if (optimistic_matched) {
+            if (lane_shortlist[lane].valid) lane_shortlist[lane].synced_frontier += decision.accepted;
+            continue;
+        }
+        if (gpu_committed) {
+            lane_shortlist[lane].valid = false;
+            if (work_state.source == commit_state.destination) {
+                // In-place StateImage already advanced; row is terminal and will be released.
+                continue;
+            }
         }
         accepted[b] = static_cast<std::int32_t>(decision.accepted);
         if (!accepted[b]) continue;
@@ -477,6 +488,7 @@ bool RankProgramImpl::commit_dflash2(const Commit& commit) {
         last[b]         = accepted[b] - 1;
         destinations[b] = commit_state.destination;
         any             = true;
+        if (lane_shortlist[lane].valid) lane_shortlist[lane].synced_frontier += decision.accepted;
     }
     if (!any) return false;
     copy_bytes_async(
@@ -525,6 +537,7 @@ void RankProgramImpl::execute_dflash2_commit(std::int32_t batch, std::int32_t wi
     const std::array fields{ops::StateColumnScatter{
         sample, last, resources.states->sample_hidden(main.destination_offsets)}};
     ops::scatter_state_fields(fields, cuda);
+    append_shortlist_device(batch, width);
     const auto update_counts = [&] {
         auto counts = device_tensor(*io.token_counts);
         ops::increment_token_counts_batch(packed_tensor(*io.sampled_ids, {width, batch}),
@@ -613,6 +626,7 @@ void RankProgramImpl::execute_optimistic_dflash2_commit(std::int32_t batch, std:
         const std::array fields{
             ops::StateColumnScatter{sample, last, resources.states->sample_hidden(dest_offsets)}};
         ops::scatter_state_fields(fields, cuda);
+        append_shortlist_device(batch, width);
     });
 
     append_graph_conditional_if(stream, handles.commit_counts, [this, batch, width] {
