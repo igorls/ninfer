@@ -45,11 +45,10 @@ struct LinearTopKWorkspace {
 
 template <class Allocator>
 LinearTopKWorkspace
-allocate_linear_topk_workspace(Allocator& allocator, std::int32_t head_rows, std::int32_t columns,
-                               std::int32_t rows_per_producer, std::int32_t tile_columns = 0,
-                               std::int32_t block_k = 128) {
-    const std::int32_t producer_groups = common::div_up(head_rows, rows_per_producer);
-    const std::int32_t merge_groups    = common::div_up(producer_groups, kLinearTopKMergeFanIn);
+allocate_linear_topk_workspace_groups(Allocator& allocator, std::int32_t producer_groups,
+                                      std::int32_t columns, std::int32_t rows_per_producer,
+                                      std::int32_t tile_columns = 0, std::int32_t block_k = 128) {
+    const std::int32_t merge_groups = common::div_up(producer_groups, kLinearTopKMergeFanIn);
     const std::int32_t secondary_groups =
         merge_groups > kLinearTopKMergeFanIn ? common::div_up(merge_groups, kLinearTopKMergeFanIn) : 0;
     LinearTopKWorkspace out;
@@ -67,6 +66,15 @@ allocate_linear_topk_workspace(Allocator& allocator, std::int32_t head_rows, std
     out.columns           = columns;
     out.rows_per_producer = rows_per_producer;
     return out;
+}
+
+template <class Allocator>
+LinearTopKWorkspace
+allocate_linear_topk_workspace(Allocator& allocator, std::int32_t head_rows, std::int32_t columns,
+                               std::int32_t rows_per_producer, std::int32_t tile_columns = 0,
+                               std::int32_t block_k = 128) {
+    return allocate_linear_topk_workspace_groups(allocator, common::div_up(head_rows, rows_per_producer),
+                                                 columns, rows_per_producer, tile_columns, block_k);
 }
 
 } // namespace ninfer::ops::detail

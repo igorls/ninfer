@@ -19,6 +19,7 @@ struct ExecutionShape {
     LinearStateDType linear_state_dtype   = LinearStateDType::Float32;
     std::uint32_t lookup_min_match        = 0;
     SpeculativeBackend speculative_backend = SpeculativeBackend::None;
+    bool dflash2_shortlist                = false;
 
     [[nodiscard]] std::vector<std::uint32_t> mtp_verify_widths() const {
         if (speculative_backend == SpeculativeBackend::Mtp && lookup_min_match &&
