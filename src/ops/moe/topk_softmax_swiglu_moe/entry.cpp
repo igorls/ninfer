@@ -1,7 +1,11 @@
 #include "core/nvtx.h"
+#include "core/platform.h"
 #include "core/transfer.h"
 #include "ninfer/ops/moe.h"
 #include "ops/moe/kernels/cuda/block_scaled/workspace.h"
+#if NINFER_TARGET_RTX5090
+#    include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_engine.h"
+#endif
 #include "ops/moe/kernels/cuda/groupwise_int/workspace.h"
 #include "ops/moe/operands.h"
 #include "ops/moe/topk_softmax_swiglu_moe/dispatch.h"
@@ -21,6 +25,9 @@ struct CallStorage {
     routing::RouteStorage route;
     integer::ExpertStorage experts;
     block_scaled::Storage block_scaled;
+#if NINFER_TARGET_RTX5090
+    kernel::nvfp4_h2048::Storage h2048;
+#endif
 };
 
 template <class Arena>
@@ -35,6 +42,12 @@ CallStorage allocate(Arena& arena, const impl::Plan& plan, int tokens, const Moe
         // Router scratch remains live during PDL overlap with expert activations.
         out.route = routing::allocate_route(arena, plan.router, tokens, p.experts);
     }
+#if NINFER_TARGET_RTX5090
+    if (plan.implementation == kernel::ExpertImplementation::Nvfp4H2048) {
+        out.h2048 = kernel::nvfp4_h2048::allocate(arena, p.ffn, &profile.shared, tokens, subset);
+        return out;
+    }
+#endif
     if (plan.implementation == kernel::ExpertImplementation::BlockScaled) {
         out.block_scaled = block_scaled::allocate(arena, plan.block_scaled, tokens, routed,
                                                   profile.shared.intermediate);
@@ -120,6 +133,22 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
                              {storage.routes.ids.data, storage.routes.ids.bytes(), execution.device()},
                              execution);
         };
+#if NINFER_TARGET_RTX5090
+        if (plan.implementation == kernel::ExpertImplementation::Nvfp4H2048) {
+            kernel::nvfp4_h2048::launch_control_shared(
+                input, p.ffn, weights, storage.routes, subset, storage.shared, storage.route.scores,
+                storage.h2048, token_validity, execution);
+            publish_routes();
+            const bool small_batch = subset.kind != ExpertSubsetKind::None &&
+                                     count > kernel::nvfp4_h2048::kDecode &&
+                                     count <= kernel::nvfp4_h2048::kSmallBatch;
+            kernel::nvfp4_h2048::launch(
+                input, p.ffn, weights.routed, storage.routes, subset, &shared, mode, output,
+                storage.h2048, token_validity, execution, selected_ids == nullptr, true,
+                small_batch, small_batch && kernel::nvfp4_h2048::allow_a4(p.ffn));
+            continue;
+        }
+#endif
         if (plan.implementation == kernel::ExpertImplementation::BlockScaled) {
             block_scaled::launch_control_shared(
                 input, weights, storage.routes, subset, storage.shared, storage.route.scores,

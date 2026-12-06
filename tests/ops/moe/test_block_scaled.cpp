@@ -37,11 +37,12 @@ constexpr ReductionCriterion kA16{0.012, 1e-6, 0.008};
 // Same BF16/FP32 routing budget as the integer MoE suite; probabilities have unit scale.
 constexpr ReductionCriterion kRoute{3e-5, 5e-6, 0};
 
-ops::MoeProfile make_profile(const Geometry& g, bool fp8) {
+ops::MoeProfile make_profile(const Geometry& g, bool fp8, bool a16_only = false) {
     const int H = g.hidden, I = g.intermediate;
     const auto type   = fp8 ? QType::FP8_E4M3FN_BLOCK128X128_BF16 : QType::NVFP4;
     const auto layout = fp8 ? QuantLayout::BlockScaleM128K128 : QuantLayout::BlockScaleK16M128x4;
-    const auto policy = fp8 ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::AllowA4;
+    const auto policy = fp8 ? ops::LinearPolicy::AllowA8
+                            : (a16_only ? ops::LinearPolicy::A16Only : ops::LinearPolicy::AllowA4);
     return {{{H, I, type, type, layout, layout, policy, policy}, g.experts, g.top_k},
             {H, I, QType::BF16, QType::BF16, QuantLayout::Contiguous, QuantLayout::Contiguous}};
 }
@@ -204,6 +205,7 @@ std::vector<double> ffn(const Geometry& g, std::span<const float> x, const std::
 struct Fixture {
     const Geometry g;
     const bool fp8;
+    const bool a16_only;
     const std::string name;
     const ops::MoeProfile profile;
     Matrix gu, down;
@@ -218,10 +220,10 @@ struct Fixture {
     std::array<std::vector<std::uint8_t>, 4> single_token_rows;
     std::array<std::vector<std::uint8_t>, 4> wide_rows;
 
-    Fixture(const Geometry& geometry, bool is_fp8)
-        : g(geometry), fp8(is_fp8),
-          name(geometry_name(geometry) + (is_fp8 ? " fp8" : " nvfp4")),
-          profile(make_profile(geometry, is_fp8)),
+    Fixture(const Geometry& geometry, bool is_fp8, bool is_a16_only = false)
+        : g(geometry), fp8(is_fp8), a16_only(is_a16_only),
+          name(geometry_name(geometry) + (is_fp8 ? " fp8" : (is_a16_only ? " nvfp4_a16" : " nvfp4"))),
+          profile(make_profile(geometry, is_fp8, is_a16_only)),
           gu(2 * geometry.intermediate, geometry.hidden, 101, is_fp8, geometry.experts, true),
           down(geometry.hidden, geometry.intermediate, 211, is_fp8, geometry.experts, false),
           control(random_values(std::size_t(geometry.experts + 1) * geometry.hidden, 303, .0004F)),
@@ -269,15 +271,16 @@ struct Fixture {
         weights       = {
             dense(control_d, E + 1, H),
             {{gu.view(), down.view(), std::uint32_t(E), control_d.device()},
-             fp8 ? ops::ExpertActivationCalibration{}
-                       : ops::ExpertActivationCalibration{ops::ActivationCalibrationView::broadcast(
+             (fp8 || a16_only)
+                 ? ops::ExpertActivationCalibration{}
+                 : ops::ExpertActivationCalibration{ops::ActivationCalibrationView::broadcast(
                                                         ops::ActivationScaleOperation::Divide,
                                                         719.7991333F),
                                                     ops::ActivationCalibrationView::broadcast(
                                                         ops::ActivationScaleOperation::Divide,
                                                         313.927002F)}},
             {{dense(shared_gu_d, 2 * I, H)},
-                   {dense(shared_down_d, H, I)}}};
+             {dense(shared_down_d, H, I)}}};
     }
 
     const std::vector<double>& expert(int p, int e, bool flip) {
@@ -364,7 +367,7 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
     for (int replay = 0; replay < replays; ++replay) {
         for (std::size_t row = 0; row < columns.size(); ++row) columns[row] = (row + replay) % 3;
         if (padded) valid.copy_from_host(columns.data(), valid.size());
-        const bool flip = replay == 2;
+        const bool flip = replay == 2 && f.weights.routed.bank.gate_up.offsets != nullptr;
         for (int e = 0; e < E; ++e) {
             mask[e] = replay == 3 ? int(kind == ops::ExpertSubsetKind::MaskZeros)
                                   : int((e + replay) % 3 != 0);
@@ -499,12 +502,12 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
             " padded=" + std::to_string(padded) +
             " routing=" + (routing == Routing::HotMix ? "hotmix" : "spread") +
             " replay=" + std::to_string(replay);
+        const bool a16_route =
+            kind == ops::ExpertSubsetKind::None ||
+            (!f.fp8 && (f.a16_only || (f.g.hidden == 2048 ? tokens == 1 : tokens <= 48))) ||
+            (f.fp8 && tokens <= 2);
         failures += verify_reduction(label, actual, ref,
-                                     kind == ops::ExpertSubsetKind::None ||
-                                             ((!f.fp8 && tokens <= 48) ||
-                                              (f.fp8 && tokens <= 2))
-                                         ? kA16
-                                         : (f.fp8 ? kA8 : kA4));
+                                     a16_route ? kA16 : (f.fp8 ? kA8 : kA4));
         failures +=
             scratch.verify_guards(label + " scratch") + result.verify_guards(label + " output");
         failures += observed.verify_guards(label + " observed routes");
@@ -517,7 +520,7 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
         // Scheduling expert jobs must not make an identical prefill change its output, at the
         // narrow tiles and at the widths a prefill chunk launches.
         // Routed FP32 and complete BF16 outputs use their actual public cast boundary.
-        if (!f.fp8 && (tokens == 129 || tokens >= 2048) &&
+        if (!f.fp8 && (tokens == 24 || tokens == 64 || tokens == 129 || tokens >= 2048) &&
             kind == ops::ExpertSubsetKind::All && mode == ops::MoeEpilogue::Write) {
             const auto expected = from_device<std::uint8_t>(output.data, output.bytes());
             for (int repeat = 0; repeat < 3; ++repeat) {
@@ -530,10 +533,10 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
                                          from_device<std::uint8_t>(output.data, output.bytes()), expected);
             }
         }
-        // A row keeps its single-token arithmetic through the vector limit: batch width selects
-        // a different kernel, and must not change that row's public output.
-        if (!f.fp8 && !padded && complete && shared && kind == ops::ExpertSubsetKind::All &&
-            mode == ops::MoeEpilogue::Write && tokens <= 48) {
+        // A row keeps its single-token arithmetic through the vector limit on H=2560: batch width
+        // selects a different kernel, and must not change that row's public output.
+        if (!f.fp8 && f.g.hidden == 2560 && !padded && complete && shared &&
+            kind == ops::ExpertSubsetKind::All && mode == ops::MoeEpilogue::Write && tokens <= 48) {
             const auto row = from_device<std::uint8_t>(output.data, output.bytes() / tokens);
             auto& single   = f.single_token_rows[replay];
             if (tokens == 1)
@@ -543,8 +546,9 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
         }
         // Above the small-width routes the prefill chunk selects the launch width. Tile widths
         // and grouping follow it; a row's public output must not, or chunking changes scores.
+        const int wide_parity_min = f.g.hidden == 2048 ? 24 : 400;
         if (!f.fp8 && !padded && complete && shared && kind == ops::ExpertSubsetKind::All &&
-            mode == ops::MoeEpilogue::Write && dtype == DType::BF16 && tokens >= 400) {
+            mode == ops::MoeEpilogue::Write && dtype == DType::BF16 && tokens >= wide_parity_min) {
             const auto row = from_device<std::uint8_t>(output.data, output.bytes() / tokens);
             auto& wide     = f.wide_rows[replay];
             if (wide.empty())
@@ -700,6 +704,7 @@ int affine_cases(Fixture& f, CudaExecutionView execution) {
         view.scales          = static_cast<const std::byte*>(scales.data());
         view.code_stride     = cb;
         view.scale_stride    = sb;
+        view.physical_count  = static_cast<std::uint32_t>(E);
         return view;
     };
     auto saved                    = f.weights.routed.bank;
@@ -710,6 +715,48 @@ int affine_cases(Fixture& f, CudaExecutionView execution) {
     for (int m : {1, 129}) {
         failures += run(f, execution, m, ops::ExpertSubsetKind::All, false, false, DType::FP32,
                         ops::MoeEpilogue::Write, false);
+    }
+    if (!f.fp8 && f.g.hidden == 2048) {
+        // Exercise affine bank (TMA Regime 3 + Regime 1/2) across all target batch widths,
+        // including B=1 decode (T=1), MTP verify (T=3,4,8), small batch (T=16), B=8 MTP-2 (T=24),
+        // B=8 DFlash2 (T=64), and prefill TMA tile widths (T=129, 400, 1024).
+        f.wide_rows = {};
+        for (int m : {1, 3, 4, 8, 16, 17, 24, 64, 129, 400, 1024}) {
+            failures += run(f, execution, m, ops::ExpertSubsetKind::All, true, true, DType::BF16,
+                            ops::MoeEpilogue::Write, true);
+        }
+        for (int m : {1, 3, 8, 16, 24, 64}) {
+            failures += run(f, execution, m, ops::ExpertSubsetKind::All, true, true, DType::BF16,
+                            ops::MoeEpilogue::AddResidual, true);
+            failures += run(f, execution, m, ops::ExpertSubsetKind::All, false, false, DType::FP32,
+                            ops::MoeEpilogue::Write, false, false, Routing::HotMix);
+        }
+        for (auto subset : {ops::ExpertSubsetKind::MaskOnes, ops::ExpertSubsetKind::MaskZeros}) {
+            failures += run(f, execution, 8, subset, true, false, DType::BF16,
+                            ops::MoeEpilogue::AddResidual, true);
+            failures += run(f, execution, 24, subset, false, false, DType::FP32,
+                            ops::MoeEpilogue::Write, true);
+        }
+        failures += run(f, execution, 16, ops::ExpertSubsetKind::All, true, true, DType::BF16,
+                        ops::MoeEpilogue::AddResidual, true, true);
+        failures += run(f, execution, 24, ops::ExpertSubsetKind::All, true, true, DType::BF16,
+                        ops::MoeEpilogue::Write, true, true);
+        // Uncalibrated AllowA4 (unit divisor = 1.0, matching existing .33 NVFP4 artifacts).
+        if (!f.a16_only) {
+            auto saved_cal = f.weights.routed.activation_calibration;
+            f.weights.routed.activation_calibration = {
+                ops::ActivationCalibrationView::broadcast(ops::ActivationScaleOperation::Divide,
+                                                          1.0F),
+                ops::ActivationCalibrationView::broadcast(ops::ActivationScaleOperation::Divide,
+                                                          1.0F)};
+            f.wide_rows = {};
+            for (int m : {1, 3, 8, 16, 24, 64}) {
+                failures += run(f, execution, m, ops::ExpertSubsetKind::All, true, true,
+                                DType::BF16, ops::MoeEpilogue::Write, false);
+            }
+            f.weights.routed.activation_calibration = saved_cal;
+        }
+        f.wide_rows = {};
     }
     f.weights.routed.bank = saved;
     return failures;
@@ -773,9 +820,10 @@ int main(int argc, char** argv) {
                     failures += run(fixture, execution, m, ExpertSubsetKind::MaskZeros, false,
                                     false, DType::FP32, MoeEpilogue::Write, true, true);
                 }
-                for (int m : {1,   2,   3,   7,   8,   9,   15,  16,  17,   18,   31,   32,   33,
-                              34,  47,  48,  49,  63,  64,  65,  66,  127, 128,  129,  130,  255,
-                              256, 257, 258, 511, 512, 513, 1024, 3583, 3584, 3585, 4097}) {
+                for (int m : {1,   2,   3,   4,   7,   8,   9,   15,  16,  17,   18,   24,   31,
+                              32,  33,  34,  47,  48,  49,  63,  64,  65,  66,  127, 128,  129,
+                              130, 255, 256, 257, 258, 511, 512, 513, 1024, 3583, 3584, 3585,
+                              4097}) {
                     failures += run(fixture, execution, m, ExpertSubsetKind::All, false, false,
                                     DType::FP32, MoeEpilogue::Write, false);
                 }
@@ -802,11 +850,12 @@ int main(int argc, char** argv) {
                     failures += run(fixture, execution, 2, ExpertSubsetKind::MaskZeros, true,
                                     false, DType::BF16, MoeEpilogue::AddResidual, true);
                 }
-                for (int m : {1, 2, 7, 8, 9, 47, 48, 49, 65, 400, 1024, 2047, 2048, 4096}) {
+                for (int m : {1, 2, 3, 4, 7, 8, 9, 16, 24, 47, 48, 49, 64, 65, 400, 1024, 2047,
+                              2048, 4096}) {
                     failures += run(fixture, execution, m, ExpertSubsetKind::All, true, true,
                                     DType::BF16, MoeEpilogue::Write, true);
                 }
-                for (int m : {1, 8}) {
+                for (int m : {1, 8, 24}) {
                     failures += run(fixture, execution, m, ExpertSubsetKind::All, true, true,
                                     DType::BF16, MoeEpilogue::AddResidual, true);
                 }
@@ -841,6 +890,39 @@ int main(int argc, char** argv) {
             std::cout << (failures ? "FAIL " : "OK ") << name << " block-scaled MoE contracts ("
                       << failures << " failures)\n";
             total_failures += failures;
+            if (!fp8 && geometry.hidden == 2048) {
+                int a16_failures = 0;
+                const std::string a16_name = geometry_name(geometry) + " nvfp4_a16";
+                try {
+                    Fixture a16_fixture(geometry, false, true);
+                    a16_failures += affine_cases(a16_fixture, execution);
+                    using ops::ExpertSubsetKind;
+                    using ops::MoeEpilogue;
+                    for (int m : {1, 3, 4, 8, 16, 17, 24, 64, 129}) {
+                        a16_failures += run(a16_fixture, execution, m, ExpertSubsetKind::All, true,
+                                            true, DType::BF16, MoeEpilogue::Write, true);
+                        a16_failures += run(a16_fixture, execution, m, ExpertSubsetKind::All, false,
+                                            false, DType::FP32, MoeEpilogue::Write, false);
+                    }
+                    for (int m : {1, 3, 8, 16, 24}) {
+                        a16_failures += run(a16_fixture, execution, m, ExpertSubsetKind::All, true,
+                                            true, DType::BF16, MoeEpilogue::AddResidual, true);
+                    }
+                    for (auto subset : {ExpertSubsetKind::None, ExpertSubsetKind::MaskOnes,
+                                        ExpertSubsetKind::MaskZeros}) {
+                        a16_failures += run(a16_fixture, execution, 8, subset, true, false,
+                                            DType::BF16, MoeEpilogue::AddResidual, true);
+                        a16_failures += run(a16_fixture, execution, 24, subset, true, false,
+                                            DType::BF16, MoeEpilogue::Write, true);
+                    }
+                } catch (const std::exception& e) {
+                    std::cerr << a16_name << ": " << e.what() << '\n';
+                    ++a16_failures;
+                }
+                std::cout << (a16_failures ? "FAIL " : "OK ") << a16_name
+                          << " block-scaled MoE contracts (" << a16_failures << " failures)\n";
+                total_failures += a16_failures;
+            }
         }
         cuda_check(cudaStreamDestroy(stream), "destroy stream");
         std::cout << (total_failures ? "FAIL" : "OK") << " block-scaled MoE contracts\n";

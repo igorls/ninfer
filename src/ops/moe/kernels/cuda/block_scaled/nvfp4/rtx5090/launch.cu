@@ -116,18 +116,21 @@ bool launch_vector_shape(const Tensor& x, const CudaSwiGLUExperts& experts,
     launch_chained(chained && programmatic_input, dim3(kIntermediate / 4, x.ne[1] * kTopK),
                    dim3(128), stream, vector_gate<G>, static_cast<const __nv_bfloat16*>(x.data),
                    experts.bank.gate_up, ids, subset.kind, mask, s.vector_activation);
-    if (shared && shared_prepared && x.ne[1] == 1 &&
+    if (shared && shared_prepared &&
         shared->weights.down.weight.qtype == QType::BF16 &&
         shared->weights.down.weight.n == kHidden &&
         shared->weights.down.weight.k == kIntermediate) {
-        with_output(destination, mode, [&](auto output) {
-            launch_chained(chained, dim3(kHidden), dim3((kTopK + 1) * 32), stream,
-                           vector_down_shared_row<G, decltype(output)>, s.vector_activation,
-                           experts.bank.down, ids, coefficients, subset.kind, mask,
-                           static_cast<const float*>(s.shared_activation),
-                           static_cast<const __nv_bfloat16*>(shared->weights.down.weight.qdata),
-                           static_cast<const float*>(shared->coefficients.data), output);
-        });
+        with_output(
+            destination, mode,
+            [&](auto output) {
+                launch_chained(chained, dim3(kHidden, x.ne[1]), dim3((kTopK + 1) * 32), stream,
+                               vector_down_shared_row<G, decltype(output)>, s.vector_activation,
+                               experts.bank.down, ids, coefficients, subset.kind, mask,
+                               static_cast<const float*>(s.shared_activation),
+                               static_cast<const __nv_bfloat16*>(shared->weights.down.weight.qdata),
+                               static_cast<const float*>(shared->coefficients.data), output);
+            },
+            s.token_validity);
         return true;
     }
     const auto down = [&](auto output) {
@@ -136,9 +139,9 @@ bool launch_vector_shape(const Tensor& x, const CudaSwiGLUExperts& experts,
                        experts.bank.down, ids, coefficients, subset.kind, mask, output);
     };
     if (shared) {
-        down(FloatContribution{s.routed_sum});
+        down(FloatContribution{s.routed_sum, s.token_validity});
     } else {
-        with_output(destination, mode, down);
+        with_output(destination, mode, down, s.token_validity);
     }
     return shared == nullptr;
 }

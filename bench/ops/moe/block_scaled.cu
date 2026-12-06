@@ -16,8 +16,9 @@ namespace {
 int H = 2560, I = 640, E = 512, TopK = 10;
 
 struct Options {
-    std::vector<int> tokens{1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
+    std::vector<int> tokens{1, 2, 3, 4, 8, 16, 24, 32, 64, 128, 256, 512, 1024, 2048, 4096};
     std::string format       = "nvfp4";
+    std::string policy       = "allow_a4";
     std::string distribution = "all", operation = "routed", cache = "both";
     int geometry = 2560, warmup = 5, repeat = 30, shared_intermediate = 0;
 };
@@ -28,7 +29,7 @@ Options parse(int argc, char** argv) {
         const std::string key = argv[a];
         if (key == "--help") {
             std::puts(
-                "--format nvfp4|fp8 --geometry 2560|2048 --tokens M[,M...] "
+                "--format nvfp4|fp8 --policy allow_a4|a16 --geometry 2560|2048 --tokens M[,M...] "
                 "--distribution independent|same|mixed|all "
                 "--operation routed|routed-shared|complete|route|shared "
                 "--shared-intermediate 320|640 (geometry 2560) or 512 (geometry 2048) "
@@ -39,6 +40,8 @@ Options parse(int argc, char** argv) {
         const std::string value = argv[a];
         if (key == "--format") {
             o.format = value;
+        } else if (key == "--policy") {
+            o.policy = value;
         } else if (key == "--geometry") {
             o.geometry = std::stoi(value);
         } else if (key == "--tokens") {
@@ -67,7 +70,8 @@ Options parse(int argc, char** argv) {
     }
     if (o.geometry == 2048) { H = 2048, I = 512, E = 256, TopK = 8; }
     if (o.shared_intermediate == 0) { o.shared_intermediate = I; }
-    if ((o.format != "nvfp4" && o.format != "fp8") || o.tokens.empty() ||
+    if ((o.format != "nvfp4" && o.format != "fp8") ||
+        (o.policy != "allow_a4" && o.policy != "a16") || o.tokens.empty() ||
         std::any_of(o.tokens.begin(), o.tokens.end(), [](int x) { return x <= 0; }) ||
         o.warmup < 0 || o.repeat <= 0 ||
         (o.geometry == 2560 ? o.shared_intermediate != 320 && o.shared_intermediate != 640
@@ -138,6 +142,7 @@ struct Bank {
         v.scale_stride        = scale_bytes;
         v.matrix_scales       = static_cast<const float*>(divisors.data());
         v.matrix_scale_stride = fp8 ? 0 : 1;
+        v.physical_count      = static_cast<std::uint32_t>(E);
         return v;
     }
 };
@@ -165,7 +170,7 @@ struct Fixture {
     ops::MoeWeights weights;
     ops::MoeProfile profile;
 
-    explicit Fixture(bool is_fp8, int shared_intermediate)
+    explicit Fixture(bool is_fp8, int shared_intermediate, bool a16_only)
         : gu(2 * I, H, 811, is_fp8), down(H, I, 919, is_fp8), fp8(is_fp8),
           shared_gu(bench::make_bf16(2 * shared_intermediate * H, 991, -.012F, .012F)),
           shared_down(bench::make_bf16(H * shared_intermediate, 1011, -.025F, .025F)) {
@@ -173,7 +178,8 @@ struct Fixture {
         for (int e = 0; e <= E; ++e) { router[std::size_t(e) * H + e] = bench::f32_to_bf16(2); }
         control.copy_from_host(router.data(), control.size());
         const auto activation_calibration =
-            fp8 ? ops::ExpertActivationCalibration{}
+            (fp8 || a16_only)
+                ? ops::ExpertActivationCalibration{}
                 : ops::ExpertActivationCalibration{
                       ops::ActivationCalibrationView::broadcast(
                           ops::ActivationScaleOperation::Divide, 719.7991333F),
@@ -188,7 +194,9 @@ struct Fixture {
         const auto type = fp8 ? QType::FP8_E4M3FN_BLOCK128X128_BF16 : QType::NVFP4;
         const auto layout =
             fp8 ? QuantLayout::BlockScaleM128K128 : QuantLayout::BlockScaleK16M128x4;
-        const auto policy = fp8 ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::AllowA4;
+        const auto policy = fp8 ? ops::LinearPolicy::AllowA8
+                                : (a16_only ? ops::LinearPolicy::A16Only
+                                            : ops::LinearPolicy::AllowA4);
         profile           = {{{H, I, type, type, layout, layout, policy, policy}, E, TopK},
                              ops::swiglu_profile(weights.shared)};
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -351,7 +359,8 @@ int main(int argc, char** argv) {
             measure_shared(options);
             return 0;
         }
-        Fixture fixture(options.format == "fp8", options.shared_intermediate);
+        Fixture fixture(options.format == "fp8", options.shared_intermediate,
+                        options.policy == "a16");
         cudaStream_t stream;
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         const auto execution = bench::device_context().execution_view(stream);
