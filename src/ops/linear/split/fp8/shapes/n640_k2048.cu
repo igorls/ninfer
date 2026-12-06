@@ -16,7 +16,6 @@ using Fp8SplitOutput     = LinearBf16SegmentedOutput<512, 128>;
 using Gemv       = Fp8A16GemvSchedule<4, 4, 16, 4, Fp8CodeCache::Default, 1, 1>;
 using Tma64x128  = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 1>;
 using MidBulk    = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
-using Bulk       = Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1>;
 
 Fp8SplitOutput index_output(std::span<const Tensor> out) {
     return {{static_cast<__nv_bfloat16*>(out[0].data), static_cast<__nv_bfloat16*>(out[1].data)}};
@@ -41,6 +40,7 @@ void a16_mma(const Tensor& x, const Weight& weight, std::span<const Tensor> out,
 template <class Schedule, class Operands>
 void a8_mma(const Operands& operands, const Fp8SplitOutput& output, Fp8A8Workspace workspace,
             cudaStream_t stream) {
+    static_assert(512 % Schedule::kBlockRows == 0 && 128 % Schedule::kBlockRows == 0);
     using S = Fp8ScheduleInstance<Schedule, kInputRows>;
     if constexpr (S::kTmaSwizzle)
         launch_fp8_a8_tma_mma<S>(operands, output, LinearIdentityEpilogue{}, stream,
@@ -77,8 +77,7 @@ void launch_a8(const Tensor& x, const Weight& weight, std::span<const Tensor> ou
     if (x.ne[1] <= 32) return a8_mma<Fp8A8T32R32K128>(operands, output, workspace, stream);
     if (x.ne[1] <= 64) return a8_mma<Fp8A8T64R128K256>(operands, output, workspace, stream);
     if (x.ne[1] <= 128) return a8_mma<Tma64x128>(operands, output, workspace, stream);
-    if (x.ne[1] <= 512) return a8_mma<MidBulk>(operands, output, workspace, stream);
-    a8_mma<Bulk>(operands, output, workspace, stream);
+    a8_mma<MidBulk>(operands, output, workspace, stream);
 }
 
 std::size_t capacity(LinearPolicy policy, std::int32_t first, std::int32_t last) {
