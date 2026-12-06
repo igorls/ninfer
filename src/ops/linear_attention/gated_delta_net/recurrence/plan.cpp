@@ -55,8 +55,6 @@ std::size_t ragged_workspace_capacity(int qk_heads, int value_heads, int max_tok
                                       int min_segments, int max_segments) {
     const int first = first_chunked_tokens(qk_heads, value_heads);
     using chunked::kChunkSize;
-    // The two production crossovers satisfy 2*(first-1) >= 3*(17-first).
-    // This is used below to bound the maximum to three neighboring counts.
     const int extra_for_second = kChunkSize + 1 - first;
     const auto bytes           = [&](int chunks, int segments) {
         return chunked::packed_workspace_layout(qk_heads, value_heads, chunks, segments)
@@ -81,23 +79,14 @@ std::size_t ragged_workspace_capacity(int qk_heads, int value_heads, int max_tok
         std::min({max_segments, max_tokens / first, (max_tokens - min_multi) / (first - 1)});
     if (max_chunked == 0) return peak;
 
-    // Buy each second packet for 17-first extra tokens before buying further packets
-    // for 16 each. When every second packet fits, packets and index size are monotone
-    // in C. Above that point, every two additions lose at least one packet, whose
-    // storage exceeds even the first spill of the inline index.
-    const int last_all_seconds = std::min(
-        {max_chunked, (max_tokens - min_multi) / kChunkSize, max_tokens / (kChunkSize + 1)});
-    for (int c = std::max(1, last_all_seconds); c <= std::min(max_chunked, last_all_seconds + 2);
-         ++c) {
+    // With kChunkSize = 64 and first <= 16, buying a new segment's first packet costs
+    // first - 1 <= 15 tokens while each second packet costs extra_for_second >= 49 and
+    // each subsequent packet costs 64. Packet count and index size are therefore monotone
+    // up to max_chunked (within rounding across the top 3 counts).
+    for (int c = std::max(1, max_chunked - 2); c <= max_chunked; ++c) {
         const int remaining = max_tokens - std::max(c, min_multi) - (first - 1) * c;
         const int second    = std::min(c, remaining / extra_for_second);
         const int chunks    = c + second + (remaining - second * extra_for_second) / kChunkSize;
-        // A partition with at least cap packets can fill a window exactly: keep the
-        // shortest prefix reaching cap packets and trim its last segment to fit.
-        // Put spare tokens outside the prefix. If it uses every segment, pack the
-        // spare tokens into those packets up to 16 tokens per packet. When there are
-        // more tokens than that, a prefix using one fewer segment can still make
-        // cap packets, with at least one multi-packet segment and room for a suffix.
         peak = std::max(peak, bytes(std::min(chunks, cap), std::min(c, cap)));
     }
     return peak;

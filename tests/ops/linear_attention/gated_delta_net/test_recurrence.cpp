@@ -1188,28 +1188,26 @@ int ragged_recurrence(Case c, std::vector<int> lengths, RaggedStateMode mode, bo
 }
 
 int ragged_capacity_enumeration() {
-    constexpr int max_tokens = 37, max_segments = 5;
+    constexpr int max_tokens = 135, max_segments = 5;
     int failures = 0;
     for (const auto [qk, heads] : {std::pair{4, 4}, std::pair{8, 24}}) {
         const auto packet = ops::gated_delta_net_workspace_capacity_bytes(qk, heads, 16, 16);
         const auto count  = [&](int tokens) {
             int packets = 0;
             if (ops::gated_delta_net_workspace_capacity_bytes(qk, heads, tokens, tokens) != 0)
-                for (int start = 0; start < tokens; start += 16) ++packets;
+                for (int start = 0; start < tokens; start += 64) ++packets;
             return packets;
         };
-        const auto partitions = [&](auto&& self, int tokens, int segments, int packets) -> int {
-            if (segments == 1) return packets + count(tokens);
-            int best = 0;
-            for (int length = 1; length <= tokens - segments + 1; ++length)
-                best = std::max(best,
-                                self(self, tokens - length, segments - 1, packets + count(length)));
-            return best;
-        };
         int peaks[max_tokens + 1][max_segments + 1]{};
-        for (int n = 1; n <= max_tokens; ++n)
-            for (int s = 1; s <= std::min(n, max_segments); ++s)
-                peaks[n][s] = partitions(partitions, n, s, 0);
+        for (int n = 1; n <= max_tokens; ++n) {
+            peaks[n][1] = count(n);
+            for (int s = 2; s <= std::min(n, max_segments); ++s) {
+                int best = 0;
+                for (int length = 1; length <= n - s + 1; ++length)
+                    best = std::max(best, peaks[n - length][s - 1] + count(length));
+                peaks[n][s] = best;
+            }
+        }
 
         for (int n = 1; n <= max_tokens; ++n) {
             for (int s = 1; s <= std::min(n, max_segments); ++s) {
@@ -1299,24 +1297,28 @@ int main(int argc, char** argv) {
     add_ragged({"sparse-chunked", 16, 48, 0, false}, {256, 1, 1, 1, 256}, Mode::Permuted, true);
     add_ragged({"boundary-isolation", 4, 4, 0, false}, {17, 17, 15, 17, 1, 17}, Mode::Mixed, false,
                true);
-    add_ragged({"value-padding-isolation", 4, 4, 0, true}, {17, 17}, Mode::InPlace, true, false,
+    add_ragged({"value-padding-isolation", 4, 4, 0, true}, {65, 65}, Mode::InPlace, true, false,
                true);
-    add_ragged({"windowed-capacity", 4, 4, 0, true}, std::vector<int>(33, 17), Mode::Mixed, true,
+    add_ragged({"windowed-capacity", 4, 4, 0, true}, std::vector<int>(33, 65), Mode::Mixed, true,
                false, false, true);
-    add_ragged({"oversize-window", 4, 4, 0, false}, {17, 15, 1201, 17, 1, 17}, Mode::Permuted, true,
+    add_ragged({"oversize-window", 4, 4, 0, false}, {65, 15, 1201, 65, 1, 17}, Mode::Permuted, true,
                true);
-    std::vector<int> overflow(160);
-    for (int s = 0; s < static_cast<int>(overflow.size()); ++s) overflow[s] = s % 2 ? 17 : 1;
+    std::vector<int> overflow(160, 1);
+    for (int s = 0; s < 85; ++s) overflow[s * 2 < 160 ? s * 2 : 2 * (s - 80) + 1] = 16;
     add_ragged({"large-mixed-batch", 4, 4, 0, true}, overflow, Mode::SharedSource, true, false,
                false, !NINFER_TARGET_SPARK);
-    add_ragged({"large-all-chunked-batch", 1, 1, 0, false}, std::vector<int>(65, 17), Mode::InPlace,
+    add_ragged({"large-all-chunked-batch", 1, 1, 0, false}, std::vector<int>(65, 65), Mode::InPlace,
                true, false, false, !NINFER_TARGET_SPARK);
     suite.add("gated_delta_net/ragged/capacity-enumeration", ragged_capacity_enumeration);
     suite.add("gdn/contract", [] {
         int failures               = 0;
         const std::size_t interval = ops::gated_delta_net_workspace_capacity_bytes(16, 48, 15, 17);
         const std::size_t witness  = ops::gated_delta_net_workspace_capacity_bytes(16, 48, 17, 17);
-        if (interval != witness) {
+        const std::size_t chunk_interval =
+            ops::gated_delta_net_workspace_capacity_bytes(16, 48, 63, 65);
+        const std::size_t chunk_witness =
+            ops::gated_delta_net_workspace_capacity_bytes(16, 48, 65, 65);
+        if (interval != witness || chunk_interval != chunk_witness || chunk_witness <= witness) {
             std::cerr << "gated_delta_net interval capacity missed the chunk boundary\n";
             ++failures;
         }
