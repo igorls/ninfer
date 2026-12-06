@@ -11,11 +11,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <numeric>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -342,6 +345,66 @@ public:
         return failures;
     }
 
+    // Applies the first `commit` columns of row 0 as one-token updates from source_slot into
+    // decode_slot, then requires the recurrent state in folded_slot to hold the same FP32 words.
+    // A verified prefix and the same tokens decoded one at a time must continue identically.
+    int matches_one_token_updates(const Inputs& inputs, int source_slot, int folded_slot,
+                                  int decode_slot, int commit) {
+        if (state_dtype_ != DType::FP32) throw std::logic_error("FP32 recurrent state required");
+        auto& context   = cuda_environment().context;
+        const auto cuda = context.execution_view();
+        const auto column = [&](const std::vector<float>& values, int rows, int t) {
+            const auto first = values.begin() + std::size_t(t) * rows;
+            return std::vector<float>(first, first + rows);
+        };
+        DeviceBuffer out_buffer(context.device(),
+                                std::size_t(kDim) * p.heads * sizeof(std::uint16_t));
+        Tensor out(out_buffer.span(), DType::BF16, {kDim, p.heads, 1, 1});
+        for (int t = 0; t < commit; ++t) {
+            const std::vector<std::int64_t> from{offset(t == 0 ? source_slot : decode_slot)};
+            const std::vector<std::int64_t> to{offset(decode_slot)};
+            auto from_buffer = to_device(from);
+            auto to_buffer   = to_device(to);
+            const Tensor sources(from_buffer.span(), DType::I64, {1});
+            const Tensor destinations(to_buffer.span(), DType::I64, {1});
+            auto q_buffer    = to_device(represented_words(column(inputs.q, p.qk_heads * kDim, t)));
+            auto k_buffer    = to_device(represented_words(column(inputs.k, p.qk_heads * kDim, t)));
+            auto gate_buffer = to_device(column(inputs.g, p.heads, t));
+            auto beta_buffer = to_device(column(inputs.beta, p.heads, t));
+            const Tensor q(q_buffer.span(), DType::BF16, {kDim, p.qk_heads, 1, 1});
+            const Tensor k(k_buffer.span(), DType::BF16, {kDim, p.qk_heads, 1, 1});
+            const Tensor g(gate_buffer.span(), DType::FP32, {p.heads, 1, 1});
+            const Tensor beta(beta_buffer.span(), DType::FP32, {p.heads, 1, 1});
+            const auto values = column(inputs.v, p.heads * kDim, t);
+            for (int layer = 0; layer < p.layers; ++layer) {
+                auto v_buffer = to_device(represented_words(values, layer_scale(layer)));
+                const Tensor v(v_buffer.span(), DType::BF16, {kDim, p.heads, 1, 1});
+                ops::gated_delta_net_batch_update(q, k, v, g, beta, float(kScale), true,
+                                                  states.layer_view(layer, sources).recurrent,
+                                                  states.layer_view(layer, destinations).recurrent,
+                                                  {}, out, cuda);
+                cuda_synchronize();
+            }
+        }
+        int failures = 0;
+        for (int layer = 0; layer < p.layers; ++layer) {
+            const auto folded  = states.recurrent_tensor(layer, offset(folded_slot));
+            const auto decoded = states.recurrent_tensor(layer, offset(decode_slot));
+            const auto a       = from_device<std::uint32_t>(folded.data, folded.numel());
+            const auto b       = from_device<std::uint32_t>(decoded.data, decoded.numel());
+            const auto differing =
+                std::inner_product(a.begin(), a.end(), b.begin(), std::size_t{0}, std::plus<>(),
+                                   [](std::uint32_t x, std::uint32_t y) { return x != y; });
+            if (differing) {
+                std::cerr << "fold of " << commit << " columns differs from one-token updates at "
+                          << "layer " << layer << " in " << differing << " of " << a.size()
+                          << " state words\n";
+                ++failures;
+            }
+        }
+        return failures;
+    }
+
 private:
     int validate(const ops::GdnReplayFoldPlan& plan, const GdnReplayRecords& records,
                  const Tensor& sources, const Tensor& destinations, const Tensor& commits,
@@ -544,6 +607,15 @@ int run_case(Geometry p, int width, const std::vector<int>& commits, Execution e
                          validate);
 }
 
+int decode_equivalence(Geometry p, int width, int commit) {
+    constexpr int kSource = 0, kFolded = 1, kDecoded = 2;
+    FoldFixture fixture(p, 3, 1, width);
+    const Inputs inputs(p, width, 1, 4513U + 31U * width + commit);
+    int failures = fixture.round(inputs, {kSource}, {kFolded}, {commit}, Execution::Host);
+    failures += fixture.matches_one_token_updates(inputs, kSource, kFolded, kDecoded, commit);
+    return failures;
+}
+
 int cancellation(DType state_dtype = DType::FP32) {
     FoldFixture fixture(k36x24, 1, 1, 2, 0x1p20f, state_dtype);
     Inputs inputs(k36x24, 2, 1, 729U);
@@ -624,6 +696,16 @@ int main(int argc, char** argv) {
                   },
                   {{"suite", "concurrency"}});
     }
+    // Width 2 is a verify with one draft; 8 and 16 cover deeper drafts and partial acceptance.
+    for (const auto [w, m] :
+         {std::pair{2, 1}, {2, 2}, {8, 1}, {8, 3}, {8, 8}, {16, 9}, {16, 16}}) {
+        const int width = w, commit = m;
+        suite.add("gdn_fold/decode_equivalence/36x24/w" + std::to_string(width) + "_m" +
+                      std::to_string(commit),
+                  [=] { return decode_equivalence(k36x24, width, commit); });
+    }
+    suite.add("gdn_fold/decode_equivalence/48x48/w4_m3",
+              [] { return decode_equivalence(k48x48, 4, 3); });
     suite.add("gdn_fold/cancellation", [] { return cancellation(); });
     suite.add("gdn_fold/decay_product_overflow", [] { return extreme_decay(50.f, 0.f); });
     suite.add("gdn_fold/decay_product_underflow", [] { return extreme_decay(-50.f, 0x1p126f); });
