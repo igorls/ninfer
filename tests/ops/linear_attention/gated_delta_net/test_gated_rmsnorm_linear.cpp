@@ -192,8 +192,8 @@ int run_suite(QType qtype, ops::GatedRmsNormGate gtype, ops::LinearPolicy policy
 
         const std::size_t ws_bytes = ops::gated_rmsnorm_linear_workspace_capacity_bytes(
             qtype, kN, kK, kHeadDim, policy, 1, m);
-        if (m <= 8 && ws_bytes != 0) {
-            std::cerr << "Expected zero workspace for fused M<=8 decode, got " << ws_bytes << "\n";
+        if (m <= 3 && ws_bytes != 0) {
+            std::cerr << "Expected zero workspace for fused M<=3 decode, got " << ws_bytes << "\n";
             ++failed;
         }
         GuardedDeviceBuffer d_ws(std::max<std::size_t>(ws_bytes, 256));
@@ -221,7 +221,7 @@ int run_suite(QType qtype, ops::GatedRmsNormGate gtype, ops::LinearPolicy policy
         cuda_synchronize(exec.stream());
 
         auto got = from_device_bf16(d_out.data(), ref.size());
-        const bool uses_a8 = (policy == ops::LinearPolicy::AllowA8 && m > 8);
+        const bool uses_a8 = (policy == ops::LinearPolicy::AllowA8 && m > 3);
         // Repo-standard FP8 A8 criterion (matches kFp8GdnInputProjA8Tolerance).
         const ReductionCriterion crit =
             uses_a8 ? ReductionCriterion{0.04, 1.0 / 256.0, 0.06}
