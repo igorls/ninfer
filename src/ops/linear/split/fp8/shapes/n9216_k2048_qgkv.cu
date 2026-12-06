@@ -13,6 +13,8 @@ using Scale = float;
 using Fp8SplitOutput = LinearBf16SegmentedOutput<4096, 4096, 512, 512>;
 
 using Gemv       = Fp8A16GemvSchedule<4, 4, 16, 4, Fp8CodeCache::Default, 1, 1>;
+using T64R32     = Fp8A8MmaSchedule<64, 32, 128, 2, 2, 3, 2, Cache::cg, Cache::cg,
+                                    Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
 using Tma64x128  = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 1>;
 using Tma192x128 = Fp8A8TmaMmaSchedule<192, 128, 128, 3, 4, 2, 1>;
 using MidBulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
@@ -93,7 +95,7 @@ void launch_a8(const Tensor& x, const Weight& weight, std::span<const Tensor> ou
             launch_fp8_a8_mma<S>(operands, output, LinearIdentityEpilogue{}, stream);
     };
     if (x.ne[1] <= 32) return launch.template operator()<Fp8A8T32R32K128>();
-    if (x.ne[1] <= 64) return launch.template operator()<Fp8A8T64R128K256>();
+    if (x.ne[1] <= 64) return launch.template operator()<T64R32>();
     if (x.ne[1] <= 128) return launch.template operator()<Tma64x128>();
     if (x.ne[1] <= 192) return launch.template operator()<Tma192x128>();
     if (x.ne[1] > 384 && x.ne[1] <= 512) return launch.template operator()<MidBulk>();
