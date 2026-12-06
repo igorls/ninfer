@@ -6,6 +6,7 @@
 #include "ninfer/ops/indexing.h"
 
 #include "ninfer/ops/linear_indexed_gather.h"
+#include "ninfer/ops/linear_topk.h"
 #include "models/qwen4_exp/shortlist.h"
 #include "models/qwen4_exp/program/graph_kernels.h"
 
@@ -198,20 +199,30 @@ void RankProgramImpl::draft_forward(std::uint32_t step, std::int32_t batch, std:
         constexpr int kRows = shortlist::rows;
         auto scope          = resources.workspace.scope();
         auto gathered       = resources.workspace.alloc(DType::FP32, {kRows, batch});
-        auto top_ids        = resources.workspace.alloc(DType::I32, {16, batch});
-        auto top_scores     = resources.workspace.alloc(DType::FP32, {16, batch});
         auto candidate_ids  = device_tensor(*buffers.shortlist_ids).slice(1, 0, batch);
         ops::linear_indexed_gather(sample, parameters.mtp->head.weight, candidate_ids, gathered,
                                    resources.workspace, cuda);
-        ops::linear_indexed_gather_topk(gathered, candidate_ids, top_ids, top_scores,
-                                        resources.workspace, cuda);
         auto valid = device_tensor(frame.draft_steps[step].valid_columns).slice(0, 0, batch);
-        ops::linear_indexed_gather_confidence(gathered, candidate_ids, top_ids, top_scores, &valid,
-                                              ids, confidences, cuda);
+        ops::linear_indexed_gather_greedy(gathered, candidate_ids, &valid, ids, confidences, cuda);
         if (route_trace) route_trace->download_proposal(step, batch, cuda.stream());
         return;
     }
     const bool indexed_proposal = parameters.mtp->proposal_token_ids.has_value();
+    if (!indexed_proposal && !parallel &&
+        parameters.mtp->head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+        parameters.mtp->head.weight.n == 248320 && parameters.mtp->head.weight.k == 2048 &&
+        parameters.profile->public_tokens == 248077) {
+        auto scope      = resources.workspace.scope();
+        auto top_ids    = resources.workspace.alloc(DType::I32, {16, batch});
+        auto top_scores = resources.workspace.alloc(DType::FP32, {16, batch});
+        ops::linear_topk(sample, parameters.mtp->head.weight,
+                         static_cast<std::int32_t>(parameters.profile->public_tokens), top_ids,
+                         top_scores, resources.workspace, cuda);
+        auto valid = device_tensor(frame.draft_steps[step].valid_columns).slice(0, 0, batch);
+        ops::linear_indexed_gather_greedy(top_scores, top_ids, &valid, ids, confidences, cuda);
+        if (route_trace) route_trace->download_proposal(step, batch, cuda.stream());
+        return;
+    }
     const auto logit_rows =
         dimension(indexed_proposal ? parameters.mtp->proposal_rows
                                    : parameters.profile->local.vocabulary);

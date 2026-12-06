@@ -839,7 +839,7 @@ def qwen4_35b_a3b_pro6000_turbo_nvfp4(model, recipe, sources):
         if not name.endswith("/attention/query"):
             continue
         root = name.removesuffix("query")
-        if root.startswith("text/"):
+        if root.startswith(("text/", "mtp/")):
             # Pack QSA (query, output_gate, key, value) and FP8 (index_query, index_key).
             for roles in (
                 ("query", "output_gate", "key", "value"),

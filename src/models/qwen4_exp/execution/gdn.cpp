@@ -4,8 +4,8 @@
 #include "ninfer/ops/gdn_control.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/gated_delta_net.h"
+#include "ninfer/ops/gated_rmsnorm_linear.h"
 #include "ninfer/ops/linear_split.h"
-#include "ninfer/ops/rmsnorm.h"
 
 #include <cmath>
 
@@ -97,10 +97,9 @@ void gdn(const Tensor& input, const GdnConfig& c, const GdnParameters& p, const 
             q, k, v, b.g.view({vh, 1, batch.batch}), b.beta.view({vh, 1, batch.batch}), scale, true,
             before.recurrent, after.recurrent, batch.valid_columns, recurrent, cuda);
     }
-    auto normalized = b.normalized.view({vd, vh, m});
-    ops::sigmoid_gated_rmsnorm(b.recurrent.view({vd, vh, m}), p.norm, b.z.view({vd, vh, m}),
-                               epsilon, normalized, cuda);
-    ops::linear(b.normalized, p.output.weight, output, p.output.policy, arena, cuda);
+    ops::gated_rmsnorm_linear(b.recurrent.view({vd, vh, m}), p.norm, b.z.view({vd, vh, m}),
+                              epsilon, ops::GatedRmsNormGate::Sigmoid, p.output.weight, output,
+                              p.output.policy, arena, cuda);
 }
 
 } // namespace ninfer::models::qwen4_exp::execution

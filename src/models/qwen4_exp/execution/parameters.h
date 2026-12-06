@@ -8,16 +8,18 @@
 #include "ninfer/ops/ple.h"
 
 namespace ninfer::models::qwen4_exp::execution {
-using LinearParameters = ops::SingleProjectionWeight;
+using LinearParameters  = ops::SingleProjectionWeight;
+using HcMixWeights      = std::variant<ops::HcBf16MixWeights, ops::HcFp8MixWeights>;
+using HcFinalMixWeights = std::variant<ops::HcBf16FinalMixWeights, ops::HcFp8FinalMixWeights>;
 
 struct HcParameters {
     Tensor norm;
-    ops::HcBf16MixWeights mix;
+    HcMixWeights mix;
 };
 
 struct FinalHcParameters {
     Tensor norm;
-    ops::HcBf16FinalMixWeights mix;
+    HcFinalMixWeights mix;
 };
 
 struct GdnParameters {
@@ -44,7 +46,7 @@ struct QsaHistoryParameters {
 };
 
 struct MtpHistoryParameters {
-    ops::HcBf16FinalMixWeights mix;
+    HcFinalMixWeights mix;
     QsaHistoryParameters attention;
 };
 

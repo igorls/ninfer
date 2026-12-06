@@ -25,7 +25,7 @@ struct WorkspacePlan {
 
 namespace ninfer::models::qwen4_exp::execution::workspace {
 struct Roots {
-    Tensor residual, normalized, input, output, injection;
+    Tensor residual, normalized, input, output, injection, next_injection;
     Tensor exchange_input, exchange_output;
 };
 
@@ -40,6 +40,7 @@ Roots roots(Arena& a, const TextConfig& c, std::int32_t m, std::int32_t padded =
             normalized,
             input.slice(1, 0, m),
             output.slice(1, 0, m),
+            a.alloc(DType::FP32, {streams, m}),
             a.alloc(DType::FP32, {streams, m}),
             input,
             output};
@@ -58,7 +59,7 @@ HistoryRoots history_roots(Arena& a, const TextConfig& c, std::int32_t m,
 }
 
 struct GdnBuffers {
-    Tensor qkv, z, query, key, value, g, beta, recurrent, normalized;
+    Tensor qkv, z, query, key, value, g, beta, recurrent;
 };
 
 template <class Arena>
@@ -73,7 +74,6 @@ GdnBuffers gdn(Arena& a, const GdnConfig& c, std::int32_t m, bool prefill) {
             a.alloc(DType::BF16, {v, vh, m}),
             a.alloc(DType::FP32, {vh, m}),
             a.alloc(DType::FP32, {vh, m}),
-            a.alloc(DType::BF16, {value, m}),
             a.alloc(DType::BF16, {value, m})};
 }
 
@@ -123,12 +123,12 @@ struct PleBuffers {
 };
 
 template <class Arena>
-PleBuffers ple(Arena& a, const TextConfig& c, std::int32_t m, bool prefill) {
+PleBuffers ple(Arena& a, const TextConfig& c, std::int32_t m, bool packed_buffers) {
     const auto h = dimension(c.hidden), streams = dimension(c.hc.streams);
     const auto channels = dimension(c.residual_width());
     return {a.alloc(DType::BF16, {dimension(c.residual_width() + c.hidden), m}),
-            a.alloc(DType::BF16, {h, streams, m}),
-            prefill ? a.alloc(DType::BF16, {channels, m}) : Tensor{}};
+            packed_buffers ? a.alloc(DType::BF16, {h, streams, m}) : Tensor{},
+            packed_buffers ? a.alloc(DType::BF16, {channels, m}) : Tensor{}};
 }
 
 struct ScoreBuffers {

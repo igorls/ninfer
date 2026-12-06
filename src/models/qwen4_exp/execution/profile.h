@@ -46,21 +46,24 @@ struct MoeProfile {
     ops::ExpertSubsetKind subset = ops::ExpertSubsetKind::All;
 };
 
+using HcMixProfile      = std::variant<ops::HcBf16MixProfile, ops::HcFp8MixProfile>;
+using HcFinalMixProfile = std::variant<ops::HcBf16FinalMixProfile, ops::HcFp8FinalMixProfile>;
+
 struct BlockProfile {
-    ops::HcBf16MixProfile attention_hc, moe_hc;
+    HcMixProfile attention_hc, moe_hc;
     std::variant<GdnProfile, QsaProfile> mixer;
     MoeProfile moe;
 };
 
 struct TextProfile {
     std::vector<BlockProfile> layers;
-    ops::HcBf16FinalMixProfile final_hc;
+    HcFinalMixProfile final_hc;
     ops::ProjectionProfile ple;
     ops::LinearProfile head;
 };
 
 struct MtpHistoryProfile {
-    ops::HcBf16FinalMixProfile mix;
+    HcFinalMixProfile mix;
     std::variant<ops::LinearProfile, PackedQsaProjectionProfile> input;
     std::array<std::int32_t, 3> output_rows;
 };
@@ -68,7 +71,7 @@ struct MtpHistoryProfile {
 struct MtpProfile {
     ops::LinearProfile fc_embedding, fc_hidden, head;
     BlockProfile layer;
-    ops::HcBf16FinalMixProfile final_hc;
+    HcFinalMixProfile final_hc;
     MtpHistoryProfile history;
     bool runtime_shortlist = false;
 };

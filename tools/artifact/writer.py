@@ -274,10 +274,18 @@ class ArtifactWriter:
                 os.close(self._fds.pop())
             for index in [*range(1, len(self._temporary)), 0]:
                 target = self._destinations[index]
-                os.link(self._temporary[index], target)
+                try:
+                    os.link(self._temporary[index], target)
+                except OSError as exc:
+                    # Windows exFAT volumes do not support hard links (WinError 1).
+                    if getattr(exc, "winerror", None) != 1:
+                        raise
+                    if target.exists():
+                        raise FileExistsError(f"{target}: destination already exists") from exc
+                    os.replace(self._temporary[index], target)
                 self._published.append(target)
             for temporary in self._temporary:
-                temporary.unlink()
+                temporary.unlink(missing_ok=True)
             self._temporary.clear()
             self._finished = True
             return self.directory

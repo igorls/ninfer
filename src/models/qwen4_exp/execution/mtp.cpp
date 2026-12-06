@@ -8,14 +8,14 @@
 
 namespace ninfer::models::qwen4_exp::execution {
 namespace {
-void mtp_stem(const TextConfig& c, const MtpParameters& p, const Tensor& conditioning,
-              const BatchView& batch, std::optional<models::vision::EmbeddingView> visual,
-              const TokenPartition& columns, Tensor& residual, Tensor& normalized,
-              MemoryArena& arena, CudaExecutionView cuda) {
+workspace::MtpStemBuffers mtp_stem_project(const TextConfig& c, const MtpParameters& p,
+                                           const Tensor& conditioning, const BatchView& batch,
+                                           std::optional<models::vision::EmbeddingView> visual,
+                                           const TokenPartition& columns, Tensor& residual,
+                                           MemoryArena& arena, CudaExecutionView cuda) {
     const auto m = columns.count;
     const auto h = dimension(c.hidden), streams = dimension(c.hc.streams);
-    auto scope = arena.scope();
-    auto b     = workspace::mtp_stem(arena, c, m, columns.columns);
+    auto b       = workspace::mtp_stem(arena, c, m, columns.columns);
     ops::embedding(batch.ids.view({columns.columns}), p.embedding, b.embedding, cuda);
     if (visual)
         for (const auto& slice : visual->slices)
@@ -35,14 +35,17 @@ void mtp_stem(const TextConfig& c, const MtpParameters& p, const Tensor& conditi
         ops::linear(b.normalized_hidden.view({h, streams * m}), p.fc_hidden.weight, projected,
                     p.fc_hidden.policy, arena, cuda);
     }
-    ops::hc_combine_norm(residual, b.projected_embedding, p.layer.attention_hc.norm, c.norm_epsilon,
-                         residual, normalized, cuda);
+    return b;
 }
 
 void mix(const Tensor& normalized, const HcParameters& p, workspace::Roots& roots,
          MemoryArena& arena, CudaExecutionView cuda) {
     auto scratch = arena.scope();
-    ops::hc_mix(normalized, p.mix, arena, roots.input, roots.injection, cuda);
+    std::visit(
+        [&](const auto& weights) {
+            ops::hc_mix(normalized, weights, arena, roots.input, roots.injection, cuda);
+        },
+        p.mix);
 }
 } // namespace
 
@@ -56,9 +59,22 @@ MtpRun::MtpRun(const TextConfig& config, const QsaConfig& qsa, const MtpParamete
       roots_(workspace::roots(arena, config, batch.tokens * batch.batch)) {}
 
 void MtpRun::stem() {
-    mtp_stem(config_, parameters_, conditioning_, batch_, {},
-             TokenPartition(batch_.tokens * batch_.batch), roots_.residual, roots_.normalized,
-             arena_, cuda_);
+    auto scope = arena_.scope();
+    auto b     = mtp_stem_project(config_, parameters_, conditioning_, batch_, {},
+                                  TokenPartition(batch_.tokens * batch_.batch), roots_.residual,
+                                  arena_, cuda_);
+    if (const auto* fp8 = std::get_if<ops::HcFp8MixWeights>(&parameters_.layer.attention_hc.mix)) {
+        ops::hc_combine_norm_mix(roots_.residual, b.projected_embedding,
+                                 parameters_.layer.attention_hc.norm, config_.norm_epsilon, *fp8,
+                                 arena_, roots_.residual, roots_.input, roots_.injection, cuda_);
+        attention_mixed_ = true;
+    } else {
+        ops::hc_combine_norm(roots_.residual, b.projected_embedding,
+                             parameters_.layer.attention_hc.norm, config_.norm_epsilon,
+                             roots_.residual, roots_.normalized, cuda_);
+        attention_mixed_ = false;
+    }
+    pending_final_combine_ = false;
 }
 
 QsaRun MtpRun::local_qsa() {
@@ -67,13 +83,24 @@ QsaRun MtpRun::local_qsa() {
 }
 
 void MtpRun::mixer(const QsaSubmit& submit) {
-    mix(roots_.normalized, parameters_.layer.attention_hc, roots_, arena_, cuda_);
+    if (!attention_mixed_)
+        mix(roots_.normalized, parameters_.layer.attention_hc, roots_, arena_, cuda_);
+    else
+        attention_mixed_ = false;
     local_qsa().execute(submit);
     if (parallel_) parallel_->sum(roots_.output, cuda_);
-    ops::hc_combine_norm(roots_.residual, roots_.output, roots_.injection,
-                         parameters_.layer.moe_hc.norm, config_.norm_epsilon, roots_.residual,
-                         roots_.normalized, cuda_);
-    mix(roots_.normalized, parameters_.layer.moe_hc, roots_, arena_, cuda_);
+    if (const auto* fp8 = std::get_if<ops::HcFp8MixWeights>(&parameters_.layer.moe_hc.mix)) {
+        auto scratch = arena_.scope();
+        ops::hc_combine_norm_mix(roots_.residual, roots_.output, roots_.injection,
+                                 parameters_.layer.moe_hc.norm, config_.norm_epsilon, *fp8, arena_,
+                                 roots_.residual, roots_.input, roots_.next_injection, cuda_);
+        std::swap(roots_.injection, roots_.next_injection);
+    } else {
+        ops::hc_combine_norm(roots_.residual, roots_.output, roots_.injection,
+                             parameters_.layer.moe_hc.norm, config_.norm_epsilon, roots_.residual,
+                             roots_.normalized, cuda_);
+        mix(roots_.normalized, parameters_.layer.moe_hc, roots_, arena_, cuda_);
+    }
 }
 
 void MtpRun::feed_forward() {
@@ -84,16 +111,35 @@ void MtpRun::feed_forward() {
                      arena_, cuda_, {}, selected_ids_.data ? &selected_ids_ : nullptr);
     }
     if (parallel_) parallel_->sum(roots_.output, cuda_);
-    ops::hc_combine_norm(roots_.residual, roots_.output, roots_.injection,
-                         parameters_.final_hc.norm, config_.norm_epsilon, roots_.residual,
-                         roots_.normalized, cuda_);
+    if (std::holds_alternative<ops::HcFp8FinalMixWeights>(parameters_.final_hc.mix)) {
+        pending_final_combine_ = true;
+    } else {
+        ops::hc_combine_norm(roots_.residual, roots_.output, roots_.injection,
+                             parameters_.final_hc.norm, config_.norm_epsilon, roots_.residual,
+                             roots_.normalized, cuda_);
+        pending_final_combine_ = false;
+    }
 }
 
 void MtpRun::finish(TextOutputs output) {
-    copy_bytes_async({output.conditioning.data, roots_.residual.bytes(), cuda_.device()},
-                     {roots_.residual.data, roots_.residual.bytes(), cuda_.device()}, cuda_);
     auto sample = output.sample.view({dimension(config_.hidden), batch_.tokens * batch_.batch});
-    ops::hc_mix(roots_.normalized, parameters_.final_hc.mix, arena_, sample, cuda_);
+    if (pending_final_combine_) {
+        ops::hc_combine_norm_mix(roots_.residual, roots_.output, roots_.injection,
+                                 parameters_.final_hc.norm, config_.norm_epsilon,
+                                 std::get<ops::HcFp8FinalMixWeights>(parameters_.final_hc.mix),
+                                 arena_, roots_.residual, sample, cuda_);
+        pending_final_combine_ = false;
+        copy_bytes_async({output.conditioning.data, roots_.residual.bytes(), cuda_.device()},
+                         {roots_.residual.data, roots_.residual.bytes(), cuda_.device()}, cuda_);
+    } else {
+        copy_bytes_async({output.conditioning.data, roots_.residual.bytes(), cuda_.device()},
+                         {roots_.residual.data, roots_.residual.bytes(), cuda_.device()}, cuda_);
+        std::visit(
+            [&](const auto& weights) {
+                ops::hc_mix(roots_.normalized, weights, arena_, sample, cuda_);
+            },
+            parameters_.final_hc.mix);
+    }
 }
 
 void mtp_forward(const TextConfig& c, const QsaConfig& qsa_config, const MtpParameters& p,
@@ -120,12 +166,21 @@ void mtp_history(const TextConfig& c, const QsaConfig& qsa_config, const MtpPara
     auto scope = arena.scope();
     auto roots = workspace::history_roots(arena, c, columns.count, columns.padded);
     columns.clear_padding(roots.input, 1, cuda);
-    mtp_stem(c, p, input.conditioning, batch, visual, columns, roots.residual, roots.normalized,
-             arena, cuda);
     {
-        auto scratch = arena.scope();
-        auto local   = columns.local(roots.input, 1);
-        ops::hc_mix(roots.normalized, p.history.mix, arena, local, cuda);
+        auto stem_scope = arena.scope();
+        auto b = mtp_stem_project(c, p, input.conditioning, batch, visual, columns, roots.residual,
+                                  arena, cuda);
+        auto local = columns.local(roots.input, 1);
+        if (const auto* fp8 = std::get_if<ops::HcFp8FinalMixWeights>(&p.history.mix)) {
+            ops::hc_combine_norm_mix(roots.residual, b.projected_embedding,
+                                     p.layer.attention_hc.norm, c.norm_epsilon, *fp8, arena,
+                                     roots.residual, local, cuda);
+        } else {
+            ops::hc_combine_norm(roots.residual, b.projected_embedding, p.layer.attention_hc.norm,
+                                 c.norm_epsilon, roots.residual, roots.normalized, cuda);
+            ops::hc_mix(roots.normalized, std::get<ops::HcBf16FinalMixWeights>(p.history.mix),
+                        arena, local, cuda);
+        }
     }
     if (columns.split()) parallel->gather(columns.exchange(roots.input, 1), roots.input, cuda);
     const auto gathered = roots.input.slice(1, 0, columns.columns);
