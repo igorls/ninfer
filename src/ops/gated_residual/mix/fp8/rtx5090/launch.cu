@@ -22,7 +22,7 @@ template <int WaveCtas>
 using DownWide =
     Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>, WaveCtas, 8, 2>;
 
-using UpThin = Fp8A8MmaSchedule<32, 64, 128, 1, 4, 2, 4, Cache::cg, Cache::cg,
+using UpThin = Fp8A8MmaSchedule<64, 32, 128, 2, 2, 2, 4, Cache::cg, Cache::cg,
                                 Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
 template <int Rank>
 using UpMedium =
@@ -41,7 +41,7 @@ using UpWideRows =
                         Rank>;
 
 int up_token_tile(UpSchedule up) {
-    return up == UpSchedule::Thin ? 32 : up == UpSchedule::WideTokens ? 128 : 64;
+    return up == UpSchedule::WideTokens ? 128 : 64;
 }
 
 Plan plan(LinearPolicy down, LinearPolicy up, int m) {

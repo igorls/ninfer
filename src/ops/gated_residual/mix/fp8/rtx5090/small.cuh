@@ -38,7 +38,7 @@ __global__ __launch_bounds__(SmallDownSchedule<Rank, Columns>::kThreads,
 #pragma unroll
         for (int stage = 0; stage < Stages; ++stage) {
             common::cta_mbarrier_init(full + stage, 1);
-            common::cta_mbarrier_init(empty + stage, S::kConsumerWarps);
+            common::cta_mbarrier_init(empty + stage, S::kConsumerWarps * 32);
         }
         common::cta_mbarrier_fence_init();
     }
@@ -46,6 +46,7 @@ __global__ __launch_bounds__(SmallDownSchedule<Rank, Columns>::kThreads,
     if (threadIdx.x < S::kProducerThreads) {
         if (threadIdx.x == 0) {
             pdl::wait_for_dependencies();
+            pdl::trigger_dependents();
 #pragma unroll
             for (int kt = 0; kt < Steps; ++kt) {
                 const int stage = kt % Stages;
@@ -66,10 +67,10 @@ __global__ __launch_bounds__(SmallDownSchedule<Rank, Columns>::kThreads,
         const int stage = kt % Stages;
         common::cta_mbarrier_wait(full + stage, (kt / Stages) & 1U);
         fp8_mma_compute_stage<S>(x + stage * Columns * K, w + stage * Rows * K, sum, warp, lane);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncwarp();
-        if (lane == 0) common::cta_mbarrier_arrive(empty + stage);
+        common::cta_mbarrier_arrive(empty + stage);
     }
-    if (warp == 0 && lane == 0) pdl::trigger_dependents();
 #pragma unroll
     for (int mt = 0; mt < S::kMmaTokens; ++mt) {
         const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
@@ -313,6 +314,7 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     stage_weight(0, 0);
     stage_weight(1, 1);
     pdl::wait_for_dependencies();
+    if (tid == 0) pdl::trigger_dependents();
     stage_input(0, 0);
     common::cp_commit();
     stage_input(1, 1);

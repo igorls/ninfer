@@ -198,7 +198,7 @@ int run_case(const f::Weights& w, int m, bool unit, bool final_mix, bool in_plac
 
     auto got_out = from_device_bf16(d_out.data(), ref.output.size());
     const ReductionCriterion out_crit =
-        (policy == ops::LinearPolicy::AllowA8 && m > 4)
+        (policy == ops::LinearPolicy::AllowA8 && m > 8)
             ? ReductionCriterion{2.5 / 100.0, 2.5 / 100.0, 6.0 / 100.0}
             : ReductionCriterion{1.0 / 128.0, 1.0 / 128.0, 2.0 / 128.0};
     failed += verify_reduction(tag + " output", got_out, ref.output, out_crit);
@@ -225,7 +225,7 @@ int main() {
         int failed = 0;
         for (int m : {1, 2, 3, 4, 5, 8, 16, 17, 24, 32, 33, 64, 128}) {
             failed += run_case(w2048, m, false, false, true, ops::LinearPolicy::AllowA8,
-                               m == 1 || m == 8 || m == 33);
+                               m == 1 || m == 8 || m == 33 || m == 64);
             if (m == 1 || m == 3 || m == 8 || m == 24 || m == 64) {
                 failed += run_case(w2048, m, true, false, false, ops::LinearPolicy::AllowA8, false);
                 failed += run_case(w2048, m, false, true, true, ops::LinearPolicy::AllowA8, false);
