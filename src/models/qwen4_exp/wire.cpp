@@ -220,6 +220,7 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings& inpu
                 out.u64(v.shortlist_tails.size());
                 for (const auto& tail : v.shortlist_tails) integers(out, tail);
                 integers(out, v.lookup_drafts);
+                out.boolean(v.bypass_neural_proposal);
                 decode_route(out, *v.speculative);
             } else if constexpr (std::is_same_v<T, ContextWork>) {
                 out.u8(3);
@@ -274,7 +275,8 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
         MtpWork v{rows(in, rank), integers<std::uint32_t>(in), shape};
         v.shortlist_tails.resize(in.count(8));
         for (auto& tail : v.shortlist_tails) tail = integers<TokenId>(in);
-        v.lookup_drafts = integers<TokenId>(in);
+        v.lookup_drafts          = integers<TokenId>(in);
+        v.bypass_neural_proposal = in.boolean();
         std::uint64_t positions = v.rows.size();
         for (auto n : v.draft_extents) positions += n;
         v.speculative  = decode_route(in, shape, positions);

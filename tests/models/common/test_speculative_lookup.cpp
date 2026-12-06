@@ -239,6 +239,19 @@ void arbitration() {
     for (int i = 0; i < 60; ++i) mixed.observe_lookup(2 * n, {i % 2 ? 7U : 3U, i % 2 == 0});
     const auto yield = mixed.expected_lookup(2 * n, 7);
     require(yield > 3.5 && yield < 6.0, "mixed evidence produced an implausible yield");
+
+    // Bimodal bursty hits + early misses: realized-mean cap prevents geometric survival
+    // from over-predicting lookup yield against a strong drafter.
+    LookupArbiter bursty(n);
+    for (int i = 0; i < 20; ++i) {
+        bursty.observe_lookup(4 * n, {15, false});
+        bursty.observe_lookup(4 * n, {0, true});
+        bursty.observe_lookup(4 * n, {0, true});
+        bursty.observe_lookup(4 * n, {0, true});
+        bursty.observe_model(7, 4);
+    }
+    require(bursty.expected_lookup(4 * n, 15) <= 4.0 && !bursty.prefer_lookup(4 * n, 15),
+            "realized-mean cap did not rein in bimodal lookup overestimate");
 }
 
 } // namespace

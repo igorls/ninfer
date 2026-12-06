@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -337,6 +338,113 @@ void check_optimistic_commit_conditional_graph(DeviceContext& device) {
     }
 }
 
+void check_dflash2_lookup_bypass_conditional_graph(DeviceContext& device) {
+    constexpr std::int32_t kBatch = 2;
+    constexpr std::int32_t kSteps = 3;
+    constexpr std::int32_t kTopK  = 16;
+
+    const auto cuda   = device.execution_view();
+    const auto stream = cuda.stream();
+
+    DeviceBuffer skip_buf(device.device(), sizeof(std::int32_t));
+    DeviceBuffer lookup_ids_buf(device.device(), kBatch * kSteps * sizeof(TokenId));
+    DeviceBuffer lookup_len_buf(device.device(), kBatch * sizeof(std::int32_t));
+    DeviceBuffer live_buf(device.device(), kBatch * sizeof(std::int32_t));
+    DeviceBuffer cand_ids_buf(device.device(), kBatch * kSteps * kTopK * sizeof(TokenId));
+    DeviceBuffer drafts_buf(device.device(), kBatch * kSteps * sizeof(TokenId));
+    DeviceBuffer prop_q_buf(device.device(), kBatch * kSteps * kTopK * sizeof(float));
+    DeviceBuffer conf_buf(device.device(), kBatch * kSteps * sizeof(float));
+    DeviceBuffer counts_buf(device.device(), 2 * sizeof(std::uint32_t));
+
+    auto* counts = static_cast<std::uint32_t*>(counts_buf.data());
+
+    DecodeGraphDefinition def;
+    def.capture(stream, [&] {
+        const auto run_drafter     = create_graph_conditional_handle(stream, 1);
+        const auto run_lookup_only = create_graph_conditional_handle(stream, 0);
+        q4::detail::launch_prepare_dflash2_proposal_branch(
+            static_cast<const std::int32_t*>(skip_buf.data()), run_drafter, run_lookup_only, cuda);
+        append_graph_conditional_if(stream, run_drafter, [&] { bump<<<1, 1, 0, stream>>>(counts); });
+        append_graph_conditional_if(stream, run_lookup_only, [&] {
+            bump<<<1, 1, 0, stream>>>(counts + 1);
+            q4::detail::launch_dflash2_lookup_bypass(
+                static_cast<const TokenId*>(lookup_ids_buf.data()),
+                static_cast<const std::int32_t*>(lookup_len_buf.data()),
+                static_cast<const std::int32_t*>(live_buf.data()),
+                static_cast<TokenId*>(cand_ids_buf.data()),
+                static_cast<TokenId*>(drafts_buf.data()),
+                static_cast<float*>(prop_q_buf.data()),
+                static_cast<float*>(conf_buf.data()), kSteps, kTopK, kBatch, cuda);
+        });
+    });
+    DecodeGraphExecutable exec;
+    exec.instantiate(def);
+
+    // Case 1: skip_proposal = 0 -> drafter branch runs, lookup bypass skipped.
+    {
+        const std::int32_t skip = 0;
+        CUDA_CHECK(cudaMemsetAsync(counts_buf.data(), 0, counts_buf.size(), stream));
+        CUDA_CHECK(cudaMemcpyAsync(skip_buf.data(), &skip, sizeof(skip), cudaMemcpyHostToDevice,
+                                   stream));
+        exec.launch(stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::array<std::uint32_t, 2> got{};
+        CUDA_CHECK(cudaMemcpy(got.data(), counts_buf.data(), sizeof(got), cudaMemcpyDeviceToHost));
+        require(got == std::array{1u, 0u}, "skip=0 did not run drafter branch exclusively");
+    }
+
+    // Case 2: skip_proposal = 1 -> drafter skipped, lookup bypass populates live row 0 (len=2)
+    // and zeroes inactive row 1 cleanly.
+    {
+        const std::int32_t skip = 1;
+        const std::array<TokenId, kBatch * kSteps> h_lookup{101, 202, 303, 404, 505, 606};
+        const std::array<std::int32_t, kBatch> h_len{2, 3};
+        const std::array<std::int32_t, kBatch> h_live{1, 0};
+        CUDA_CHECK(cudaMemsetAsync(counts_buf.data(), 0, counts_buf.size(), stream));
+        CUDA_CHECK(cudaMemcpyAsync(skip_buf.data(), &skip, sizeof(skip), cudaMemcpyHostToDevice,
+                                   stream));
+        CUDA_CHECK(cudaMemcpyAsync(lookup_ids_buf.data(), h_lookup.data(), sizeof(h_lookup),
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(lookup_len_buf.data(), h_len.data(), sizeof(h_len),
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(live_buf.data(), h_live.data(), sizeof(h_live),
+                                   cudaMemcpyHostToDevice, stream));
+        exec.launch(stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::array<std::uint32_t, 2> got{};
+        std::array<TokenId, kBatch * kSteps> got_drafts{};
+        std::array<TokenId, kBatch * kSteps * kTopK> got_cand{};
+        std::array<float, kBatch * kSteps * kTopK> got_q{};
+        std::array<float, kBatch * kSteps> got_conf{};
+        CUDA_CHECK(cudaMemcpy(got.data(), counts_buf.data(), sizeof(got), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_drafts.data(), drafts_buf.data(), sizeof(got_drafts),
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_cand.data(), cand_ids_buf.data(), sizeof(got_cand),
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_q.data(), prop_q_buf.data(), sizeof(got_q),
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_conf.data(), conf_buf.data(), sizeof(got_conf),
+                              cudaMemcpyDeviceToHost));
+        require(got == std::array{0u, 1u}, "skip=1 did not bypass drafter via cudaGraphCondTypeIf");
+        require(got_drafts == std::array<TokenId, 6>{101, 202, 0, 0, 0, 0},
+                "lookup bypass wrote wrong drafts");
+        require(got_conf == std::array<float, 6>{1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+                "lookup bypass wrote wrong confidences");
+        for (int col = 0; col < 6; ++col) {
+            const bool active = col < 2;
+            const TokenId expected_id = active ? h_lookup[col] : INT_MAX;
+            require(got_cand[col * kTopK + 0] == expected_id &&
+                        got_q[col * kTopK + 0] == (active ? 1.0f : 0.0f),
+                    "lookup bypass wrote wrong rank-0 sparse candidate/probability");
+            for (int k = 1; k < kTopK; ++k) {
+                require(got_cand[col * kTopK + k] == INT_MAX && got_q[col * kTopK + k] == 0.0f,
+                        "lookup bypass left nonzero tail sparse candidate/probability");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -350,6 +458,7 @@ int main() {
         DeviceContext device(0);
         check_device_shortlist_ring(device);
         check_optimistic_commit_conditional_graph(device);
+        check_dflash2_lookup_bypass_conditional_graph(device);
         std::cout << "PASS\n";
         return 0;
     } catch (const std::exception& error) {

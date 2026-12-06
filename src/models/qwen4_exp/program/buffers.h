@@ -40,7 +40,7 @@ struct DFlash2BufferLayout {
     TensorRegion block_ids, block_positions;
     TensorRegion drafts, candidate_ids, proposal_q;
     TensorRegion extents, verify_ids, last_columns;
-    TensorRegion lookup_ids, lookup_lengths;
+    TensorRegion lookup_ids, lookup_lengths, skip_proposal;
 };
 
 struct PackedInputLayout {

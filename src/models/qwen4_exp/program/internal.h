@@ -159,6 +159,7 @@ public:
     void execute_optimistic_mtp_commit(std::int32_t batch, std::int32_t width);
     void stage_dflash2_lookup(const MtpWork&);
     void dflash2_propose(std::int32_t batch, std::int32_t width, ops::ContextBucket bucket);
+    void dflash2_lookup_bypass(std::int32_t batch, std::int32_t width);
     void append_dflash2_prefill_context();
     [[nodiscard]] bool commit_dflash2(const Commit&);
     void execute_dflash2_commit(std::int32_t batch, std::int32_t width, bool count_tokens,

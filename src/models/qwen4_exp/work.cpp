@@ -364,6 +364,12 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                     if (shape.speculative_backend == SpeculativeBackend::Mtp)
                         tokens(operation.lookup_drafts, public_tokens);
                 }
+                if (operation.bypass_neural_proposal &&
+                    (shape.speculative_backend != SpeculativeBackend::DFlash2 ||
+                     operation.lookup_drafts.empty() || !operation.shortlist_tails.empty())) {
+                    throw std::invalid_argument(
+                        "Qwen4Exp DFlash2 lookup bypass requires lookup drafts without shortlist");
+                }
             } else if constexpr (std::is_same_v<T, ScoreWork>) {
                 if (shape.purpose != EnginePurpose::CausalScoring || operation.row.ids.empty() ||
                     operation.row.ids.size() > shape.prefill_chunk ||

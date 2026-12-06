@@ -103,7 +103,7 @@ RankExecutionDescription decode_rank_execution(Decoder& in) {
     if (p.shape.cuda_graph)
         p.decode_routes = std::make_shared<const speculative::DecodeGraphRoutes>(
             *p.batches, p.shape.draft_tokens ? SpeculativeBackend::Mtp : SpeculativeBackend::None,
-            p.shape.draft_tokens, p.shape.mtp_verify_widths());
+            p.shape.draft_tokens, p.shape.speculative_verify_widths());
     p.context = context::decode_directory(in);
     p.vision_max_features = in.u32();
     p.checkpoint_interval = in.u32();
