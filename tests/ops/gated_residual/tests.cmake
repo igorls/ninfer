@@ -26,4 +26,9 @@ if(NINFER_TARGET STREQUAL "rtx5090")
             "${CMAKE_CURRENT_LIST_DIR}/mix/fp8/fixtures.cpp"
             "${CMAKE_CURRENT_LIST_DIR}/mix/fp8/oracle.cpp"
     LIBRARIES ninfer_ops ninfer_op_suite)
+  ninfer_add_op_test(ninfer_hc_combine_mix_fp8_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_combine_mix_fp8.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/mix/fp8/fixtures.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/mix/fp8/oracle.cpp"
+    LIBRARIES ninfer_ops ninfer_op_suite)
 endif()

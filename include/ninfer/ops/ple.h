@@ -2,12 +2,14 @@
 
 #include "ninfer/ops/ragged.h"
 
+#include "core/arena.h"
 #include "core/device.h"
 #include "core/tensor.h"
 #include "core/record_view.h"
 
 #include <array>
 #include <span>
+#include <variant>
 
 namespace ninfer::ops {
 
@@ -155,6 +157,17 @@ struct PleConvRecordReadView {
     Tensor valid_columns; // I32 [B], recorded contiguous prefix u[b] in [0,R].
 };
 
+struct PleConvNormOutput {
+    Tensor weight;     // BF16 [H,C], offset norm weights for next layer.
+    float epsilon = 1e-6F;
+    Tensor normalized; // BF16 [H,C,T,B], contiguous 16-byte aligned.
+};
+
+struct PleConvStateUpdate {
+    PleConvStateView after; // BF16 [D,9] destination history records.
+    Tensor live_rows;       // Empty for dense rows, or Device I32 [B] with 0/1 flags.
+};
+
 /**
  * Gated PLE projection.
  *
@@ -283,5 +296,30 @@ void ple_conv_add_norm(const Tensor& residual, const Tensor& gated_value, const 
 void ple_state_extract(const ConstPleConvStateView& before, const Tensor& record_values,
                        const RaggedSequenceView& ragged, PleConvStateView after,
                        CudaExecutionView execution);
+
+/**
+ * Minimum call-local workspace capacity for ple_gate_conv_add across [1, max_tokens] x [1, max_batch].
+ * Small decode/speculative windows (tokens <= 8 and tokens * batch <= 64) run cluster-fused in
+ * Blackwell DSMEM with zero workspace; larger windows stage gated/record intermediates in workspace.
+ */
+[[nodiscard]] std::size_t ple_gate_conv_add_workspace_capacity_bytes(int features, int max_tokens,
+                                                                     int max_batch,
+                                                                     bool update_history);
+
+/**
+ * Fused ple_gate + ple_conv_add (+ optional next-layer offset RMSNorm + optional state update).
+ *
+ * When destination is PleConvRecordWindowView, writes normalized N records to destination.values
+ * at destination.offsets[b] + t. When destination is PleConvStateUpdate, updates after.history
+ * directly from before.history and the newly computed N columns without exposing records.
+ * On small decode/verify windows (tokens <= 8, tokens * batch <= 64), executes in a single
+ * Blackwell DSMEM cluster kernel with zero global gated_value traffic and zero workspace.
+ */
+void ple_gate_conv_add(const PleProjectionView& projected, const Tensor& residual,
+                       const PleGateParameters& parameters, const Tensor& kernel,
+                       const PleBatchView& batch, const ConstPleConvStateView& before,
+                       const std::variant<PleConvRecordWindowView, PleConvStateUpdate>& destination,
+                       Tensor& updated_residual, const PleConvNormOutput* norm,
+                       MemoryArena& workspace, CudaExecutionView execution);
 
 } // namespace ninfer::ops

@@ -16,12 +16,14 @@ inline bool supported_channels(int channels) noexcept {
     return channels == 2048 * kStreams || channels == 2560 * kStreams;
 }
 
-inline bool pair_aligned(const Tensor& t) {
-    if (reinterpret_cast<std::uintptr_t>(t.data) % 4) return false;
+inline bool vector_aligned(const Tensor& t, std::size_t alignment) {
+    if (reinterpret_cast<std::uintptr_t>(t.data) % alignment) return false;
     for (int d = 1; d < 4; ++d)
-        if (t.ne[d] > 1 && t.nb[d] % 4) return false;
+        if (t.ne[d] > 1 && t.nb[d] % alignment) return false;
     return true;
 }
+
+inline bool pair_aligned(const Tensor& t) { return vector_aligned(t, 4); }
 
 inline bool field_aligned(const ConstStateFieldView& view, std::size_t alignment) {
     return view.field.tensor.region.alignment >= alignment &&
@@ -46,5 +48,11 @@ int validate_extract(const ConstPleConvStateView& before, const PleConvRecordRea
 int validate_extract(const ConstPleConvStateView& before, const Tensor& records,
                      const RaggedSequenceView& ragged, const PleConvStateView& after,
                      CudaExecutionView execution);
+int validate_gate_conv(const PleProjectionView& projected, const Tensor& residual,
+                       const PleGateParameters& parameters, const Tensor& kernel,
+                       const PleBatchView& batch, const ConstPleConvStateView& before,
+                       const PleConvRecordWindowView* records, const PleConvStateUpdate* state,
+                       const Tensor& updated, const PleConvNormOutput* norm,
+                       CudaExecutionView execution);
 
 } // namespace ninfer::ops::detail::ple

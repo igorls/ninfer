@@ -20,6 +20,7 @@ from .methods import (
     u4z8_maxabs,
 )
 from .recipe import AuxiliaryReference
+from .qwen4_calibrate import load_qwen4_expert_divisors
 from .sources.fp8_block import fp8_block_source
 from .sources.modelopt_nvfp4 import ModelOptNvfp4
 from .sources.safetensors import tensor_source
@@ -689,6 +690,261 @@ def qwen4_35b_a3b_rtx5090_nvfp4(model, recipe, sources):
     _qwen4_35b_a3b(model, recipe, experts="nvfp4", ple=U4Z8)
 
 
+def _qwen4_dflash2(model, recipe):
+    """Configure optional DFlash2 companion for Qwen4-35B-A3B with shared FP8 vocabulary."""
+    if "dflash2" not in model.components:
+        return
+    recipe.place("dflash2/*", (2, 3))
+    for name, parameter in model.parameters.items():
+        if not name.startswith("dflash2/"):
+            continue
+        if name in (
+            "dflash2/candidate_selector/predecessor_codebook",
+            "dflash2/candidate_selector/successor_codebook",
+        ):
+            _assign(recipe, name, Q8)
+            continue
+        if not parameter.projection:
+            continue
+        if name in ("dflash2/token_embedding", "dflash2/output_head") or name.endswith(
+            (
+                "/attention/context_key",
+                "/attention/context_value",
+                "/attention_conv/kernel_projection",
+                "/mlp_conv/kernel_projection",
+                "/candidate_selector/hidden_projection",
+            )
+        ):
+            continue
+        _assign(recipe, name, Q8)
+    for role in ("token_embedding", "output_head"):
+        recipe.share("dflash2/" + role, "text/" + role)
+    layers = model.components["dflash2"]["config"]["num_hidden_layers"]
+    for layer in range(layers):
+        prefix = f"dflash2/layers/{layer}/attention/"
+        for role in ("key", "value"):
+            recipe.share(prefix + "context_" + role, prefix + role)
+
+
+def qwen4_35b_a3b_pro6000_turbo_nvfp4(model, recipe, sources):
+    """Qwen4-35B-A3B PRO 6000 Turbo FP8 + Calibrated W4A4 NVFP4 recipe.
+
+    Eliminates BF16 decode bandwidth bottlenecks on 96 GB RTX PRO 6000 (188 SMs):
+      - Calibrated W4A4 NVFP4 routed experts (AllowA4; offline divisors from --source
+        calibration=PATH when supplied, or explicit unit 1.0 fallback when omitted).
+      - Row-scaled FP8 (fp8_e4m3fn_row_bf16) for lm_head, token_embedding, all 81 HC
+        down/up mixers, 40L shared experts (gate/up/down), and MTP dense projections.
+      - Row-scaled FP8 (fp8_e4m3fn_row_fp32) for GDN/QSA mixers including QSA index_q/k.
+      - Precision-critical BF16/FP32 retained for all RMSNorms, HC inject weights,
+        MoE router/shared_score, GDN a/b projections & conv1d/a_log/dt_bias, PLE
+        projections & conv1d, and Vision.
+      - Resident Device Paged NF4 PLE for 96 GB RTX PRO 6000.
+      - Optional MTP and DFlash2 companions sharing the FP8 token_embedding & lm_head.
+    """
+    _require_qwen4(model, moe=True)
+    cfg = model.config
+    num_layers = cfg["num_hidden_layers"]
+    e, h, i = (
+        cfg["num_experts"],
+        cfg["hidden_size"],
+        cfg["moe_intermediate_size"],
+    )
+
+    recipe.provenance.update(
+        mapping="qwen4_pro6000_turbo_v1",
+        stored_scale_mse="g16_fp64_exhaustive_e4m3fn_v1",
+        nvfp4_matrix_divisor="per-expert RN_FP32(2688 / amax), 1 for a zero matrix",
+        q_gate_order="all_query_heads_then_all_gate_heads",
+        convolution_order="tap_channel",
+    )
+
+    recipe.place("text/*", (0,))
+    for component, order in (("vision", (1, 0)), ("mtp", (2, 0))):
+        if component in model.components:
+            recipe.place(component + "/*", order)
+    _qwen4_dflash2(model, recipe)
+
+    # 1. Row-scaled FP8 vocabulary (cuts lm_head DRAM 1,017 MB -> 509 MB).
+    recipe.assign("text/token_embedding", format=FP8, method=fp8_row_maxabs)
+    recipe.assign(
+        "text/output_head",
+        format=FP8,
+        method=fp8_row_maxabs,
+        activation_policy="AllowA8",
+    )
+
+    # 2. Row-scaled FP8 (BF16 row scale) for 81 HC down/up, 40L shared experts, and MTP dense.
+    #    Keep HC inject, MoE router, and MoE shared_score in precision-critical BF16.
+    for name, parameter in model.parameters.items():
+        if not name.startswith(("text/", "mtp/")) or not parameter.projection:
+            continue
+        if name.endswith(("_hc/down", "_hc/up")):
+            recipe.assign(
+                name, format=FP8, method=fp8_row_maxabs, activation_policy="AllowA8"
+            )
+            if name.endswith("_hc/down"):
+                recipe.separate(name)
+        elif name.endswith("_hc/inject"):
+            recipe.separate(name)
+        elif "/moe/shared/" in name:
+            recipe.assign(
+                name, format=FP8, method=fp8_row_maxabs, activation_policy="AllowA8"
+            )
+        elif name.endswith(("/fc_embedding", "/fc_hidden")):
+            recipe.assign(
+                name, format=FP8, method=fp8_row_maxabs, activation_policy="AllowA8"
+            )
+
+    # Pack MoE BF16 (router, shared_score) and FP8 (shared/gate, shared/up) cleanly per layer.
+    moe_prefixes = [f"text/layers/{l}/moe/" for l in range(num_layers)]
+    if "mtp" in model.components:
+        moe_prefixes.append("mtp/layers/0/moe/")
+    for prefix in moe_prefixes:
+        if prefix + "router" in model.parameters and prefix + "shared_score" in model.parameters:
+            recipe.group((prefix + "router", prefix + "shared_score"))
+        if prefix + "shared/gate" in model.parameters and prefix + "shared/up" in model.parameters:
+            recipe.group((prefix + "shared/gate", prefix + "shared/up"))
+
+    # 3. Row-scaled FP8 (FP32 row scale) for GDN & QSA mixers, INCLUDING QSA index_q/k.
+    #    GDN a_projection & b_projection remain precision-critical BF16.
+    mixer_roles = (
+        "/gdn/query",
+        "/gdn/key",
+        "/gdn/value",
+        "/gdn/z",
+        "/gdn/output",
+        "/attention/query",
+        "/attention/output_gate",
+        "/attention/key",
+        "/attention/value",
+        "/attention/index_query",
+        "/attention/index_key",
+        "/attention/output",
+    )
+    mixer_names = [
+        name
+        for name, parameter in model.parameters.items()
+        if name.startswith(("text/layers/", "mtp/layers/"))
+        and parameter.projection
+        and name.endswith(mixer_roles)
+    ]
+    if mixer_names:
+        recipe.assign(
+            mixer_names,
+            format=FP8_FP32,
+            method=fp8_row_maxabs,
+            activation_policy="AllowA8",
+        )
+    for name in mixer_names:
+        if not name.endswith("/attention/query"):
+            continue
+        root = name.removesuffix("query")
+        if root.startswith("text/"):
+            # Pack QSA (query, output_gate, key, value) and FP8 (index_query, index_key).
+            for roles in (
+                ("query", "output_gate", "key", "value"),
+                ("index_query", "index_key"),
+            ):
+                params = [model.parameters[root + part] for part in roles]
+                recipe.parent(
+                    [(p.name, 0, prod(p.shape), p.source) for p in params],
+                    shape=(sum(p.shape[0] for p in params), params[0].shape[1]),
+                    format=FP8_FP32,
+                    method=fp8_row_maxabs,
+                )
+
+    # 4. Batched NVFP4 routed experts (AllowA4) with offline W4A4 activation calibration.
+    cal_path = None
+    if sources is not None:
+        if hasattr(sources, "path") and "calibration" in sources:
+            cal_path = sources.path("calibration")
+        elif isinstance(sources, dict) and "calibration" in sources:
+            cal_path = sources["calibration"]
+
+    has_mtp = "mtp" in model.components
+    text_div_bytes = None
+    mtp_div_bytes = None
+    if cal_path is not None:
+        text_div_bytes, mtp_div_bytes, cal_meta = load_qwen4_expert_divisors(
+            cal_path, num_layers, include_mtp=has_mtp
+        )
+        recipe.auxiliary_tensor(
+            "expert_activation_divisors",
+            AuxiliaryValue("fp32", (num_layers, 2), text_div_bytes),
+        )
+        if mtp_div_bytes is not None:
+            recipe.auxiliary_tensor(
+                "mtp_expert_activation_divisors",
+                AuxiliaryValue("fp32", (1, 2), mtp_div_bytes),
+            )
+        recipe.provenance["expert_activation_calibration"] = cal_meta
+    else:
+        recipe.provenance["expert_activation_calibration"] = "uncalibrated_unit_divisor"
+
+    width = i * h
+    expert_roots = [f"text/layers/{l}/moe/experts/" for l in range(num_layers)]
+    if has_mtp:
+        expert_roots.append("mtp/layers/0/moe/experts/")
+
+    for root in expert_roots:
+        gate_up, down = [], []
+        for expert in range(e):
+            first, last = expert * width, (expert + 1) * width
+            for part in ("gate", "up", "down"):
+                name = root + part
+                source = model.parameters[name].source
+                shape = (h, i) if part == "down" else (i, h)
+                fragment = LogicalSource(
+                    shape,
+                    source.label + f"/expert/{expert}",
+                    lambda a, b, parent=source, origin=first: parent.values(
+                        origin + a, origin + b
+                    ),
+                )
+                (down if part == "down" else gate_up).append((name, first, last, fragment))
+        is_text = root.startswith("text/")
+        layer_idx = int(root.split("/")[2]) if is_text else 0
+        for order_idx, (parts, shape) in enumerate(((gate_up, (e, 2 * i, h)), (down, (e, h, i)))):
+            recipe.parent(
+                parts,
+                shape=shape,
+                format="nvfp4",
+                method=nvfp4_batched_maxabs,
+                layout="batched_block_scale_k16_m128x4_v1",
+                order=(3, layer_idx, order_idx) if is_text else (2, 1, order_idx),
+            )
+        for part in ("gate", "up", "down"):
+            name = root + part
+            role_idx = int(part == "down")
+            if is_text and text_div_bytes is not None:
+                aux = AuxiliaryReference(
+                    "expert_activation_divisors",
+                    2 * layer_idx + role_idx,
+                    2 * layer_idx + role_idx + 1,
+                )
+            elif not is_text and mtp_div_bytes is not None:
+                aux = AuxiliaryReference(
+                    "mtp_expert_activation_divisors", role_idx, role_idx + 1
+                )
+            else:
+                aux = AuxiliaryValue.activation_scale(1.0)
+            for input_name in model.parameters[name].inputs:
+                recipe.use(
+                    name,
+                    input_name,
+                    activation_policy="AllowA4",
+                    auxiliaries={"activation_input_divisor": aux},
+                )
+
+    # 5. Resident Device Paged NF4 PLE for 96 GB RTX PRO 6000.
+    qwen4_allocation(model, recipe, ple=NF4)
+
+    # 6. Share FP8 vocabulary with MTP when present.
+    if has_mtp:
+        recipe.share("mtp/token_embedding", "text/token_embedding")
+        recipe.share("mtp/output_head", "text/output_head")
+
+
 def _glm_dflash2(model, recipe):
     if "dflash2" not in model.components:
         return
@@ -1056,6 +1312,7 @@ RECIPES = {
     "qwen3_8_flash_next_mixed": qwen3_8_flash_next_mixed,
     "qwen4_35b_a3b_pro6000_fp8": qwen4_35b_a3b_pro6000_fp8,
     "qwen4_35b_a3b_pro6000_nvfp4": qwen4_35b_a3b_pro6000_nvfp4,
+    "qwen4_35b_a3b_pro6000_turbo_nvfp4": qwen4_35b_a3b_pro6000_turbo_nvfp4,
     "qwen4_35b_a3b_rtx5090_nvfp4": qwen4_35b_a3b_rtx5090_nvfp4,
     "qwen3_8_27b": qwen3_8_27b,
     "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,

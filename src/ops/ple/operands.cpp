@@ -253,4 +253,89 @@ int validate_extract(const ConstPleConvStateView& before, const Tensor& records,
     return channels;
 }
 
+int validate_gate_conv(const PleProjectionView& projected, const Tensor& residual,
+                       const PleGateParameters& parameters, const Tensor& kernel,
+                       const PleBatchView& batch, const ConstPleConvStateView& before,
+                       const PleConvRecordWindowView* records, const PleConvStateUpdate* state,
+                       const Tensor& updated, const PleConvNormOutput* norm,
+                       CudaExecutionView execution) {
+    const int features = residual.ne[0];
+    require(supported_features(features), "feature width");
+    const int channels = features * kStreams;
+    const int tokens = residual.ne[2], rows = residual.ne[3];
+    validate_batch_extent(rows);
+    require(tokens > 0, "token extent");
+    require((records != nullptr) != (state != nullptr), "gate-conv destination");
+
+    for (const Tensor* t : {&residual, &updated})
+        contiguous(*t, DType::BF16, {features, kStreams, tokens, rows}, 16, "activation",
+                   execution.device());
+    if (updated.data == residual.data)
+        for (int d = 0; d < 4; ++d)
+            require(updated.nb[d] == residual.nb[d], "in-place residual strides");
+    for (const Tensor* t : {&parameters.norm_key, &parameters.norm_query, &parameters.norm_conv})
+        contiguous(*t, DType::BF16, {features, kStreams}, 2, "norm weight", execution.device());
+    require(std::isfinite(parameters.rms_epsilon) && parameters.rms_epsilon > 0, "norm epsilon");
+    contiguous(kernel, DType::BF16, {channels, 4}, 2, "convolution kernel", execution.device());
+    metadata(batch.valid_columns, rows, "valid columns", execution.device());
+    validate_history(before.history, rows, execution.device(), channels);
+
+    auto key = projected.key;
+    require(key.ne[0] == features && key.ne[1] == kStreams && key.ne[2] == tokens &&
+                key.ne[3] == rows && key.nb[1] == features * 2,
+            "key shape/stream stride");
+    key.ne[0] = channels;
+    key.ne[1] = tokens;
+    key.ne[2] = rows;
+    key.ne[3] = 1;
+    key.nb[1] = projected.key.nb[2];
+    key.nb[2] = projected.key.nb[3];
+    const auto keys   = columns(key, tokens, rows, "key", execution.device(), channels);
+    const auto values = columns(projected.value, tokens, rows, "value", execution.device(), features);
+
+    Columns record_cols{};
+    if (records) {
+        metadata(records->offsets, rows, "record offsets", execution.device());
+        record_cols = columns(records->values, records->values.ne[1], rows, "records",
+                              execution.device(), channels);
+    } else {
+        validate_history(state->after.history, rows, execution.device(), channels);
+        if (state->live_rows.data) metadata(state->live_rows, rows, "live rows", execution.device());
+    }
+    if (norm) {
+        contiguous(norm->normalized, DType::BF16, {features, kStreams, tokens, rows}, 16,
+                   "normalized", execution.device());
+        contiguous(norm->weight, DType::BF16, {features, kStreams}, 2, "next norm weight",
+                   execution.device());
+        require(std::isfinite(norm->epsilon) && norm->epsilon > 0, "next norm epsilon");
+    }
+
+    const Tensor* normalized = norm ? &norm->normalized : nullptr;
+    for (const Tensor* output : {&updated, normalized}) {
+        if (!output) continue;
+        const auto out = common::operand::range(output->data, output->bytes(), "PLE");
+        for (const Tensor* input : {&residual, &parameters.norm_key, &parameters.norm_query,
+                                    &parameters.norm_conv, &kernel, &batch.valid_columns,
+                                    &before.history.records.byte_offsets,
+                                    norm ? &norm->weight : nullptr,
+                                    records ? &records->offsets : nullptr,
+                                    (state && state->live_rows.data) ? &state->live_rows : nullptr}) {
+            if (!input || (output == &updated && input == &residual && output->data == input->data))
+                continue;
+            require(!common::operand::overlaps(out, common::operand::range(*input, "PLE")),
+                    "gate-conv output/input overlap");
+        }
+        require(!overlaps_columns(out, keys) && !overlaps_columns(out, values),
+                "gate-conv output/projection overlap");
+        if (records) require(!overlaps_columns(out, record_cols), "gate-conv output/record overlap");
+    }
+    if (normalized) {
+        require(!common::operand::overlaps(
+                    common::operand::range(updated.data, updated.bytes(), "PLE"),
+                    common::operand::range(normalized->data, normalized->bytes(), "PLE")),
+                "gate-conv output overlap");
+    }
+    return features;
+}
+
 } // namespace ninfer::ops::detail::ple

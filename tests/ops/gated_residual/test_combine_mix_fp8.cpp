@@ -1,0 +1,233 @@
+#include "core/decode_graph.h"
+#include "core/platform.h"
+#include "mix/fp8/support.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace ninfer;
+using namespace ninfer::test;
+namespace f = ninfer::test::hc::mix::fp8;
+
+double sigmoid_f64(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+double silu_f64(double x) { return x * sigmoid_f64(x); }
+
+struct FusedRef {
+    std::vector<std::uint16_t> updated_bits;
+    std::vector<double> output;
+    std::vector<double> next_injection;
+};
+
+FusedRef compute_fused_oracle(const f::Weights& w, const std::vector<float>& residual,
+                              const std::vector<float>& block_out,
+                              const std::vector<float>* prev_inj,
+                              const std::vector<float>& norm_weight, float eps, int m) {
+    const int H = w.geometry.H;
+    const int R = w.geometry.R;
+    const int K = 4 * H;
+    FusedRef ref;
+    ref.updated_bits.resize(std::size_t(K) * m);
+    ref.output.resize(std::size_t(H) * m);
+    ref.next_injection.resize(std::size_t(4) * m);
+
+    std::vector<double> z(std::size_t(K) * m);
+    for (int col = 0; col < m; ++col) {
+        for (int s = 0; s < 4; ++s) {
+            const double j = prev_inj ? double((*prev_inj)[col * 4 + s]) : 1.0;
+            double sq_sum  = 0.0;
+            std::vector<double> u_stream(H);
+            for (int d = 0; d < H; ++d) {
+                const std::size_t idx = std::size_t(col) * K + s * H + d;
+                const double exact =
+                    double(residual[idx]) + j * double(block_out[std::size_t(col) * H + d]);
+                const std::uint16_t bf = f32_to_bf16(static_cast<float>(exact));
+                ref.updated_bits[idx]  = bf;
+                const double u         = double(bf16_to_f32(bf));
+                u_stream[d]            = u;
+                sq_sum += u * u;
+            }
+            const double inv = 1.0 / std::sqrt(sq_sum / double(H) + double(eps));
+            for (int d = 0; d < H; ++d) {
+                z[std::size_t(col) * K + s * H + d] =
+                    u_stream[d] * inv * (1.0 + double(norm_weight[s * H + d]));
+            }
+        }
+        std::vector<double> u_low(R, 0.0);
+        for (int r = 0; r < R; ++r) {
+            double dot = 0.0;
+            for (int k = 0; k < K; ++k) dot += double(w.wd[std::size_t(r) * K + k]) * z[std::size_t(col) * K + k];
+            u_low[r] = silu_f64(dot * 0.25);
+        }
+        for (int s = 0; s < 4; ++s) {
+            double dot = 0.0;
+            for (int k = 0; k < K; ++k) {
+                const double iw = double(bf16_to_f32(w.inject.bits[std::size_t(s) * K + k]));
+                dot += iw * z[std::size_t(col) * K + k];
+            }
+            ref.next_injection[col * 4 + s] = 2.0 * sigmoid_f64(dot * 0.25);
+        }
+        for (int d = 0; d < H; ++d) {
+            double acc = 0.0;
+            for (int s = 0; s < 4; ++s) {
+                const int row = s * H + d;
+                double dot    = 0.0;
+                for (int r = 0; r < R; ++r) dot += double(w.wu[std::size_t(row) * R + r]) * u_low[r];
+                acc += sigmoid_f64(dot) * z[std::size_t(col) * K + row];
+            }
+            ref.output[std::size_t(col) * H + d] = acc * 0.25;
+        }
+    }
+    return ref;
+}
+
+int run_case(const f::Weights& w, int m, bool unit, bool final_mix, bool in_place,
+             ops::LinearPolicy policy, bool graph) {
+    auto exec    = cuda_environment().context.execution_view();
+    const int H  = w.geometry.H;
+    const int K  = 4 * H;
+    const float eps = 1e-6F;
+
+    std::vector<float> res(std::size_t(K) * m);
+    std::vector<float> blk(std::size_t(H) * m);
+    std::vector<float> prev_j(std::size_t(4) * m);
+    std::vector<float> nw(K);
+    fill_uniform(res, 101u + m * 7u, -2.0F, 2.0F);
+    fill_uniform(blk, 203u + m * 11u, -1.5F, 1.5F);
+    fill_uniform(prev_j, 307u + m * 13u, 0.05F, 1.95F);
+    fill_uniform(nw, 409u, -0.5F, 0.5F);
+    round_to_bf16(res);
+    round_to_bf16(blk);
+    round_to_bf16(nw);
+
+    const auto ref = compute_fused_oracle(w, res, blk, unit ? nullptr : &prev_j, nw, eps, m);
+
+    auto res_bits = bf16_words(res);
+    auto blk_bits = bf16_words(blk);
+    auto nw_bits  = bf16_words(nw);
+
+    GuardedDeviceBuffer d_res(res_bits.size() * 2);
+    GuardedDeviceBuffer d_blk(blk_bits.size() * 2);
+    GuardedDeviceBuffer d_pj(prev_j.size() * sizeof(float));
+    GuardedDeviceBuffer d_nw(nw_bits.size() * 2);
+    GuardedDeviceBuffer d_upd(res_bits.size() * 2);
+    GuardedDeviceBuffer d_out(std::size_t(H) * m * 2);
+    GuardedDeviceBuffer d_nj(std::size_t(4) * m * sizeof(float));
+
+    d_res.copy_from_host(res_bits.data(), res_bits.size() * 2);
+    d_blk.copy_from_host(blk_bits.data(), blk_bits.size() * 2);
+    d_pj.copy_from_host(prev_j.data(), prev_j.size() * sizeof(float));
+    d_nw.copy_from_host(nw_bits.data(), nw_bits.size() * 2);
+
+    auto bound = w.bound;
+    bound.down.policy = policy;
+    bound.up.policy   = policy;
+    ops::HcFp8FinalMixWeights final_bound{bound.down, bound.up};
+
+    const std::size_t ws_bytes =
+        final_mix ? ops::hc_combine_norm_mix_workspace_capacity_bytes(final_bound, 1, m)
+                  : ops::hc_combine_norm_mix_workspace_capacity_bytes(bound, 1, m);
+    GuardedDeviceBuffer d_ws(std::max<std::size_t>(ws_bytes, 256));
+    MemoryArena arena(d_ws.span());
+
+    Tensor t_res(d_res.data(), exec.device(), DType::BF16, {H, 4, m});
+    Tensor t_blk(d_blk.data(), exec.device(), DType::BF16, {H, m});
+    Tensor t_pj(d_pj.data(), exec.device(), DType::FP32, {4, m});
+    Tensor t_nw(d_nw.data(), exec.device(), DType::BF16, {H, 4});
+    Tensor t_upd(in_place ? d_res.data() : d_upd.data(), exec.device(), DType::BF16, {H, 4, m});
+    Tensor t_out(d_out.data(), exec.device(), DType::BF16, {H, m});
+    Tensor t_nj(d_nj.data(), exec.device(), DType::FP32, {4, m});
+
+    auto invoke = [&] {
+        if (final_mix) {
+            if (unit)
+                ops::hc_combine_norm_mix(t_res, t_blk, t_nw, eps, final_bound, arena, t_upd, t_out,
+                                         exec);
+            else
+                ops::hc_combine_norm_mix(t_res, t_blk, t_pj, t_nw, eps, final_bound, arena, t_upd,
+                                         t_out, exec);
+        } else {
+            if (unit)
+                ops::hc_combine_norm_mix(t_res, t_blk, t_nw, eps, bound, arena, t_upd, t_out, t_nj,
+                                         exec);
+            else
+                ops::hc_combine_norm_mix(t_res, t_blk, t_pj, t_nw, eps, bound, arena, t_upd, t_out,
+                                         t_nj, exec);
+        }
+    };
+
+    if (graph) {
+        DecodeGraphDefinition def;
+        DecodeGraphExecutable g;
+        def.capture(exec.stream(), invoke);
+        g.instantiate(def);
+        g.launch(exec.stream());
+    } else {
+        invoke();
+    }
+    cuda_synchronize(exec.stream());
+
+    int failed = 0;
+    const std::string tag = "hc_combine_norm_mix FP8 H=" + std::to_string(H) +
+                            " M=" + std::to_string(m) + (unit ? " unit" : " inj") +
+                            (final_mix ? " final" : " block") + (in_place ? " inplace" : " oop") +
+                            (policy == ops::LinearPolicy::AllowA8 ? " A8" : " A16") +
+                            (graph ? " graph" : "");
+
+    auto got_upd = from_device<std::uint16_t>(in_place ? d_res.data() : d_upd.data(),
+                                              ref.updated_bits.size());
+    const std::string upd_label = tag + " updated_residual";
+    failed += verify_exact(upd_label.c_str(), got_upd, ref.updated_bits);
+
+    auto got_out = from_device_bf16(d_out.data(), ref.output.size());
+    const ReductionCriterion out_crit =
+        (policy == ops::LinearPolicy::AllowA8 && m > 4)
+            ? ReductionCriterion{2.5 / 100.0, 2.5 / 100.0, 6.0 / 100.0}
+            : ReductionCriterion{1.0 / 128.0, 1.0 / 128.0, 2.0 / 128.0};
+    failed += verify_reduction(tag + " output", got_out, ref.output, out_crit);
+
+    if (!final_mix) {
+        auto got_nj_f = from_device<float>(d_nj.data(), ref.next_injection.size());
+        std::vector<double> got_nj(got_nj_f.begin(), got_nj_f.end());
+        failed += verify_reduction(tag + " next_injection", got_nj, ref.next_injection,
+                                   ReductionCriterion{1.0 / 128.0, 1.0 / 128.0, 2.0 / 128.0});
+    }
+    failed += d_res.verify_guards("res") + d_blk.verify_guards("blk") + d_upd.verify_guards("upd") +
+              d_out.verify_guards("out") + d_nj.verify_guards("nj") + d_ws.verify_guards("ws");
+    return failed;
+}
+
+} // namespace
+
+int main() {
+#if !NINFER_TARGET_RTX5090
+    return 77;
+#else
+    try {
+        f::Weights w2048(f::Pattern::Dense, f::kH2048);
+        int failed = 0;
+        for (int m : {1, 2, 3, 4, 5, 8, 16, 17, 24, 32, 33, 64, 128}) {
+            failed += run_case(w2048, m, false, false, true, ops::LinearPolicy::AllowA8,
+                               m == 1 || m == 8 || m == 33);
+            if (m == 1 || m == 3 || m == 8 || m == 24 || m == 64) {
+                failed += run_case(w2048, m, true, false, false, ops::LinearPolicy::AllowA8, false);
+                failed += run_case(w2048, m, false, true, true, ops::LinearPolicy::AllowA8, false);
+                failed += run_case(w2048, m, false, false, true, ops::LinearPolicy::A16Only, false);
+            }
+        }
+        if (failed != 0) {
+            std::cerr << "hc_combine_norm_mix FP8 test failed with " << failed << " errors\n";
+            return 1;
+        }
+        std::cout << "hc_combine_norm_mix FP8 H=2048 oracle tests PASSED\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "Unhandled exception: " << e.what() << "\n";
+        return 1;
+    }
+#endif
+}
