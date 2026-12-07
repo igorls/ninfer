@@ -289,17 +289,17 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
                 const float own_q = lane < 16 ? proposal.q.at(row, col)[lane] : 0.0F;
                 const int own_id  = own_q > 0 ? proposal.ids.at(row, col)[lane] : INT_MAX;
                 const float pd    = warp_sum(token == draft ? weight : 0.0F);
-                const float qd    = warp_sum(own_id == draft ? own_q : 0.0F);
+                const float qd    = warp_sum(own_id != INT_MAX && own_id == draft ? own_q : 0.0F);
                 const float u     = sampling_uniform(cfg.seed, position + col + 1,
                                                      kSamplePurposeSpeculativeAccept, 0);
-                reject            = !(pd >= qd || u * qd < pd);
+                reject            = !(pd > 0.0F && qd > 0.0F && (pd >= qd || u * qd < pd));
                 if (reject) {
                     float qt = 0;
 #pragma unroll
                     for (int c = 0; c < 16; ++c) {
                         const int id            = __shfl_sync(0xffffffffU, own_id, c);
                         const float probability = __shfl_sync(0xffffffffU, own_q, c);
-                        if (token == id) qt = probability;
+                        if (id != INT_MAX && token == id) qt = probability;
                     }
                     weight = fmaxf(weight - qt, 0.0F);
                 }
