@@ -38,7 +38,7 @@ __global__ __launch_bounds__(SmallDownSchedule<Rank, Columns>::kThreads,
 #pragma unroll
         for (int stage = 0; stage < Stages; ++stage) {
             common::cta_mbarrier_init(full + stage, 1);
-            common::cta_mbarrier_init(empty + stage, S::kConsumerWarps);
+            common::cta_mbarrier_init(empty + stage, S::kConsumerWarps * 32);
         }
         common::cta_mbarrier_fence_init();
     }
@@ -66,8 +66,12 @@ __global__ __launch_bounds__(SmallDownSchedule<Rank, Columns>::kThreads,
         const int stage = kt % Stages;
         common::cta_mbarrier_wait(full + stage, (kt / Stages) & 1U);
         fp8_mma_compute_stage<S>(x + stage * Columns * K, w + stage * Rows * K, sum, warp, lane);
+        // LDMATRIX reads use the generic proxy; the next TMA write uses the async proxy.
+        // Order every lane's reads across that boundary and have each consumer lane release its
+        // own accesses before the producer can reuse this stage.
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncwarp();
-        if (lane == 0) common::cta_mbarrier_arrive(empty + stage);
+        common::cta_mbarrier_arrive(empty + stage);
     }
     if (warp == 0 && lane == 0) pdl::trigger_dependents();
 #pragma unroll
