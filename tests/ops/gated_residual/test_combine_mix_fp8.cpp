@@ -254,6 +254,86 @@ int run_case(const f::Weights& w, int m, bool unit, bool final_mix, bool in_plac
     return failed;
 }
 
+int verify_width_invariance(const f::Weights& w, bool unit) {
+    auto exec       = cuda_environment().context.execution_view();
+    const int H     = w.geometry.H;
+    const int K     = 4 * H;
+    const float eps = 1e-6F;
+    const int base_m = 140;
+    const int max_m  = 562;
+
+    std::vector<float> res(std::size_t(K) * max_m);
+    std::vector<float> blk(std::size_t(H) * max_m);
+    std::vector<float> prev_j(std::size_t(4) * max_m);
+    std::vector<float> nw(K);
+    fill_uniform(res, 701u, -2.0F, 2.0F);
+    fill_uniform(blk, 809u, -1.5F, 1.5F);
+    fill_uniform(prev_j, 907u, 0.05F, 1.95F);
+    fill_uniform(nw, 409u, -0.5F, 0.5F);
+    round_to_bf16(res);
+    round_to_bf16(blk);
+    round_to_bf16(nw);
+
+    const auto res_bits = bf16_words(res);
+    const auto blk_bits = bf16_words(blk);
+    const auto nw_bits  = bf16_words(nw);
+
+    auto bound        = w.bound;
+    bound.down.policy = ops::LinearPolicy::AllowA8;
+    bound.up.policy   = ops::LinearPolicy::AllowA8;
+
+    auto run_m = [&](int m) {
+        GuardedDeviceBuffer d_res(std::size_t(K) * m * 2);
+        GuardedDeviceBuffer d_blk(std::size_t(H) * m * 2);
+        GuardedDeviceBuffer d_pj(std::size_t(4) * m * sizeof(float));
+        GuardedDeviceBuffer d_nw(nw_bits.size() * 2);
+        GuardedDeviceBuffer d_upd(std::size_t(K) * m * 2);
+        GuardedDeviceBuffer d_out(std::size_t(H) * m * 2);
+        GuardedDeviceBuffer d_nj(std::size_t(4) * m * sizeof(float));
+
+        d_res.copy_from_host(res_bits.data(), std::size_t(K) * m * 2);
+        d_blk.copy_from_host(blk_bits.data(), std::size_t(H) * m * 2);
+        d_pj.copy_from_host(prev_j.data(), std::size_t(4) * m * sizeof(float));
+        d_nw.copy_from_host(nw_bits.data(), nw_bits.size() * 2);
+
+        const std::size_t ws_bytes = ops::hc_combine_norm_mix_workspace_capacity_bytes(bound, 1, m);
+        GuardedDeviceBuffer d_ws(std::max<std::size_t>(ws_bytes, 256));
+        MemoryArena arena(d_ws.span());
+
+        Tensor t_res(d_res.data(), exec.device(), DType::BF16, {H, 4, m});
+        Tensor t_blk(d_blk.data(), exec.device(), DType::BF16, {H, m});
+        Tensor t_pj(d_pj.data(), exec.device(), DType::FP32, {4, m});
+        Tensor t_nw(d_nw.data(), exec.device(), DType::BF16, {H, 4});
+        Tensor t_upd(d_upd.data(), exec.device(), DType::BF16, {H, 4, m});
+        Tensor t_out(d_out.data(), exec.device(), DType::BF16, {H, m});
+        Tensor t_nj(d_nj.data(), exec.device(), DType::FP32, {4, m});
+
+        if (unit)
+            ops::hc_combine_norm_mix(t_res, t_blk, t_nw, eps, bound, arena, t_upd, t_out, t_nj,
+                                     exec);
+        else
+            ops::hc_combine_norm_mix(t_res, t_blk, t_pj, t_nw, eps, bound, arena, t_upd, t_out,
+                                     t_nj, exec);
+        cuda_synchronize(exec.stream());
+
+        return std::tuple{from_device<std::uint16_t>(d_upd.data(), std::size_t(K) * base_m),
+                          from_device<std::uint16_t>(d_out.data(), std::size_t(H) * base_m),
+                          from_device<std::uint32_t>(d_nj.data(), std::size_t(4) * base_m)};
+    };
+
+    const auto [ref_upd, ref_out, ref_nj] = run_m(base_m);
+    int failed                            = 0;
+    for (int m : {280, max_m}) {
+        const auto [got_upd, got_out, got_nj] = run_m(m);
+        const std::string tag = "width_invariance M=" + std::to_string(m) +
+                                (unit ? " unit" : " inj");
+        failed += verify_exact((tag + " updated_residual").c_str(), got_upd, ref_upd);
+        failed += verify_exact((tag + " output").c_str(), got_out, ref_out);
+        failed += verify_exact((tag + " next_injection").c_str(), got_nj, ref_nj);
+    }
+    return failed;
+}
+
 } // namespace
 
 int main() {
@@ -273,6 +353,8 @@ int main() {
                 failed += run_case(w2048, m, false, false, true, ops::LinearPolicy::A16Only, false);
             }
         }
+        failed += verify_width_invariance(w2048, false);
+        failed += verify_width_invariance(w2048, true);
         if (failed != 0) {
             std::cerr << "hc_combine_norm_mix FP8 test failed with " << failed << " errors\n";
             return 1;

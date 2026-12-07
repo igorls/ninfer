@@ -875,75 +875,106 @@ void launch_combine_norm_encode_cluster(const Operands& o, const __nv_bfloat16* 
 
 // Regime C (M > 256, AllowA8) Kernel 1: fuses combine + norm (4 streams) + token FP8 encode
 // + BF16 injection dot product into M CTAs (zero normalized tensor in DRAM!).
+// Uses the exact same contiguous col = tid * 8 vector layout and per-stream reduction tree as
+// combine_norm_encode_cluster_kernel so M <= 256 and M > 256 are bit-identical.
 template <bool Unit, bool Inject, int Threads>
 __global__ __launch_bounds__(Threads) void combine_norm_encode_kernel(
     Operands o, const __nv_bfloat16* __restrict__ inj_weight, std::uint8_t* __restrict__ codes,
     float* __restrict__ scales, float* __restrict__ inv_rms, float* __restrict__ next_inj) {
-    constexpr int kPairsPerStream = kWidth / 2;
-    constexpr int kSlots          = kPairsPerStream / Threads;
-    constexpr int kWarps          = Threads / 32;
-    static_assert(kPairsPerStream % Threads == 0);
+    constexpr int kWarps = Threads / 32;
+    static_assert(Threads == 256 && kWidth == Threads * 8);
 
     const int token = static_cast<int>(blockIdx.x);
     const int tid   = static_cast<int>(threadIdx.x);
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int col   = tid * 8;
 
     __shared__ float warp_red[kWarps];
     __shared__ float warp_inj[kStreams][kWarps];
-    __shared__ float s_inv[kStreams];
+    __shared__ float stream_inj[kStreams][kStreams];
+    __shared__ float s_inv;
     __shared__ float s_scale;
 
-    float2 z_cache[kStreams][kSlots];
+    float2 z_cache[kStreams][4];
     float token_max = 0.0F;
-    float inj_dots[kStreams]{};
+
+    const uint4 bv = common::load_vec<uint4>(
+        static_cast<const __nv_bfloat16*>(o.block) + std::int64_t(token) * kWidth + col);
+    const auto* bp = reinterpret_cast<const __nv_bfloat162*>(&bv);
 
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
         const int row = token * kStreams + s;
         const float j = Unit ? 1.0F : o.injection[row];
-        __nv_bfloat162 updated_vals[kSlots];
+        const uint4 hv = common::load_vec<uint4>(
+            static_cast<const __nv_bfloat16*>(o.input) + std::int64_t(row) * kWidth + col);
+        const auto* hp = reinterpret_cast<const __nv_bfloat162*>(&hv);
+        uint4 uv;
+        auto* up     = reinterpret_cast<__nv_bfloat162*>(&uv);
         float sum_sq = 0.0F;
 #pragma unroll
-        for (int v = 0; v < kSlots; ++v) {
-            const int p = tid + v * Threads;
-            const auto h =
-                static_cast<const __nv_bfloat162*>(o.input)[row * kPairsPerStream + p];
-            const auto b =
-                static_cast<const __nv_bfloat162*>(o.block)[token * kPairsPerStream + p];
-            const auto u = hc::update<Unit ? Form::AddNorm : Form::CombineNorm>(h, b, j);
-            updated_vals[v] = u;
-            static_cast<__nv_bfloat162*>(o.residual)[row * kPairsPerStream + p] = u;
+        for (int i = 0; i < 4; ++i) {
+            const auto u    = hc::update<Unit ? Form::AddNorm : Form::CombineNorm>(hp[i], bp[i], j);
+            up[i]           = u;
             const float2 uf = __bfloat1622float2(u);
             sum_sq          = fmaf(uf.x, uf.x, sum_sq);
             sum_sq          = fmaf(uf.y, uf.y, sum_sq);
         }
+        common::store_vec(
+            static_cast<__nv_bfloat16*>(o.residual) + std::int64_t(row) * kWidth + col, uv);
+
         const float total = common::block_reduce_sum<Threads>(sum_sq, warp_red);
         if (tid == 0) {
             const float inv = rsqrtf(total * (1.0F / float(kWidth)) + o.epsilon);
-            s_inv[s]        = inv;
+            s_inv           = inv;
             inv_rms[row]    = inv;
         }
         __syncthreads();
-        const float inv = s_inv[s];
+        const float inv = s_inv;
 
+        const uint4 gv = common::load_vec<uint4>(
+            static_cast<const __nv_bfloat16*>(o.weight) + std::int64_t(s) * kWidth + col);
+        const auto* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
 #pragma unroll
-        for (int v = 0; v < kSlots; ++v) {
-            const int p     = tid + v * Threads;
-            const float2 uf = __bfloat1622float2(updated_vals[v]);
-            const float2 g  = __bfloat1622float2(
-                static_cast<const __nv_bfloat162*>(o.weight)[s * kPairsPerStream + p]);
-            const float2 z  = make_float2(uf.x * inv * (1.0F + g.x), uf.y * inv * (1.0F + g.y));
-            z_cache[s][v]   = z;
-            token_max       = fmaxf(token_max, fmaxf(fabsf(z.x), fabsf(z.y)));
-            if constexpr (Inject) {
-                const int gp = s * kPairsPerStream + p;
+        for (int i = 0; i < 4; ++i) {
+            const float2 uf = __bfloat1622float2(up[i]);
+            const float2 g  = __bfloat1622float2(gp[i]);
+            const float2 zv = make_float2(uf.x * inv * (1.0F + g.x), uf.y * inv * (1.0F + g.y));
+            z_cache[s][i]   = zv;
+            token_max       = fmaxf(token_max, fmaxf(fabsf(zv.x), fabsf(zv.y)));
+        }
+
+        if constexpr (Inject) {
+            float inj_dots[kStreams]{};
+            const int gcol = s * kWidth + col;
 #pragma unroll
-                for (int is = 0; is < kStreams; ++is) {
-                    const float2 w = __bfloat1622float2(
-                        reinterpret_cast<const __nv_bfloat162*>(inj_weight)[is * (kTotal / 2) + gp]);
-                    inj_dots[is] = fmaf(z.x, w.x, inj_dots[is]);
-                    inj_dots[is] = fmaf(z.y, w.y, inj_dots[is]);
+            for (int is = 0; is < kStreams; ++is) {
+                const uint4 wv =
+                    common::load_vec<uint4>(inj_weight + std::int64_t(is) * kTotal + gcol);
+                const auto* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 w = __bfloat1622float2(wp[i]);
+                    inj_dots[is]   = fmaf(z_cache[s][i].x, w.x, inj_dots[is]);
+                    inj_dots[is]   = fmaf(z_cache[s][i].y, w.y, inj_dots[is]);
                 }
             }
+#pragma unroll
+            for (int is = 0; is < kStreams; ++is) {
+                const float wsum = common::warp_sum(inj_dots[is]);
+                if (lane == 0) warp_inj[is][warp] = wsum;
+            }
+            __syncthreads();
+            if (warp == 0) {
+#pragma unroll
+                for (int is = 0; is < kStreams; ++is) {
+                    const float isum =
+                        common::warp_sum(lane < kWarps ? warp_inj[is][lane] : 0.0F);
+                    if (lane == 0) stream_inj[s][is] = isum;
+                }
+            }
+            __syncthreads();
         }
     }
 
@@ -953,26 +984,36 @@ __global__ __launch_bounds__(Threads) void combine_norm_encode_kernel(
         scales[token] = s_scale;
     }
     if constexpr (Inject) {
+        if (tid < kStreams) {
+            float dot = 0.0F;
 #pragma unroll
-        for (int is = 0; is < kStreams; ++is) {
-            const float dot = common::block_reduce_sum<Threads>(inj_dots[is], warp_inj[is]);
-            if (tid == 0) next_inj[token * kStreams + is] = 2.0F * common::sigmoid(dot * 0.25F);
+            for (int r = 0; r < kStreams; ++r) {
+                dot += stream_inj[r][tid];
+            }
+            next_inj[token * kStreams + tid] = 2.0F * common::sigmoid(dot * 0.25F);
         }
     }
     __syncthreads();
     const float iscale = s_scale > 0.0F ? 1.0F / s_scale : 0.0F;
 
-    auto* out_pairs = reinterpret_cast<std::uint16_t*>(codes + std::int64_t(token) * kTotal);
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
-#pragma unroll
-        for (int v = 0; v < kSlots; ++v) {
-            const int p  = tid + v * Threads;
-            const auto z = z_cache[s][v];
-            out_pairs[s * kPairsPerStream + p] =
-                __nv_cvt_float2_to_fp8x2(make_float2(z.x * iscale, z.y * iscale), __NV_SATFINITE,
-                                         __NV_E4M3);
-        }
+        const std::uint16_t p0 = __nv_cvt_float2_to_fp8x2(
+            make_float2(z_cache[s][0].x * iscale, z_cache[s][0].y * iscale), __NV_SATFINITE,
+            __NV_E4M3);
+        const std::uint16_t p1 = __nv_cvt_float2_to_fp8x2(
+            make_float2(z_cache[s][1].x * iscale, z_cache[s][1].y * iscale), __NV_SATFINITE,
+            __NV_E4M3);
+        const std::uint16_t p2 = __nv_cvt_float2_to_fp8x2(
+            make_float2(z_cache[s][2].x * iscale, z_cache[s][2].y * iscale), __NV_SATFINITE,
+            __NV_E4M3);
+        const std::uint16_t p3 = __nv_cvt_float2_to_fp8x2(
+            make_float2(z_cache[s][3].x * iscale, z_cache[s][3].y * iscale), __NV_SATFINITE,
+            __NV_E4M3);
+        const uint2 packed = make_uint2(
+            static_cast<std::uint32_t>(p0) | (static_cast<std::uint32_t>(p1) << 16),
+            static_cast<std::uint32_t>(p2) | (static_cast<std::uint32_t>(p3) << 16));
+        common::store_vec(codes + std::int64_t(token) * kTotal + s * kWidth + col, packed);
     }
 }
 
