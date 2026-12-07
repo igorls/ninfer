@@ -423,6 +423,54 @@ int main() {
         failures += check(required_started.at("request").at("tool_choice") == "required",
                           "required tool_choice logged as unknown instead of required");
     }
+    failures += check(started.at("request").at("requested_model") == started.at("request").at("model") &&
+                          started.at("request").at("overlays") == Json::array() &&
+                          started.at("request").at("overlays_source") == "stock",
+                      "default Stock request log overlay fields mismatch");
+    {
+        RequestLogContext ov_ctx = context;
+        ov_ctx.requested_model   = "Qwen4-35B-A3B:v04e@0.85+kb_v2";
+        ov_ctx.overlays          = {{"v04e", 0.85F}, {"kb_v2", std::nullopt}};
+        ov_ctx.overlays_explicit = true;
+        const Json ov_start = Json::parse(format_request_start_json("serve-test", 2002, ov_ctx));
+        const Json ov_done  = Json::parse(format_request_done_json("serve-test", 2003, ov_ctx, {}));
+        failures += check(ov_start.at("request").at("requested_model") ==
+                                  "Qwen4-35B-A3B:v04e@0.85+kb_v2" &&
+                              ov_start.at("request").at("overlays").size() == 2 &&
+                              ov_start.at("request").at("overlays").at(0).at("id") == "v04e" &&
+                              std::abs(ov_start.at("request").at("overlays").at(0).at("scale").get<double>() -
+                                       0.85) < 1.0e-5 &&
+                              ov_start.at("request").at("overlays").at(1).at("id") == "kb_v2" &&
+                              ov_start.at("request").at("overlays").at(1).at("scale").is_null() &&
+                              ov_start.at("request").at("overlays_source") == "client" &&
+                              ov_done.at("request").at("overlays") == ov_start.at("request").at("overlays") &&
+                              ov_done.at("request").at("requested_model") ==
+                                  "Qwen4-35B-A3B:v04e@0.85+kb_v2",
+                          "explicit multi-overlay request_start/request_done log fields mismatch");
+        const std::string ov_pretty = render_request_start(ov_ctx).message;
+        failures += check(ov_pretty.find("| overlays v04e@0.85, kb_v2") != std::string::npos,
+                          "operational request_start missing active overlays summary");
+
+        RequestLogContext stock_ctx = context;
+        stock_ctx.requested_model   = "Qwen4-35B-A3B:stock";
+        stock_ctx.overlays.clear();
+        stock_ctx.overlays_explicit = true;
+        const Json stock_start =
+            Json::parse(format_request_start_json("serve-test", 2004, stock_ctx));
+        failures += check(stock_start.at("request").at("requested_model") == "Qwen4-35B-A3B:stock" &&
+                              stock_start.at("request").at("overlays") == Json::array() &&
+                              stock_start.at("request").at("overlays_source") == "client",
+                          "explicit :stock override log fields mismatch");
+
+        RequestLogContext def_ctx = context;
+        def_ctx.overlays          = {{"v04e", std::nullopt}};
+        def_ctx.overlays_explicit = false;
+        const Json def_start =
+            Json::parse(format_request_start_json("serve-test", 2005, def_ctx));
+        failures += check(def_start.at("request").at("overlays").size() == 1 &&
+                              def_start.at("request").at("overlays_source") == "server_default",
+                          "server_default overlay log fields mismatch");
+    }
     failures += check(started.at("request").at("preserve_thinking") == true &&
                           started.at("request").at("preserve_thinking_semantic_change") == true,
                       "resolved preserve-thinking metadata missing");

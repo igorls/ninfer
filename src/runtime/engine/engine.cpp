@@ -566,6 +566,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     const bool capture_features      = options.execution.capture_reasoning_features;
     const bool capture_prompt_hidden = options.execution.capture_prompt_hidden_states;
     const auto hidden_states_layers  = options.execution.hidden_states_layers;
+    const auto requested_overlays    = options.execution.overlays;
     if (capture_features) {
         const PromptSummary& summary = prompt.impl_->summary;
         if (summary.has_media || !summary.reasoning_frontier || *summary.reasoning_frontier == 0 ||
@@ -634,6 +635,16 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     if (capture_prompt_hidden) {
         resolved_options.execution.capture_prompt_hidden_states = true;
         resolved_options.execution.hidden_states_layers         = hidden_states_layers;
+    }
+    if (!requested_overlays.empty()) {
+        auto resolved_ov = std::visit(
+            [&](const auto& instance) {
+                return instance->executor->resolve_overlays(requested_overlays);
+            },
+            impl_->active);
+        resolved_options.execution.overlay_binding   = resolved_ov.binding;
+        resolved_options.execution.overlay_signature = resolved_ov.signature;
+        resolved_options.execution.overlay_lease     = std::move(resolved_ov.lease);
     }
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
 
@@ -831,6 +842,93 @@ Engine::QuiescenceReport Engine::run_at_quiescence(std::function<void()> work) {
     report.work          = outcome.work;
     report.requests_held = outcome.requests_held;
     return report;
+}
+
+PlePatchResult Engine::patch_ple_rows(std::string_view overlay_id,
+                                      std::span<const PleRowPatch> rows,
+                                      bool invalidate_prefix_cache) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [&](auto& core) -> PlePatchResult {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else if constexpr (requires {
+                                     core->patch_ple_rows(overlay_id, rows,
+                                                          invalidate_prefix_cache);
+                                 }) {
+                return core->patch_ple_rows(overlay_id, rows, invalidate_prefix_cache);
+            } else {
+                throw PlePatchUnsupportedError(
+                    "this engine core does not support runtime PLE row patching");
+            }
+        },
+        impl_->core);
+}
+
+PlePatchResult Engine::revert_ple_rows(std::string_view overlay_id, bool invalidate_prefix_cache) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [&](auto& core) -> PlePatchResult {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else if constexpr (requires {
+                                     core->revert_ple_rows(overlay_id, invalidate_prefix_cache);
+                                 }) {
+                return core->revert_ple_rows(overlay_id, invalidate_prefix_cache);
+            } else {
+                throw PlePatchUnsupportedError(
+                    "this engine core does not support runtime PLE row patching");
+            }
+        },
+        impl_->core);
+}
+
+OverlaySlotInfo Engine::load_overlay(std::string_view id, const std::string& path) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [&](auto& core) -> OverlaySlotInfo {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else if constexpr (requires { core->load_overlay(id, path); }) {
+                return core->load_overlay(id, path);
+            } else {
+                throw OverlayError(OverlayErrorKind::Unsupported,
+                                   "this engine core does not support runtime overlays");
+            }
+        },
+        impl_->core);
+}
+
+void Engine::unload_overlay(std::string_view id) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    std::visit(
+        [&](auto& core) {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else if constexpr (requires { core->unload_overlay(id); }) {
+                core->unload_overlay(id);
+            } else {
+                throw OverlayError(OverlayErrorKind::Unsupported,
+                                   "this engine core does not support runtime overlays");
+            }
+        },
+        impl_->core);
+}
+
+std::vector<OverlaySlotInfo> Engine::list_overlays() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& instance) { return instance->executor->list_overlays(); }, impl_->active);
+}
+
+std::string Engine::artifact_id_hex() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& instance) { return instance->executor->artifact_id_hex(); }, impl_->active);
 }
 
 void Engine::reset_measurement_peaks() {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen4_exp/definition.h"
+#include "models/qwen4_exp/overlays.h"
 #include "models/qwen4_exp/ple/disk/table.h"
 #include "models/qwen4_exp/parallel/plan.h"
 #include "ninfer/ops/ple.h"
@@ -59,7 +60,21 @@ public:
         dflash2_companion_ = std::move(storage);
     }
 
+    // In-VRAM sparse 72-byte NF4 PLE row scratch patching (called at engine quiescence).
+    std::size_t patch_ple_rows(std::string_view overlay_id, std::span<const PleRowPatch> rows,
+                               CudaExecutionView transfer);
+    std::size_t revert_ple_rows(std::string_view overlay_id, CudaExecutionView transfer);
+
+    [[nodiscard]] OverlayRegistry* overlays() noexcept { return overlays_.get(); }
+    [[nodiscard]] const OverlayRegistry* overlays() const noexcept { return overlays_.get(); }
+    [[nodiscard]] OverlaySlotInfo load_overlay(std::string_view id, const std::string& path,
+                                               CudaExecutionView transfer);
+    void unload_overlay(std::string_view id, CudaExecutionView transfer);
+    [[nodiscard]] std::vector<OverlaySlotInfo> list_overlays() const;
+
 private:
+    struct PlePatchState;
+
     friend std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                          const StartupObserver*);
     ModelShard(std::shared_ptr<const ModelDefinition>, artifact::MaterializedArtifact,
@@ -76,6 +91,8 @@ private:
     std::vector<WeightParent> local_parents_;
     std::vector<moe::ResidentExpertBank> local_banks_;
     std::shared_ptr<const dflash2::CompanionStorage> dflash2_companion_;
+    std::unique_ptr<PlePatchState> ple_patch_state_;
+    std::unique_ptr<OverlayRegistry> overlays_;
 };
 
 } // namespace ninfer::models::qwen4_exp

@@ -56,6 +56,13 @@ private:
     // Validates the frontend list, saves it, and applies it to the running frontends. The engine
     // keeps running.
     ConfigResult apply_frontends(const std::string& request_body);
+    // Live runtime overlay discovery & management (proxies to engine /admin/overlays without
+    // restarting base weights, while persisting autoload/default choices to supervisor config).
+    [[nodiscard]] nlohmann::json overlays_json() const;
+    ConfigResult overlay_load(const std::string& request_body);
+    ConfigResult overlay_unload(const std::string& request_body);
+    ConfigResult overlay_set_default(const std::string& request_body);
+    ConfigResult overlay_save_config(const std::string& request_body);
     // Blocks until the engine answers /health, the crash-loop breaker halts, or
     // the limit passes. Used on both the switch and the rollback so a reported
     // "serving" is observed rather than merely requested.

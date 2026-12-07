@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <set>
 
@@ -668,6 +670,111 @@ int invalid_ragged() {
     local.back().decode.data = result.data;
     return failures + rejects(f.eos, f.before, f.hash);
 }
+int gather_scatter_rows_72_roundtrip() {
+    auto exec = cuda_environment().context.execution_view();
+    Fixture f(4, 2, false, false, 128);
+    auto local = f.views(0);
+
+    // Select a diverse set of rows spanning page boundaries (56 rows/page) + hashed lookup rows.
+    std::vector<std::pair<std::size_t, std::uint32_t>> targets;
+    std::set<std::uint64_t> seen_global;
+    const auto add_target = [&](std::size_t shard_idx, std::uint32_t local_row) {
+        const auto& s = *f.table[shard_idx];
+        if (local_row >= s.rows) return;
+        const std::uint64_t g = std::uint64_t(s.first) + local_row;
+        if (seen_global.insert(g).second) targets.emplace_back(shard_idx, local_row);
+    };
+    for (std::size_t si = 0; si < f.table.size(); ++si) {
+        for (std::uint32_t r : {0U, 1U, 55U, 56U, 57U, 111U, 112U}) add_target(si, r);
+    }
+    for (int h = 0; h < 16; ++h) {
+        const std::uint32_t g = f.hash_for(h, 0, 0);
+        for (std::size_t si = 0; si < f.table.size(); ++si) {
+            const auto& s = *f.table[si];
+            if (g >= s.first && g - s.first < s.rows) {
+                add_target(si, g - s.first);
+                break;
+            }
+        }
+    }
+
+    const std::size_t n = targets.size();
+    std::vector<std::uint64_t> ptrs(n);
+    std::vector<std::uint8_t> expected_orig(n * 72);
+    std::vector<std::uint8_t> patched_rows(n * 72);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto [si, r] = targets[i];
+        const auto& s      = *f.table[si];
+        const std::uint64_t off =
+            std::uint64_t(r / 56U) * 4096ULL + std::uint64_t(r % 56U) * 72ULL;
+        ptrs[i] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(
+            static_cast<const std::byte*>(s.pages.data()) + s.leading + off));
+        std::memcpy(expected_orig.data() + i * 72, s.bytes.data() + s.leading + off, 72);
+        for (int b = 0; b < 64; ++b)
+            patched_rows[i * 72 + b] = static_cast<std::uint8_t>((i * 41 + b * 17 + 9) & 0xffU);
+        for (int g = 0; g < 8; ++g)
+            patched_rows[i * 72 + 64 + g] = static_cast<std::uint8_t>((i * 13 + g * 19 + 5) % 127);
+    }
+
+    // Capture a CUDA Graph of ngram_embedding_lookup BEFORE patching to verify graph-invariance.
+    DecodeGraphDefinition graph_def;
+    DecodeGraphExecutable graph_exec;
+    graph_def.capture(exec.stream(), [&] { f.launch(local, exec); });
+    graph_exec.instantiate(graph_def);
+    graph_exec.launch(exec.stream());
+    cuda_synchronize(exec.stream());
+    const auto before_emb =
+        from_device<std::uint16_t>(f.output.data(), std::size_t(f.features) * f.t * f.b);
+
+    int failures = verify_exact("pre-patch graph lookup", before_emb, f.reference(local));
+
+    GuardedDeviceBuffer d_ptrs(n * sizeof(std::uint64_t));
+    GuardedDeviceBuffer d_rows(n * 72);
+    d_ptrs.copy_from_host(ptrs.data(), n * sizeof(std::uint64_t));
+
+    // 1. Gather original rows and verify byte-exact match against host shard pages.
+    ops::ple_gather_rows_72(d_ptrs.span(), d_rows.span(), static_cast<std::uint32_t>(n), exec);
+    cuda_synchronize(exec.stream());
+    const auto gathered = from_device<std::uint8_t>(d_rows.data(), n * 72);
+    failures += verify_exact("ple_gather_rows_72", gathered, expected_orig);
+
+    // 2. Scatter patched rows, update host oracle mirror, and replay the SAME CUDA Graph!
+    d_rows.copy_from_host(patched_rows.data(), n * 72);
+    ops::ple_scatter_rows_72(d_ptrs.span(), d_rows.span(), static_cast<std::uint32_t>(n), exec);
+    graph_exec.launch(exec.stream());
+    cuda_synchronize(exec.stream());
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto [si, r] = targets[i];
+        auto& s            = *f.table[si];
+        const std::uint64_t off =
+            std::uint64_t(r / 56U) * 4096ULL + std::uint64_t(r % 56U) * 72ULL;
+        std::memcpy(s.bytes.data() + s.leading + off, patched_rows.data() + i * 72, 72);
+    }
+    const auto patched_emb =
+        from_device<std::uint16_t>(f.output.data(), std::size_t(f.features) * f.t * f.b);
+    failures += verify_exact("post-patch graph lookup", patched_emb, f.reference(local));
+    for (const auto& shard : f.table) failures += shard->preserved();
+
+    // 3. Scatter gathered originals back and verify bit-exact restoration via graph replay.
+    d_rows.copy_from_host(gathered.data(), n * 72);
+    ops::ple_scatter_rows_72(d_ptrs.span(), d_rows.span(), static_cast<std::uint32_t>(n), exec);
+    graph_exec.launch(exec.stream());
+    cuda_synchronize(exec.stream());
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto [si, r] = targets[i];
+        auto& s            = *f.table[si];
+        const std::uint64_t off =
+            std::uint64_t(r / 56U) * 4096ULL + std::uint64_t(r % 56U) * 72ULL;
+        std::memcpy(s.bytes.data() + s.leading + off, expected_orig.data() + i * 72, 72);
+    }
+    const auto restored_emb =
+        from_device<std::uint16_t>(f.output.data(), std::size_t(f.features) * f.t * f.b);
+    failures += verify_exact("post-revert graph lookup", restored_emb, before_emb);
+    for (const auto& shard : f.table) failures += shard->preserved();
+    failures += d_ptrs.verify_guards("d_ptrs") + d_rows.verify_guards("d_rows");
+    return failures;
+}
+
 } // namespace
 
 void add_ple_lookup_cases(ninfer::test::OpSuite& suite) {
@@ -711,6 +818,9 @@ void add_ple_lookup_cases(ninfer::test::OpSuite& suite) {
               {{"format", "nf4"}, {"width", "128"}, {"execution", "graph"}});
     suite.add("ngram_embedding_lookup/w128/nf4/combine_words", [] { return combine(128); },
               {{"format", "nf4"}, {"width", "128"}});
+    suite.add("ngram_embedding_lookup/w128/nf4/gather_scatter_rows_72",
+              gather_scatter_rows_72_roundtrip,
+              {{"format", "nf4"}, {"width", "128"}, {"execution", "graph"}});
 
     // U4Z8 split-plane PackedU4G16 GPU lookup coverage for both width=128 (H=2048) & width=160.
     for (int width : {128, 160}) {
@@ -733,4 +843,210 @@ void add_ple_lookup_cases(ninfer::test::OpSuite& suite) {
 
     suite.add("ngram_embedding_lookup/contract", invalid, {{"format", "nf4"}});
     suite.add("ngram_embedding_lookup/ragged/contract", invalid_ragged, {{"format", "nf4"}});
+    suite.add(
+        "ple_rows_72/gather_scatter_roundtrip",
+        [] {
+            auto& env    = cuda_environment();
+            auto exec    = env.context.execution_view();
+            const int n  = 168; // 3 full 4096-byte pages at 56 rows/page
+            const int rb = 72;
+            const int rpp = 56;
+            std::vector<std::uint8_t> initial_pages(std::size_t(3) * 4096, 0xa5);
+            for (int r = 0; r < n; ++r) {
+                const std::size_t off = std::size_t(r / rpp) * 4096 + std::size_t(r % rpp) * rb;
+                for (int b = 0; b < rb; ++b) {
+                    initial_pages[off + b] = static_cast<std::uint8_t>((r * 37 + b * 13 + 7) & 0xff);
+                }
+            }
+            GuardedDeviceBuffer d_pages(initial_pages.size());
+            d_pages.copy_from_host(initial_pages.data(), initial_pages.size());
+
+            const std::vector<int> targets{0, 1, 55, 56, 57, 111, 112, 167};
+            const std::uint32_t count = static_cast<std::uint32_t>(targets.size());
+            std::vector<std::uint64_t> ptrs(count);
+            std::vector<std::uint8_t> expected_orig(std::size_t(count) * rb);
+            std::vector<std::uint8_t> patched_rows(std::size_t(count) * rb);
+            std::vector<std::uint8_t> expected_after = initial_pages;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const std::size_t off =
+                    std::size_t(targets[i] / rpp) * 4096 + std::size_t(targets[i] % rpp) * rb;
+                ptrs[i] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(
+                    static_cast<const std::uint8_t*>(d_pages.data()) + off));
+                for (int b = 0; b < rb; ++b) {
+                    expected_orig[std::size_t(i) * rb + b] = initial_pages[off + b];
+                    const auto v = static_cast<std::uint8_t>((i * 53 + b * 19 + 3) & 0xff);
+                    patched_rows[std::size_t(i) * rb + b] = v;
+                    expected_after[off + b]               = v;
+                }
+            }
+
+            GuardedDeviceBuffer d_ptrs(ptrs.size() * sizeof(std::uint64_t));
+            GuardedDeviceBuffer d_gathered(std::size_t(count) * rb);
+            GuardedDeviceBuffer d_patched(std::size_t(count) * rb);
+            d_ptrs.copy_from_host(ptrs.data(), ptrs.size() * sizeof(std::uint64_t));
+            d_patched.copy_from_host(patched_rows.data(), patched_rows.size());
+
+            // 1. Gather original 72-byte rows.
+            ops::ple_gather_rows_72(d_ptrs.span(), d_gathered.span(), count, exec);
+            cuda_synchronize(exec.stream());
+            int failures = verify_exact("ple_gather_rows_72",
+                                        from_device<std::uint8_t>(d_gathered.data(),
+                                                                  expected_orig.size()),
+                                        expected_orig);
+
+            // 2. Scatter patched 72-byte rows and verify exact page state (untouched rows intact).
+            ops::ple_scatter_rows_72(d_ptrs.span(), d_patched.span(), count, exec);
+            cuda_synchronize(exec.stream());
+            failures += verify_exact("ple_scatter_rows_72 apply",
+                                     from_device<std::uint8_t>(d_pages.data(),
+                                                               expected_after.size()),
+                                     expected_after);
+
+            // 3. Scatter gathered snapshot back and verify bit-exact restoration.
+            ops::ple_scatter_rows_72(d_ptrs.span(), d_gathered.span(), count, exec);
+            cuda_synchronize(exec.stream());
+            failures += verify_exact("ple_scatter_rows_72 revert",
+                                     from_device<std::uint8_t>(d_pages.data(),
+                                                               initial_pages.size()),
+                                     initial_pages);
+
+            // 4. Zero-count no-op & contract rejections.
+            ops::ple_gather_rows_72({}, {}, 0, exec);
+            ops::ple_scatter_rows_72({}, {}, 0, exec);
+            bool rejected_alias = false;
+            try {
+                ops::ple_scatter_rows_72(d_ptrs.span(), d_ptrs.span(), 1, exec);
+            } catch (const std::invalid_argument&) { rejected_alias = true; }
+            if (!rejected_alias) ++failures;
+
+            failures += d_pages.verify_guards("pages") + d_ptrs.verify_guards("ptrs") +
+                        d_gathered.verify_guards("gathered") + d_patched.verify_guards("patched");
+            return failures;
+        },
+        {{"format", "nf4"}, {"width", "128"}});
+
+    suite.add(
+        "ngram_embedding_lookup/w128/nf4/engram_overlay",
+        [] {
+            auto& env     = cuda_environment();
+            auto exec     = env.context.execution_view();
+            Fixture f(4, 4, false, false, 128);
+            std::vector<ops::Nf4EmbeddingShard> shards;
+            shards.reserve(f.table.size());
+            for (const auto& s : f.table) shards.push_back(s->view());
+
+            // Collect 12 distinct global rows hit by row 1 & row 2 to override in slot 3.
+            std::set<std::uint32_t> target_set;
+            for (int b = 1; b <= 2; ++b) {
+                for (int t = 0; t < f.valid[b]; ++t) {
+                    for (int h = 0; h < 16; h += 4) target_set.insert(f.hash_for(h, t, b));
+                }
+            }
+            std::vector<std::uint32_t> target_rows(target_set.begin(), target_set.end());
+            const std::uint32_t num_rows = static_cast<std::uint32_t>(target_rows.size());
+            std::uint32_t cap            = 16;
+            while (cap < num_rows * 4U) cap <<= 1U;
+            const std::uint32_t mask = cap - 1U;
+
+            std::vector<std::uint64_t> h_keys(cap, UINT64_MAX);
+            std::vector<std::uint32_t> h_vals(cap, 0U);
+            std::vector<std::uint8_t> h_nf4(std::size_t(num_rows) * 72U);
+            std::map<std::uint32_t, std::uint32_t> row_to_idx;
+            for (std::uint32_t i = 0; i < num_rows; ++i) {
+                const std::uint64_t key = target_rows[i];
+                row_to_idx[target_rows[i]] = i;
+                std::uint32_t idx = ops::ple_engram_hash_slot(key, mask);
+                while (h_keys[idx] != UINT64_MAX) idx = (idx + 1U) & mask;
+                h_keys[idx] = key;
+                h_vals[idx] = i;
+                auto* dst   = h_nf4.data() + std::size_t(i) * 72U;
+                for (int c = 0; c < 64; ++c)
+                    dst[c] = static_cast<std::uint8_t>((i * 43 + c * 17 + 9) & 255);
+                for (int g = 0; g < 8; ++g)
+                    dst[64 + g] = static_cast<std::uint8_t>((i * 11 + g * 7 + 5) % 127);
+            }
+
+            GuardedDeviceBuffer d_keys(h_keys.size() * sizeof(std::uint64_t));
+            GuardedDeviceBuffer d_vals(h_vals.size() * sizeof(std::uint32_t));
+            GuardedDeviceBuffer d_nf4(h_nf4.size());
+            d_keys.copy_from_host(h_keys.data(), d_keys.bytes());
+            d_vals.copy_from_host(h_vals.data(), d_vals.bytes());
+            d_nf4.copy_from_host(h_nf4.data(), d_nf4.bytes());
+
+            std::vector<ops::PleEngramDeviceSlot> slots(ops::kMaxOverlaySlots);
+            slots[3].keys     = static_cast<const std::uint64_t*>(d_keys.data());
+            slots[3].val_idx  = static_cast<const std::uint32_t*>(d_vals.data());
+            slots[3].nf4_rows = static_cast<const std::uint8_t*>(d_nf4.data());
+            slots[3].mask     = mask;
+            slots[3].num_rows = num_rows;
+            GuardedDeviceBuffer d_slots(slots.size() * sizeof(ops::PleEngramDeviceSlot));
+            d_slots.copy_from_host(slots.data(), d_slots.bytes());
+
+            // Row 0: Stock (-1), Row 1: Slot 3 @ 1.0 (exact swap), Row 2: Slot 3 @ 0.5 (blend), Row 3: Slot 3 @ 0.0 (Stock)
+            std::array<ops::RowOverlayBinding, 4> bindings{};
+            bindings[0] = {.engram_slot = -1, .engram_scale = 0.0F};
+            bindings[1] = {.engram_slot = 3, .engram_scale = 1.0F};
+            bindings[2] = {.engram_slot = 3, .engram_scale = 0.5F};
+            bindings[3] = {.engram_slot = 3, .engram_scale = 0.0F};
+            GuardedDeviceBuffer d_bindings(bindings.size() * sizeof(ops::RowOverlayBinding));
+            d_bindings.copy_from_host(bindings.data(), d_bindings.bytes());
+
+            const ops::PleEngramOverlayView ov{
+                static_cast<const ops::PleEngramDeviceSlot*>(d_slots.data()),
+                static_cast<const ops::RowOverlayBinding*>(d_bindings.data())};
+
+            ops::ngram_embedding_lookup(f.input, f.counts, f.before, f.hash, f.eos, shards,
+                                        f.result, exec, &ov);
+            cuda_synchronize(exec.stream());
+
+            const auto got = from_device<std::uint16_t>(f.output.data(), f.features * f.t * f.b);
+            std::vector<std::uint16_t> expected(got.size(), 0);
+            for (int b = 0; b < f.b; ++b) {
+                const int eslot  = bindings[b].engram_slot;
+                const float esca = bindings[b].engram_scale;
+                for (int t = 0; t < f.valid[b]; ++t) {
+                    for (int h = 0; h < 16; ++h) {
+                        const auto row = f.hash_for(h, t, b);
+                        const Shard* owner = nullptr;
+                        for (const auto& s : f.table) {
+                            if (row >= s->first && row - s->first < s->rows) {
+                                owner = s.get();
+                                break;
+                            }
+                        }
+                        if (!owner) continue;
+                        const auto it       = row_to_idx.find(row);
+                        const bool hit      = (eslot == 3 && esca != 0.0F && it != row_to_idx.end());
+                        const std::size_t o = (std::size_t(b) * f.t + t) * f.features + h * 128;
+                        for (int feat = 0; feat < 128; ++feat) {
+                            const std::uint16_t base_w = owner->at(row, feat);
+                            if (!hit) {
+                                expected[o + feat] = base_w;
+                            } else {
+                                const std::uint8_t* ovp =
+                                    h_nf4.data() + std::size_t(it->second) * 72U;
+                                const auto packed = ovp[feat / 2];
+                                const auto code   = (packed >> (4 * (feat % 2))) & 15;
+                                const std::uint16_t ov_w =
+                                    owner->lut[owner->leading + ovp[64 + feat / 16] * 16 + code];
+                                if (esca == 1.0F) {
+                                    expected[o + feat] = ov_w;
+                                } else {
+                                    const float bf = bf16_to_f32(base_w);
+                                    const float of = bf16_to_f32(ov_w);
+                                    expected[o + feat] = f32_to_bf16(std::fma(esca, of - bf, bf));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            int failures = verify_exact("ngram_embedding_lookup engram_overlay", got, expected);
+            for (const auto& s : f.table) failures += s->preserved();
+            failures += d_keys.verify_guards("keys") + d_vals.verify_guards("vals") +
+                        d_nf4.verify_guards("nf4") + d_slots.verify_guards("slots") +
+                        d_bindings.verify_guards("bindings") + f.output.verify_guards("output");
+            return failures;
+        },
+        {{"format", "nf4"}, {"width", "128"}});
 }

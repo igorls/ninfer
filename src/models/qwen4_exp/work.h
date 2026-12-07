@@ -10,6 +10,7 @@
 #include "models/common/context/directory/history.h"
 #include "models/qwen4_exp/execution_shape.h"
 #include "models/common/qwen/vision/control.h"
+#include "ninfer/ops/overlay.h"
 #include "ninfer/types.h"
 #include "runtime/contract/resources.h"
 #include "runtime/executor/contract.h"
@@ -52,6 +53,7 @@ struct WorkRow {
     bool constrained                = false;
     bool sample                     = false;
     TokenLogprobOptions logprobs;
+    ops::RowOverlayBinding overlay{};
 };
 
 struct PromptReadout {

@@ -204,6 +204,20 @@ Json overrides_json(const ninfer::SamplingOverrides& overrides) {
     return result;
 }
 
+Json overlays_json(const std::vector<ninfer::OverlayRequestBinding>& overlays) {
+    Json list = Json::array();
+    for (const auto& binding : overlays) {
+        list.push_back(Json{{"id", binding.id},
+                            {"scale", binding.scale ? Json(*binding.scale) : Json(nullptr)}});
+    }
+    return list;
+}
+
+const char* overlays_source_name(bool explicit_flag, bool empty) noexcept {
+    if (explicit_flag) { return "client"; }
+    return empty ? "stock" : "server_default";
+}
+
 Json request_json(const RequestLogContext& context) {
     Json thinking_budget = nullptr;
     if (context.thinking_budget) { thinking_budget = *context.thinking_budget; }
@@ -215,6 +229,11 @@ Json request_json(const RequestLogContext& context) {
                 {"client", context.client},
                 {"tools_digest", context.tools_digest},
                 {"model", context.model},
+                {"requested_model",
+                 context.requested_model.empty() ? context.model : context.requested_model},
+                {"overlays", overlays_json(context.overlays)},
+                {"overlays_source",
+                 overlays_source_name(context.overlays_explicit, context.overlays.empty())},
                 {"stream", context.stream},
                 {"message_count", context.message_count},
                 {"media_item_count", context.media_item_count},
@@ -260,6 +279,11 @@ Json rejected_request_json(const RequestRejectionLogContext& context) {
                 {"protocol", context.protocol},
                 {"client", context.client},
                 {"model", context.model},
+                {"requested_model",
+                 context.requested_model.empty() ? context.model : context.requested_model},
+                {"overlays", overlays_json(context.overlays)},
+                {"overlays_source",
+                 overlays_source_name(context.overlays_explicit, context.overlays.empty())},
                 {"stream", context.stream},
                 {"message_count", context.message_count},
                 {"media_item_count", context.media_item_count},

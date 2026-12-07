@@ -288,4 +288,22 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
                              CudaExecutionView execution, const MoeExecutionHints& hints = {},
                              Tensor* selected_ids = nullptr);
 
+// Single-weight-read split-3 complete MoE output buffers (each contiguous BF16 [H,T], disjoint):
+//   shared       = sigmoid(l[E]) * F_shared(x)
+//   routed_ones  = sum_{j: mask[ids[j]] != 0} coeff[j] * F_{ids[j]}(x)
+//   routed_zeros = sum_{j: mask[ids[j]] == 0} coeff[j] * F_{ids[j]}(x)
+struct MoeSplit3Outputs {
+    Tensor shared;
+    Tensor routed_ones;
+    Tensor routed_zeros;
+};
+
+[[nodiscard]] bool topk_softmax_swiglu_moe_supports_split3(const MoeProfile& profile) noexcept;
+
+void topk_softmax_swiglu_moe_split3(const Tensor& x, const MoeProfile& profile,
+                                    const MoeWeights& weights, const Tensor& expert_mask,
+                                    MoeSplit3Outputs outputs, MoeTokenValidity validity,
+                                    MemoryArena& workspace, CudaExecutionView execution,
+                                    Tensor* selected_ids = nullptr);
+
 } // namespace ninfer::ops

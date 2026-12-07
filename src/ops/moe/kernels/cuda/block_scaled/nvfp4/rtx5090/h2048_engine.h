@@ -183,4 +183,14 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
             bool shared_prepared = false, bool small_groups_prepared = false,
             bool small_input_prepared = false);
 
+// Single-weight-read split-3 execution across all three regimes: computes all K=8 routed experts
+// plus the shared expert in one fused pass and splits the final output into BF16 (shared,
+// routed_ones, routed_zeros) according to `expert_mask` (I32 [E], 0 -> zeros, nonzero -> ones).
+void launch_split3(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExperts& experts,
+                   const ExpertRoutes& routes, const Tensor& expert_mask,
+                   const ScaledSwiGLUTerm& shared, MoeSplit3Outputs outputs,
+                   const Storage& storage, TokenValidity validity, CudaExecutionView execution,
+                   bool programmatic_input = false, bool shared_prepared = false,
+                   bool small_groups_prepared = false, bool small_input_prepared = false);
+
 } // namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048

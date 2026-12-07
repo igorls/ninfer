@@ -93,6 +93,10 @@ ninfer_add_test(ninfer_http_request_encoding_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_request_encoding.cpp"
   LIBRARIES ninfer_serve)
 
+ninfer_add_test(ninfer_http_overlays_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_overlays.cpp"
+  LIBRARIES ninfer_serve ninfer_model_loading)
+
 if(WIN32)
   find_program(NINFER_TEST_NODE_EXECUTABLE NAMES node)
   if(NINFER_TEST_NODE_EXECUTABLE)

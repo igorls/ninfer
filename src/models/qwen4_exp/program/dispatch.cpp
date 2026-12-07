@@ -22,16 +22,6 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
     f.physical          = work_shape(f.request.work);
     const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
     const auto* mtp     = std::get_if<MtpWork>(&f.request.work.operation);
-    if (graphs && (mtp || (forward && forward->kind == ForwardKind::Ordinary))) {
-        const auto& geometry = mtp ? mtp->speculative : forward->speculative;
-        const auto backend   = geometry ? shape.speculative_backend : SpeculativeBackend::None;
-        const auto depth     = geometry ? (geometry->mtp_steps ? geometry->mtp_steps
-                                                               : geometry->head_columns)
-                                        : 0U;
-        f.graph_route = resources.plan.decode_routes->select_route(f.physical, backend, depth);
-    }
-    resources.select_batch(f.physical.rows);
-    f.retirement = f.request.command;
     std::visit(
         [&](const auto& work) {
             using T = std::decay_t<decltype(work)>;
@@ -41,6 +31,21 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
                 f.rows = {&work.row, 1};
         },
         f.request.work.operation);
+    const bool any_subspace = std::ranges::any_of(f.rows, [](const WorkRow& row) {
+        return row.overlay.subspace_slot >= 0 && row.overlay.subspace_scale != 0.0F;
+    });
+    models::DecodeGraphSuite* suite = any_subspace ? subspace_graphs.get() : graphs.get();
+    if (suite && (mtp || (forward && forward->kind == ForwardKind::Ordinary))) {
+        const auto& geometry = mtp ? mtp->speculative : forward->speculative;
+        const auto backend   = geometry ? shape.speculative_backend : SpeculativeBackend::None;
+        const auto depth     = geometry ? (geometry->mtp_steps ? geometry->mtp_steps
+                                                               : geometry->head_columns)
+                                        : 0U;
+        f.graph_route = resources.plan.decode_routes->select_route(f.physical, backend, depth);
+        if (f.graph_route) f.active_graphs = suite;
+    }
+    resources.select_batch(f.physical.rows);
+    f.retirement = f.request.command;
     // Prompt-wide readouts (prompt_positions, reasoning feature, hidden taps) require the unpacked
     // route; generated-token logprobs are supported per sampled slot on the packed route.
     const bool prompt_readouts = forward && forward->readout.has_value();
@@ -104,7 +109,7 @@ void RankProgramImpl::advance_compute() {
                     f.graph->launch_hook(f.ple->slot);
                 } else {
                     f.target_replay.slot = f.ple->slot;
-                    (void)graphs->start_target(*f.graph_route, f.target_replay);
+                    (void)f.active_graphs->start_target(*f.graph_route, f.target_replay);
                 }
             } else {
                 embedding->ready.wait(cuda.stream());

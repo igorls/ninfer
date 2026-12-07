@@ -1,6 +1,7 @@
 #include "models/qwen4_exp/program/resources.h"
 #include "core/startup.h"
 #include "core/transfer.h"
+#include "ninfer/ops/overlay.h"
 #include "ninfer/ops/sampling.h"
 
 #include <cstring>
@@ -175,6 +176,12 @@ execution::BatchView bind_batch(Resources& resources, const Layout& layout,
                                 const TensorRegion& tables, const TensorRegion& ids,
                                 std::int32_t tokens, std::int32_t batch, std::uint32_t visible) {
     const auto row = [&](const TensorRegion& r) { return resources.tensor(r).slice(0, 0, batch); };
+    Tensor row_overlays;
+    if constexpr (requires { layout.row_overlays; }) {
+        row_overlays = resources.packed(
+            layout.row_overlays,
+            {static_cast<std::int32_t>(sizeof(ops::RowOverlayBinding) / 4), batch});
+    }
     return {tokens,
             batch,
             resources.packed(ids, {tokens, batch}),
@@ -187,7 +194,9 @@ execution::BatchView bind_batch(Resources& resources, const Layout& layout,
             row(layout.base_positions),
             row(layout.record_offsets),
             visible,
-            row(layout.live_rows)};
+            row(layout.live_rows),
+            0,
+            row_overlays};
 }
 } // namespace
 

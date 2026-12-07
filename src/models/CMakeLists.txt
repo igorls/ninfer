@@ -4,6 +4,7 @@ include(qwen4_exp/dflash2/sources.cmake)
 add_library(ninfer_model_loading STATIC
   registry.cpp
   common/frontend/resources.cpp
+  common/frontend/digest.cpp
   common/bindings.cpp
   common/dflash/config.cpp
   common/dflash/weights.cpp
@@ -37,7 +38,6 @@ add_library(ninfer_model_control STATIC
   common/frontend/image_transform.cpp
   common/frontend/media_cache.cpp
   common/vision/window.cpp
-  common/frontend/digest.cpp
   common/context/directory.cpp
   common/context/directory/records.cpp
   common/context/directory/state.cpp

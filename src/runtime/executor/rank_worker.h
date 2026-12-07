@@ -47,6 +47,12 @@ public:
         return *instance_->program;
     }
 
+    [[nodiscard]] typename Types::ModelShard& model() noexcept { return *instance_->model; }
+
+    [[nodiscard]] CudaExecutionView transfer_view() const noexcept {
+        return device_->transfer_view();
+    }
+
 private:
     std::unique_ptr<DeviceContext> device_;
     std::unique_ptr<RankModelInstance<Types>> instance_;

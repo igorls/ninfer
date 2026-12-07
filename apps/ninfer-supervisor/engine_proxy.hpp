@@ -34,6 +34,20 @@ void forward_to_engine(const httplib::Request& req, httplib::Response& res,
 // engine is unreachable or refuses the change; the next spawn passes the limit as --idle-unload.
 bool apply_engine_idle_unload(const EngineSpec& engine, int minutes);
 
+struct EngineJsonResponse {
+    bool reachable = false;
+    int status     = 0;
+    nlohmann::json body;
+    std::string error;
+};
+
+EngineJsonResponse fetch_engine_overlays(const EngineSpec& engine);
+EngineJsonResponse load_engine_overlay(const EngineSpec& engine, const std::string& id,
+                                       const std::string& path);
+EngineJsonResponse unload_engine_overlay(const EngineSpec& engine, const std::string& id);
+EngineJsonResponse set_engine_default_overlay(const EngineSpec& engine,
+                                              const nlohmann::json& payload);
+
 // The dashboard's API test bench: /api/engine/<engine route> forwards to that engine route.
 // Every method needs a local caller and the supervisor control header, like the engine controls,
 // so another site's page cannot reach the engine through the bench. Unlike a frontend, the bench

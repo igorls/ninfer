@@ -1,6 +1,7 @@
 #include "serve/http_server.h"
 
 #include "serve/http_transport.h"
+#include "serve/ninfer_overlays.h"
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 
@@ -38,6 +39,7 @@ constexpr std::size_t kMaxHiddenTokenLayers = 32768ULL * ninfer::kMaximumHiddenS
 
 void HttpServer::handle_hidden_states(const httplib::Request& req, httplib::Response& res) {
     OpenAIChatRequest request;
+    std::string requested_model;
     std::vector<std::int32_t> tap_layers;
     bool explicit_layers = false;
     try {
@@ -96,6 +98,9 @@ void HttpServer::handle_hidden_states(const httplib::Request& req, httplib::Resp
         if (body.contains("model") && body.at("model").is_string()) {
             chat_body["model"] = body.at("model");
         }
+        if (body.contains("ninfer_overlays")) {
+            chat_body["ninfer_overlays"] = body.at("ninfer_overlays");
+        }
         if (body.contains("chat_template_kwargs")) {
             chat_body["chat_template_kwargs"] = body.at("chat_template_kwargs");
         } else {
@@ -110,9 +115,16 @@ void HttpServer::handle_hidden_states(const httplib::Request& req, httplib::Resp
         limits.default_max_tokens = 1;
         limits.max_context        = options_.launch.engine.max_context;
         request                   = parse_chat_completion_request(chat_body, limits);
-        request.model             = request.model.empty()
-                                        ? served_model_names_.id
-                                        : resolve_openai_model(request.model, served_model_names_);
+        requested_model           = request.model;
+        const std::optional<std::vector<ninfer::OverlayRequestBinding>> json_overlays =
+            request.generation.overlays_explicit
+                ? std::optional<std::vector<ninfer::OverlayRequestBinding>>(
+                      request.generation.overlays)
+                : std::nullopt;
+        const auto resolved_model =
+            resolve_model_and_overlays(request.model, served_model_names_, json_overlays);
+        request.model = resolved_model.public_model;
+        apply_request_overlays(request.generation, resolved_model.explicit_overlays);
         request.generation.capture_prompt_hidden_states = true;
         request.generation.hidden_states_layers         = tap_layers;
         request.generation.max_tokens                   = 1;
@@ -126,6 +138,7 @@ void HttpServer::handle_hidden_states(const httplib::Request& req, httplib::Resp
     const std::uint64_t req_id = ++request_seq_;
     RequestLogMetadata metadata{.http_request_id        = res.get_header_value("x-request-id"),
                                 .model                  = request.model,
+                                .requested_model        = requested_model,
                                 .stream                 = false,
                                 .output_tokens_explicit = true};
     observations_.preparing(req_id, "ninfer_hidden_states", metadata);

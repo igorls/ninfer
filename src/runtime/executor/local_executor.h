@@ -253,6 +253,131 @@ public:
         }
     }
 
+    std::size_t patch_ple_rows(std::string_view overlay_id,
+                               std::span<const PleRowPatch> rows) override {
+        require_available();
+        if (pool_.busy()) throw std::logic_error("PLE row patching requires an idle executor");
+        if constexpr (requires {
+                          worker_->model().patch_ple_rows(overlay_id, rows,
+                                                          worker_->transfer_view());
+                      }) {
+            return worker_->model().patch_ple_rows(overlay_id, rows, worker_->transfer_view());
+        } else {
+            throw PlePatchUnsupportedError(
+                "active model does not support resident NF4 PLE row patching");
+        }
+    }
+
+    std::size_t revert_ple_rows(std::string_view overlay_id) override {
+        require_available();
+        if (pool_.busy()) throw std::logic_error("PLE row reverting requires an idle executor");
+        if constexpr (requires {
+                          worker_->model().revert_ple_rows(overlay_id, worker_->transfer_view());
+                      }) {
+            return worker_->model().revert_ple_rows(overlay_id, worker_->transfer_view());
+        } else {
+            throw PlePatchUnsupportedError(
+                "active model does not support resident NF4 PLE row patching");
+        }
+    }
+
+    OverlaySlotInfo load_overlay(std::string_view id, const std::string& path) override {
+        require_available();
+        if (pool_.busy()) {
+            throw std::logic_error("loading a runtime overlay requires an idle executor");
+        }
+        if constexpr (requires {
+                          worker_->model().load_overlay(id, path, worker_->transfer_view());
+                      }) {
+            return worker_->model().load_overlay(id, path, worker_->transfer_view());
+        } else {
+            throw OverlayError(OverlayErrorKind::Unsupported,
+                               "active model does not support runtime overlays");
+        }
+    }
+
+    void unload_overlay(std::string_view id) override {
+        require_available();
+        if (pool_.busy()) {
+            throw std::logic_error("unloading a runtime overlay requires an idle executor");
+        }
+        if constexpr (requires {
+                          worker_->model().unload_overlay(id, worker_->transfer_view());
+                      }) {
+            worker_->model().unload_overlay(id, worker_->transfer_view());
+        } else {
+            throw OverlayError(OverlayErrorKind::Unsupported,
+                               "active model does not support runtime overlays");
+        }
+    }
+
+    [[nodiscard]] bool needs_subspace_graph_refresh() const override {
+        if constexpr (requires { worker_->program().needs_subspace_graph_refresh(); }) {
+            return worker_->program().needs_subspace_graph_refresh();
+        } else {
+            return false;
+        }
+    }
+
+    void prepare_subspace_graphs() override {
+        require_available();
+        if (pool_.busy()) {
+            throw std::logic_error("preparing subspace CUDA graphs requires an idle executor");
+        }
+        if constexpr (requires { worker_->program().prepare_subspace_graphs(); }) {
+            worker_->program().prepare_subspace_graphs();
+        }
+    }
+
+    void release_subspace_graphs_if_unused() override {
+        require_available();
+        if (pool_.busy()) {
+            throw std::logic_error("releasing subspace CUDA graphs requires an idle executor");
+        }
+        if constexpr (requires { worker_->program().release_subspace_graphs_if_unused(); }) {
+            worker_->program().release_subspace_graphs_if_unused();
+        }
+    }
+
+    [[nodiscard]] std::vector<OverlaySlotInfo> list_overlays() const override {
+        if constexpr (requires { worker_->model().list_overlays(); }) {
+            return worker_->model().list_overlays();
+        } else {
+            return {};
+        }
+    }
+
+    [[nodiscard]] std::string artifact_id_hex() const override {
+        if constexpr (requires { worker_->model().overlays(); }) {
+            const auto* reg = worker_->model().overlays();
+            return reg != nullptr ? reg->artifact_id_hex() : std::string{};
+        } else {
+            return {};
+        }
+    }
+
+    [[nodiscard]] typename Executor<Protocol>::ResolvedOverlayBinding
+    resolve_overlays(std::span<const OverlayRequestBinding> requests) const override {
+        if constexpr (requires { worker_->model().overlays(); }) {
+            const auto* reg = worker_->model().overlays();
+            if (reg == nullptr) {
+                if (!requests.empty()) {
+                    throw OverlayError(OverlayErrorKind::Unsupported,
+                                       "runtime overlay registry is not initialized");
+                }
+                return {};
+            }
+            auto sel = reg->resolve(requests);
+            return {sel.binding, sel.signature, std::move(sel.lease)};
+        } else {
+            if (!requests.empty()) {
+                throw OverlayError(OverlayErrorKind::Unsupported,
+                                   "active model does not support runtime overlays");
+            }
+            return {};
+        }
+    }
+
 private:
     void sample_resources(bool force) {
         auto& snapshot = this->observations_[0];

@@ -57,6 +57,7 @@ RankProgramImpl::~RankProgramImpl() {
         drain();
     } catch (const std::logic_error&) { std::terminate(); } catch (...) {
     }
+    subspace_graphs.reset();
     graphs.reset();
     for (auto& resident : bindings)
         if (resident) retire_vision(*resident);
@@ -192,6 +193,14 @@ GraphPreparationSample RankProgram::prepare_execution(GraphPreparationMode mode)
 }
 
 void RankProgram::release_execution() { impl_->release_graphs(); }
+
+bool RankProgram::needs_subspace_graph_refresh() const {
+    return impl_->needs_subspace_graph_refresh();
+}
+
+void RankProgram::prepare_subspace_graphs() { impl_->prepare_subspace_graphs(); }
+
+void RankProgram::release_subspace_graphs_if_unused() { impl_->release_subspace_graphs_if_unused(); }
 
 RankProgram::~RankProgram() = default;
 

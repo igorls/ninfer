@@ -428,6 +428,66 @@ inline constexpr std::uint32_t kMaximumHiddenStateTapLayers = 8;
 inline constexpr std::int32_t kHiddenStateTapFinalNorm      = -1;
 inline constexpr std::int32_t kHiddenStateTapEmbedding      = -2;
 
+enum class OverlayKind : std::uint8_t {
+    SubspaceV1,
+    PleEngramV1,
+    LoraV1,
+};
+
+[[nodiscard]] inline constexpr const char* overlay_kind_name(OverlayKind kind) noexcept {
+    switch (kind) {
+    case OverlayKind::SubspaceV1: return "subspace_v1";
+    case OverlayKind::PleEngramV1: return "ple_engram_v1";
+    case OverlayKind::LoraV1: return "lora_v1";
+    }
+    return "unknown";
+}
+
+struct OverlayRequestBinding {
+    std::string id;
+    std::optional<float> scale; // unset => overlay's default_scale
+    bool operator==(const OverlayRequestBinding&) const = default;
+};
+
+struct OverlaySlotInfo {
+    std::string id;
+    OverlayKind kind = OverlayKind::SubspaceV1;
+    std::string name;
+    std::string path;
+    std::string sha256;
+    std::string base_artifact_id;
+    std::string architecture;
+    std::string base_model;
+    float default_scale           = 1.0F;
+    std::int32_t slot_index       = -1;
+    std::uint64_t vram_bytes      = 0;
+    std::uint64_t file_bytes      = 0;
+    std::uint32_t layer_count     = 0;
+    std::uint32_t max_rank        = 0;
+    std::uint32_t row_count       = 0;
+    bool has_row_norm_scales      = false;
+    bool has_routed_expert_mask   = false;
+    std::uint32_t active_requests = 0;
+};
+
+enum class OverlayErrorKind : std::uint8_t {
+    InvalidArgument,
+    NotFound,
+    Conflict,
+    Unsupported,
+};
+
+class OverlayError : public std::runtime_error {
+public:
+    OverlayError(OverlayErrorKind kind, std::string message)
+        : std::runtime_error(std::move(message)), kind_(kind) {}
+
+    [[nodiscard]] OverlayErrorKind kind() const noexcept { return kind_; }
+
+private:
+    OverlayErrorKind kind_;
+};
+
 struct ExecutionOptions {
     SamplingOverrides sampling;
     TokenLogprobOptions logprobs;
@@ -452,6 +512,9 @@ struct ExecutionOptions {
     // prefills remain width-independent of concurrent arrivals.
     bool allow_packed_prefill     = false;
     ThinkingControlOptions thinking;
+    // Per-request runtime overlays mounted in the Engine (subspace_v1 / ple_engram_v1).
+    // Empty selects Stock weights.
+    std::vector<OverlayRequestBinding> overlays;
 };
 
 struct OutputOptions {
@@ -1029,6 +1092,21 @@ struct GenerationResult {
     FinishReason finish_reason     = FinishReason::None;
     std::optional<std::string> matched_stop_string;
     RequestStats stats;
+};
+
+struct PleRowPatch {
+    std::uint64_t global_row = 0;
+    std::array<std::uint8_t, 72> nf4_bytes{};
+};
+
+struct PlePatchResult {
+    std::size_t rows_patched = 0;
+    std::uint64_t elapsed_us = 0;
+};
+
+class PlePatchUnsupportedError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
 };
 
 } // namespace ninfer

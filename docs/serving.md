@@ -120,6 +120,11 @@ docker run --rm \
 | `POST /admin/quiesce` | hold the Engine still at an execution boundary (diagnostic) |
 | `GET /admin/residency` | model residency and idle-unload limit |
 | `POST /admin/residency` | change the idle-unload limit of the running server |
+| `GET /admin/overlays` | loopback-only inventory of loaded runtime overlays, `base_artifact_id`, and server default |
+| `POST /admin/overlays` | loopback-only hot-load of a `.ninfer-overlay` file at an Engine quiescence boundary |
+| `DELETE /admin/overlays/{id}` | loopback-only hot-unload of a loaded runtime overlay (returns HTTP 409 while active) |
+| `POST /admin/overlays/default` | loopback-only update of the default overlay stack applied when requests specify none |
+| `POST /v1/overlays/patch-ple` | loopback-only in-VRAM sparse 72-byte NF4 PLE scratch row patch and revert |
 
 `GET /health` returns HTTP 200 with `"status":"ok"` while the Engine can accept work. After an
 Engine-wide failure it returns HTTP 503 with `"status":"unavailable"`. Temporary queue
@@ -2254,6 +2259,37 @@ facts. Events uses SSE with at most four subscribers, each bounded to 64 events 
 64 KiB; overflow closes that subscriber. Events has no replay/history. The native
 Supervisor remains the workstation control surface; the separate upstream dashboard
 is not activated as a second application.
+
+## Runtime overlays
+
+Qwen4Exp serving supports hot-loaded `.ninfer-overlay` v1 artifacts (`subspace_v1` output
+subspace projections with optional MPOA row-norm scales and selective `routed_expert_mask`, and
+`ple_engram_v1` per-request L2-resident NF4 PLE row overrides; `lora_v1` currently returns HTTP
+501 `unsupported`). Overlays validate `base_artifact_id` against the active `.ninfer` v3
+artifact, run without modifying base weights, isolate prefix-cache domains by a deterministic
+128-bit SHA-256 + quantized-scale signature (`{0, 0}` for Stock), and keep Stock and
+`ple_engram_v1` on the untouched Stock CUDA Graph while capturing a lazy dedicated graph suite
+for `subspace_v1` topologies.
+
+Configure startup overlays with repeatable `--overlay ID=PATH|PATH`, `--overlay-dir DIR`, and
+`--default-overlay SPEC`, or hot-manage them from loopback clients via `GET /admin/overlays`,
+`POST /admin/overlays` (`{"id","path"}`), `DELETE /admin/overlays/{id}`, and
+`POST /admin/overlays/default` (`{"default":"..."}` or `{"overlays":[{"id","scale"}]}`).
+Loopback training loops may also patch/revert sparse 72-byte NF4 PLE rows in place via
+`POST /v1/overlays/patch-ple`.
+
+Per-request selection works across `/v1/chat/completions`, `/v1/responses`, `/v1/score`, and
+`/v1/hidden_states` via either:
+
+- **Model suffix:** `<model>:<ov1>+<ov2>` or `<model>+<ov1>+<ov2>`, with optional `@scale`
+  (e.g. `Qwen4-35B-A3B:style@0.85+kb`) or `:stock` to bypass any server default; or
+- **Explicit JSON field:** `"ninfer_overlays": [{"id": "style", "scale": 0.85}]` (`[]` forces
+  Stock). Supplying both a model suffix and `ninfer_overlays` returns HTTP 400.
+
+`GET /v1/models` advertises loaded overlay aliases (`<model>:<id>`, plus `<model>:stock` when a
+server default overlay is active). Structured request logs (`requests.jsonl`) record
+`request.requested_model`, `request.overlays`, and `request.overlays_source` (`client`,
+`server_default`, or `stock`).
 
 Request JSONL schema is 31. Benchmark readers must use the matching source schema
 and correlate terminal records by response/request identity. Shared Context pool

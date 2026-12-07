@@ -100,6 +100,18 @@ void TextRun::stem(std::optional<models::vision::EmbeddingView> visual) {
                         parameters_.profile->config.text.norm_epsilon, roots_.residual,
                         roots_.normalized, cuda_);
     tap_residual(kHiddenStateTapEmbedding);
+    if (execution_.any_subspace_overlay && execution_.subspace_slots && batch_.row_overlays.data &&
+        execution_.overlay_expert_masks.data &&
+        (!execution_.subspace_plan.any_loaded || execution_.subspace_plan.any_split3)) {
+        const auto& cfg    = parameters_.profile->config.text;
+        const auto* packed = std::get_if<PackedPrefillState>(&update_);
+        const std::int32_t num_rows = packed ? packed->ragged.num_seqs() : batch_.batch;
+        ops::prepare_active_expert_masks(
+            execution_.subspace_slots,
+            static_cast<const ops::RowOverlayBinding*>(batch_.row_overlays.data), num_rows,
+            static_cast<std::uint32_t>(cfg.layers.size()), cfg.moe.experts,
+            static_cast<std::int32_t*>(execution_.overlay_expert_masks.data), cuda_);
+    }
 }
 
 bool TextRun::advance_layer(std::uint32_t i) {
@@ -174,7 +186,22 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
     }
     if (i == 0 && execution_.first_collective_ready)
         execution_.first_collective_ready->wait(cuda_.stream());
-    const auto output = reduce_output();
+    auto output = reduce_output();
+    const bool layer_attn =
+        !execution_.subspace_plan.any_loaded ||
+        (i < ops::kMaxSubspaceLayers && execution_.subspace_plan.has_attn[i]);
+    if (execution_.any_subspace_overlay && layer_attn && execution_.subspace_slots &&
+        batch_.row_overlays.data) {
+        const auto* row_bindings =
+            static_cast<const ops::RowOverlayBinding*>(batch_.row_overlays.data);
+        const auto* packed = std::get_if<PackedPrefillState>(&update_);
+        const std::int32_t* token_to_row =
+            packed ? static_cast<const std::int32_t*>(packed->ragged.token_to_seq.data) : nullptr;
+        const std::int32_t tokens_per_row = packed ? 1 : batch_.tokens;
+        ops::subspace_project(output, nullptr, ops::SubspaceTarget::AttnOut, i,
+                              execution_.subspace_slots, row_bindings, tokens_per_row,
+                              token_to_row, cuda_);
+    }
     combine_and_mix(output, p.moe_hc);
 }
 
@@ -182,9 +209,39 @@ void TextRun::resident_moe(std::uint32_t i) {
     const auto& p = parameters_.text.layers[i].moe;
     auto selected = execution_.route_trace
         ? execution_.route_trace->slice(i, batch_.tokens * batch_.batch) : Tensor{};
+    const auto* packed = std::get_if<PackedPrefillState>(&update_);
+    const auto moe_mode =
+        (execution_.subspace_plan.any_loaded && i < ops::kMaxSubspaceLayers)
+            ? execution_.subspace_plan.moe_mode[i]
+            : SubspaceLayerMoEMode::Split3;
+    if (execution_.any_subspace_overlay && moe_mode != SubspaceLayerMoEMode::Untouched &&
+        execution_.subspace_slots && batch_.row_overlays.data &&
+        p.subset.kind == ops::ExpertSubsetKind::All) {
+        const std::int32_t* token_to_row =
+            packed ? static_cast<const std::int32_t*>(packed->ragged.token_to_seq.data) : nullptr;
+        if (moe_mode == SubspaceLayerMoEMode::FusedOnePass) {
+            moe::execute(roots_.input, p, p.resident, ops::MoeEpilogue::Write, roots_.output,
+                         {packed ? Tensor{} : batch_.valid_columns, batch_.tokens},
+                         execution_.workspace, cuda_, {},
+                         execution_.route_trace ? &selected : nullptr);
+            ops::subspace_project(
+                roots_.output, nullptr, ops::SubspaceTarget::RoutedMlp, i,
+                execution_.subspace_slots,
+                static_cast<const ops::RowOverlayBinding*>(batch_.row_overlays.data),
+                packed ? 1 : batch_.tokens, token_to_row, cuda_);
+            return;
+        }
+        if (execution_.overlay_expert_masks.data) {
+            execute_subspace_moe_step(parameters_, i, roots_.input, roots_.output, batch_,
+                                      packed != nullptr, token_to_row, execution_.subspace_slots,
+                                      execution_.overlay_expert_masks, execution_.workspace, cuda_,
+                                      execution_.route_trace ? &selected : nullptr);
+            return;
+        }
+    }
     moe::execute(roots_.input, p, p.resident, ops::MoeEpilogue::Write, roots_.output,
-                 {batch_.valid_columns, batch_.tokens}, execution_.workspace, cuda_, {},
-                 execution_.route_trace ? &selected : nullptr);
+                 {packed ? Tensor{} : batch_.valid_columns, batch_.tokens}, execution_.workspace,
+                 cuda_, {}, execution_.route_trace ? &selected : nullptr);
 }
 
 void TextRun::gpu_moe(const moe::GpuCall& call) {
@@ -196,8 +253,25 @@ void TextRun::gpu_moe(const moe::GpuCall& call) {
 }
 
 void TextRun::combine(std::uint32_t i) {
-    const auto output  = reduce_output();
+    auto output        = reduce_output();
     const auto& config = parameters_.profile->config.text;
+    const auto moe_mode =
+        (execution_.subspace_plan.any_loaded && i < ops::kMaxSubspaceLayers)
+            ? execution_.subspace_plan.moe_mode[i]
+            : SubspaceLayerMoEMode::Split3;
+    if (execution_.any_subspace_overlay && moe_mode != SubspaceLayerMoEMode::Untouched &&
+        execution_.subspace_slots && batch_.row_overlays.data &&
+        (execution_.experts ||
+         parameters_.text.layers[i].moe.subset.kind != ops::ExpertSubsetKind::All)) {
+        const auto* packed = std::get_if<PackedPrefillState>(&update_);
+        const std::int32_t* token_to_row =
+            packed ? static_cast<const std::int32_t*>(packed->ragged.token_to_seq.data) : nullptr;
+        const std::int32_t tokens_per_row = packed ? 1 : batch_.tokens;
+        ops::subspace_project(
+            output, nullptr, ops::SubspaceTarget::RoutedMlp, i, execution_.subspace_slots,
+            static_cast<const ops::RowOverlayBinding*>(batch_.row_overlays.data), tokens_per_row,
+            token_to_row, cuda_);
+    }
     if (i + 1 == config.ple.layer) {
         ops::hc_combine(roots_.residual, output, roots_.injection, roots_.residual, cuda_);
         attention_mixed_ = false;
@@ -284,6 +358,85 @@ void TextRun::finish(TextOutputs output, Tensor logits) {
         logits = logits.view({logits.ne[0], batch_.tokens * batch_.batch});
         project_head(sample, p.head, logits, execution_.workspace, cuda_);
     }
+}
+
+void execute_subspace_moe_step(const Parameters& parameters, std::uint32_t layer,
+                               const Tensor& input, Tensor& output, const BatchView& batch,
+                               bool is_packed_prefill, const std::int32_t* token_to_row,
+                               const ops::SubspaceOverlayDeviceSlot* subspace_slots,
+                               const Tensor& overlay_expert_masks, MemoryArena& workspace,
+                               CudaExecutionView cuda, Tensor* selected_ids) {
+    auto scope           = workspace.scope();
+    const auto& p        = parameters.text.layers[layer].moe;
+    const std::int32_t H = input.ne[0];
+    const std::int32_t M = input.ne[1];
+    const std::int32_t K = p.profile.routed.top_k;
+    const std::int32_t E = p.profile.routed.experts;
+
+    const auto* row_bindings =
+        static_cast<const ops::RowOverlayBinding*>(batch.row_overlays.data);
+    const std::int32_t tokens_per_row = is_packed_prefill ? 1 : batch.tokens;
+    const ops::MoeTokenValidity validity{is_packed_prefill ? Tensor{} : batch.valid_columns,
+                                         batch.tokens};
+    const Tensor layer_mask =
+        overlay_expert_masks.slice(1, static_cast<std::int32_t>(layer), 1).view({E});
+
+    // Fast path: single-weight-read split-3 MoE (nvfp4_h2048) + fused L2-resident combine.
+    if (ops::topk_softmax_swiglu_moe_supports_split3(p.profile)) {
+        Tensor shared_buf = workspace.alloc(DType::BF16, {H, M});
+        Tensor ones_buf   = workspace.alloc(DType::BF16, {H, M});
+        Tensor zeros_buf  = workspace.alloc(DType::BF16, {H, M});
+        const ops::MoeWeights moe_weights{
+            p.control, {p.resident, p.activation_calibration}, p.shared};
+        ops::topk_softmax_swiglu_moe_split3(input, p.profile, moe_weights, layer_mask,
+                                            {shared_buf, ones_buf, zeros_buf}, validity, workspace,
+                                            cuda, selected_ids);
+        ops::subspace_project_moe_combine(shared_buf, ones_buf, zeros_buf, output, layer,
+                                          subspace_slots, row_bindings, tokens_per_row,
+                                          token_to_row, cuda);
+        return;
+    }
+
+    ops::ExpertRoutes routes{
+        workspace.alloc(DType::I32, {K, M}),
+        workspace.alloc(DType::FP32, {K, M}),
+    };
+    Tensor shared_coeff = workspace.alloc(DType::FP32, {M});
+    const ops::RouteProfile route_profile{H, E, K};
+    ops::topk_softmax_route(input, route_profile, p.control, routes, shared_coeff, validity,
+                            workspace, cuda);
+    if (selected_ids && selected_ids->data) {
+        copy_bytes_async({selected_ids->data, selected_ids->bytes(), cuda.device()},
+                         {routes.ids.data, routes.ids.bytes(), cuda.device()}, cuda);
+    }
+
+    const ops::CudaSwiGLUExperts experts{p.resident, p.activation_calibration};
+    const ops::ScaledSwiGLUTerm shared_term{p.shared, shared_coeff};
+
+    // Pass A: Shared MLP -> output, then SharedMlp subspace projection (w_shared + row_norm_scale).
+    ops::routed_swiglu(input, p.profile.routed, experts, routes,
+                       {ops::ExpertSubsetKind::None, {}}, shared_term, ops::MoeEpilogue::Write,
+                       output, workspace, cuda);
+    ops::subspace_project(output, nullptr, ops::SubspaceTarget::SharedMlp, layer, subspace_slots,
+                          row_bindings, tokens_per_row, token_to_row, cuda);
+
+    // Scratch for routed passes.
+    Tensor routed_tmp = workspace.alloc(DType::BF16, {H, M});
+
+    // Pass B: MaskOnes routed experts -> routed_tmp, project RoutedMlp, accumulate into output.
+    ops::routed_swiglu(input, p.profile.routed, experts, routes,
+                       {ops::ExpertSubsetKind::MaskOnes, layer_mask}, ops::MoeEpilogue::Write,
+                       routed_tmp, workspace, cuda);
+    ops::subspace_project(routed_tmp, &output, ops::SubspaceTarget::RoutedMlp, layer,
+                          subspace_slots, row_bindings, tokens_per_row, token_to_row, cuda);
+
+    // Pass C: MaskZeros routed experts -> routed_tmp, project RoutedMlpUnmasked (projects unmasked
+    // rows, leaves masked rows' 0-bit experts untouched), accumulate into output.
+    ops::routed_swiglu(input, p.profile.routed, experts, routes,
+                       {ops::ExpertSubsetKind::MaskZeros, layer_mask}, ops::MoeEpilogue::Write,
+                       routed_tmp, workspace, cuda);
+    ops::subspace_project(routed_tmp, &output, ops::SubspaceTarget::RoutedMlpUnmasked, layer,
+                          subspace_slots, row_bindings, tokens_per_row, token_to_row, cuda);
 }
 
 void project_head(const Tensor& sample, const LinearParameters& head, Tensor& logits,

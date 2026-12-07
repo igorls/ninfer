@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/ops/overlay.h"
 #include "ninfer/ops/ragged.h"
 
 #include "core/arena.h"
@@ -70,7 +71,8 @@ struct U4z8EmbeddingShard {
 void ngram_embedding_lookup(const Tensor& token_ids, const Tensor& valid_columns,
                             const NgramTokenTailView& before, const NgramHashParameters& hash,
                             std::int32_t eos, std::span<const Nf4EmbeddingShard> shards,
-                            Tensor& embedding, CudaExecutionView execution);
+                            Tensor& embedding, CudaExecutionView execution,
+                            const PleEngramOverlayView* engram = nullptr);
 void ngram_embedding_lookup(const Tensor& token_ids, const Tensor& valid_columns,
                             const NgramTokenTailView& before, const NgramHashParameters& hash,
                             std::int32_t eos, std::span<const U4z8EmbeddingShard> shards,
@@ -279,7 +281,8 @@ void ple_state_extract(const ConstPleConvStateView& before, const PleConvRecordR
 void ngram_embedding_lookup(const Tensor& token_ids, const RaggedSequenceView& ragged,
                             const NgramTokenTailView& before, const NgramHashParameters& hash,
                             std::int32_t eos, std::span<const Nf4EmbeddingShard> shards,
-                            Tensor& embedding, CudaExecutionView execution);
+                            Tensor& embedding, CudaExecutionView execution,
+                            const PleEngramOverlayView* engram = nullptr);
 void ngram_embedding_lookup(const Tensor& token_ids, const RaggedSequenceView& ragged,
                             const NgramTokenTailView& before, const NgramHashParameters& hash,
                             std::int32_t eos, std::span<const U4z8EmbeddingShard> shards,
@@ -321,5 +324,15 @@ void ple_gate_conv_add(const PleProjectionView& projected, const Tensor& residua
                        const std::variant<PleConvRecordWindowView, PleConvStateUpdate>& destination,
                        Tensor& updated_residual, const PleConvNormOutput* norm,
                        MemoryArena& workspace, CudaExecutionView execution);
+
+// Exact device-to-device gather/scatter of `count` 72-byte NF4 PLE rows (width=128).
+// `device_pointers` holds `count` contiguous 8-byte-aligned device uint64_t byte addresses
+// pointing into resident NF4 shard pages (each destination/source row is 8-byte aligned and
+// mutually disjoint for scatter). `packed_rows` holds `count * 72` contiguous 8-byte-aligned
+// bytes on execution.device(). No workspace or host synchronization is performed.
+void ple_gather_rows_72(ConstMemorySpan device_pointers, MemorySpan packed_rows,
+                        std::uint32_t count, CudaExecutionView execution);
+void ple_scatter_rows_72(ConstMemorySpan device_pointers, ConstMemorySpan packed_rows,
+                         std::uint32_t count, CudaExecutionView execution);
 
 } // namespace ninfer::ops

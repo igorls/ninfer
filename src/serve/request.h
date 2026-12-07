@@ -216,6 +216,10 @@ struct GenerationRequest {
     ninfer::PromptContinuationMode continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
     bool allow_engine_automatic_shared_prefixes = true;
     SamplingParams sampling;
+    // Per-request runtime overlays (subspace_v1, ple_engram_v1). Empty with overlays_explicit=true
+    // forces Stock even when the server has a default overlay configured.
+    std::vector<ninfer::OverlayRequestBinding> overlays;
+    bool overlays_explicit = false;
 
     [[nodiscard]] bool uses_tools() const noexcept {
         return !tools.empty() && tool_choice.mode != ToolChoiceMode::None &&

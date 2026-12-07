@@ -641,6 +641,279 @@ nlohmann::json DashboardServer::state_json() {
             {"log_tail", log}};
 }
 
+nlohmann::json DashboardServer::overlays_json() const {
+    const ParsedEngineArgs parsed     = parse_engine_args(cfg_.engine.args);
+    const std::string active_artifact = parsed.artifact;
+    std::string active_art_id         = artifact_id_hex(active_artifact);
+    std::string effective_dir         = cfg_.overlays_dir;
+    if (effective_dir.empty() && !active_artifact.empty()) {
+        std::error_code ec;
+        const auto parent = std::filesystem::path(active_artifact).parent_path();
+        if (!parent.empty() && std::filesystem::is_directory(parent, ec)) {
+            effective_dir = parent.string();
+        }
+    }
+
+    const auto live = fetch_engine_overlays(child_.config().engine);
+    nlohmann::json loaded_json       = nlohmann::json::array();
+    nlohmann::json default_live_json = nlohmann::json::array();
+    std::string model_id             = artifact_model_identity(active_artifact);
+    const bool engine_ok             = live.reachable && live.status == 200 && live.body.is_object();
+    if (engine_ok) {
+        if (live.body.contains("base_artifact_id") && live.body.at("base_artifact_id").is_string() &&
+            !live.body.at("base_artifact_id").get_ref<const std::string&>().empty()) {
+            active_art_id = live.body.at("base_artifact_id").get<std::string>();
+        }
+        if (live.body.contains("model_id") && live.body.at("model_id").is_string() &&
+            !live.body.at("model_id").get_ref<const std::string&>().empty()) {
+            model_id = live.body.at("model_id").get<std::string>();
+        }
+        if (live.body.contains("overlays") && live.body.at("overlays").is_array()) {
+            loaded_json = live.body.at("overlays");
+        }
+        if (live.body.contains("default_overlays") && live.body.at("default_overlays").is_array()) {
+            default_live_json = live.body.at("default_overlays");
+        }
+    }
+
+    const auto scanned             = scan_overlays_dir(effective_dir, active_art_id);
+    nlohmann::json discovered_json = nlohmann::json::array();
+    for (const auto& entry : scanned) {
+        discovered_json.push_back({{"id", entry.id},
+                                   {"path", entry.path},
+                                   {"filename", entry.filename},
+                                   {"kind", entry.kind},
+                                   {"name", entry.name},
+                                   {"architecture", entry.architecture},
+                                   {"base_artifact_id", entry.base_artifact_id},
+                                   {"default_scale", entry.default_scale},
+                                   {"size_bytes", entry.size_bytes},
+                                   {"layer_count", entry.layer_count},
+                                   {"max_rank", entry.max_rank},
+                                   {"row_count", entry.row_count},
+                                   {"has_row_norm_scales", entry.has_row_norm_scales},
+                                   {"has_routed_expert_mask", entry.has_routed_expert_mask},
+                                   {"compatible", entry.compatible},
+                                   {"supported", entry.supported},
+                                   {"reason", entry.reason}});
+    }
+
+    return {
+        {"overlays_dir", cfg_.overlays_dir},
+        {"effective_overlays_dir", effective_dir},
+        {"active_artifact", active_artifact},
+        {"active_artifact_id", active_art_id},
+        {"model_id", model_id},
+        {"writable", !cfg_.source_path.empty()},
+        {"engine_reachable", engine_ok},
+        {"engine_error", engine_ok ? std::string{} : live.error},
+        {"autoload_overlays", cfg_.autoload_overlays},
+        {"default_overlay", cfg_.default_overlay},
+        {"default_overlays_live", std::move(default_live_json)},
+        {"loaded", std::move(loaded_json)},
+        {"discovered", std::move(discovered_json)},
+    };
+}
+
+DashboardServer::ConfigResult DashboardServer::overlay_load(const std::string& request_body) {
+    const auto body = nlohmann::json::parse(request_body, nullptr, false);
+    if (!body.is_object() || !body.contains("path") || !body.at("path").is_string() ||
+        body.at("path").get_ref<const std::string&>().empty()) {
+        return {400, {{"error", "path must be a non-empty string"}}};
+    }
+    const std::string path = body.at("path").get<std::string>();
+    std::string id         = body.value("id", "");
+    if (id.empty()) id = derive_supervisor_overlay_id(std::filesystem::path(path));
+    const bool autoload = body.value("autoload", true);
+
+    const auto resp = load_engine_overlay(child_.config().engine, id, path);
+    if (!resp.reachable) {
+        return {502, {{"error", "engine is not reachable (" + resp.error + ")"}}};
+    }
+    if (resp.status != 200) {
+        return {resp.status, {{"error", resp.error.empty() ? "engine rejected overlay" : resp.error},
+                              {"engine_body", resp.body}}};
+    }
+
+    if (autoload && !cfg_.source_path.empty()) {
+        SupervisorConfig next = cfg_;
+        const std::string spec = id + "=" + path;
+        const std::string prefix = id + "=";
+        std::erase_if(next.autoload_overlays, [&](const std::string& s) {
+            return s == spec || s.rfind(prefix, 0) == 0 || s == path;
+        });
+        next.autoload_overlays.push_back(spec);
+        sync_overlay_engine_args(next.engine.args, next);
+        for (auto& model : next.models) {
+            if (model.id == next.active_model) {
+                sync_overlay_engine_args(model.args, next);
+                break;
+            }
+        }
+        try {
+            save_config_json(cfg_.source_path, next, cfg_.source_stamp);
+            next.source_stamp = config_file_stamp(cfg_.source_path);
+            cfg_              = next;
+            child_.update_config(next);
+        } catch (const std::exception&) {
+            // Live load already succeeded; report state even if config write skipped.
+        }
+    }
+
+    auto out = overlays_json();
+    out["ok"] = true;
+    out["overlay"] = resp.body.contains("overlay") ? resp.body.at("overlay") : nlohmann::json::object();
+    return {200, std::move(out)};
+}
+
+DashboardServer::ConfigResult DashboardServer::overlay_unload(const std::string& request_body) {
+    const auto body = nlohmann::json::parse(request_body, nullptr, false);
+    if (!body.is_object() || !body.contains("id") || !body.at("id").is_string() ||
+        body.at("id").get_ref<const std::string&>().empty()) {
+        return {400, {{"error", "id must be a non-empty string"}}};
+    }
+    const std::string id = body.at("id").get<std::string>();
+    const auto resp      = unload_engine_overlay(child_.config().engine, id);
+    if (!resp.reachable) {
+        return {502, {{"error", "engine is not reachable (" + resp.error + ")"}}};
+    }
+    if (resp.status != 200) {
+        return {resp.status, {{"error", resp.error.empty() ? "engine refused unload" : resp.error},
+                              {"engine_body", resp.body}}};
+    }
+
+    if (!cfg_.source_path.empty()) {
+        SupervisorConfig next    = cfg_;
+        const std::string prefix = id + "=";
+        std::erase_if(next.autoload_overlays, [&](const std::string& s) {
+            return s.rfind(prefix, 0) == 0 ||
+                   derive_supervisor_overlay_id(std::filesystem::path(s)) == id;
+        });
+        // Rebuild default_overlay spec removing the unloaded id if it was part of the spec.
+        if (!next.default_overlay.empty()) {
+            std::vector<std::string> kept;
+            std::size_t pos = 0;
+            while (pos <= next.default_overlay.size()) {
+                const std::size_t plus = next.default_overlay.find('+', pos);
+                const std::string tok = plus == std::string::npos
+                                            ? next.default_overlay.substr(pos)
+                                            : next.default_overlay.substr(pos, plus - pos);
+                const std::size_t at  = tok.find('@');
+                const std::string tid = at == std::string::npos ? tok : tok.substr(0, at);
+                if (!tok.empty() && tid != id) kept.push_back(tok);
+                if (plus == std::string::npos) break;
+                pos = plus + 1;
+            }
+            next.default_overlay.clear();
+            for (std::size_t i = 0; i < kept.size(); ++i) {
+                if (i > 0) next.default_overlay.push_back('+');
+                next.default_overlay += kept[i];
+            }
+        }
+        sync_overlay_engine_args(next.engine.args, next);
+        for (auto& model : next.models) {
+            if (model.id == next.active_model) {
+                sync_overlay_engine_args(model.args, next);
+                break;
+            }
+        }
+        try {
+            save_config_json(cfg_.source_path, next, cfg_.source_stamp);
+            next.source_stamp = config_file_stamp(cfg_.source_path);
+            cfg_              = next;
+            child_.update_config(next);
+        } catch (const std::exception&) {}
+    }
+
+    auto out     = overlays_json();
+    out["ok"]    = true;
+    out["unloaded"] = id;
+    return {200, std::move(out)};
+}
+
+DashboardServer::ConfigResult DashboardServer::overlay_set_default(const std::string& request_body) {
+    const auto body = nlohmann::json::parse(request_body, nullptr, false);
+    if (!body.is_object()) {
+        return {400, {{"error", "request body must be a JSON object"}}};
+    }
+    nlohmann::json engine_payload;
+    std::string spec_to_save;
+    if (body.contains("spec") && body.at("spec").is_string()) {
+        spec_to_save   = body.at("spec").get<std::string>();
+        engine_payload = {{"spec", spec_to_save}};
+    } else if (body.contains("overlays") && body.at("overlays").is_array()) {
+        engine_payload = {{"overlays", body.at("overlays")}};
+        for (std::size_t i = 0; i < body.at("overlays").size(); ++i) {
+            const auto& item = body.at("overlays")[i];
+            if (!item.is_object() || !item.contains("id") || !item.at("id").is_string()) continue;
+            if (!spec_to_save.empty()) spec_to_save.push_back('+');
+            spec_to_save += item.at("id").get<std::string>();
+            if (item.contains("scale") && item.at("scale").is_number()) {
+                char buf[32]{};
+                std::snprintf(buf, sizeof(buf), "%.4g", item.at("scale").get<double>());
+                spec_to_save += "@";
+                spec_to_save += buf;
+            }
+        }
+    } else {
+        return {400, {{"error", "provide 'spec' string or 'overlays' array"}}};
+    }
+
+    const auto resp = set_engine_default_overlay(child_.config().engine, engine_payload);
+    if (!resp.reachable) {
+        return {502, {{"error", "engine is not reachable (" + resp.error + ")"}}};
+    }
+    if (resp.status != 200) {
+        return {resp.status, {{"error", resp.error.empty() ? "engine rejected default overlay" : resp.error},
+                              {"engine_body", resp.body}}};
+    }
+
+    if (!cfg_.source_path.empty()) {
+        SupervisorConfig next = cfg_;
+        next.default_overlay  = (spec_to_save == "stock" || spec_to_save == "STOCK") ? "" : spec_to_save;
+        sync_overlay_engine_args(next.engine.args, next);
+        for (auto& model : next.models) {
+            if (model.id == next.active_model) {
+                sync_overlay_engine_args(model.args, next);
+                break;
+            }
+        }
+        try {
+            save_config_json(cfg_.source_path, next, cfg_.source_stamp);
+            next.source_stamp = config_file_stamp(cfg_.source_path);
+            cfg_              = next;
+            child_.update_config(next);
+        } catch (const std::exception&) {}
+    }
+
+    auto out  = overlays_json();
+    out["ok"] = true;
+    return {200, std::move(out)};
+}
+
+DashboardServer::ConfigResult DashboardServer::overlay_save_config(const std::string& request_body) {
+    const auto body = nlohmann::json::parse(request_body, nullptr, false);
+    if (!body.is_object() || !body.contains("overlays_dir") || !body.at("overlays_dir").is_string()) {
+        return {400, {{"error", "overlays_dir must be a string"}}};
+    }
+    if (cfg_.source_path.empty()) {
+        return {409, {{"error", "this supervisor has no config file to write to"}}};
+    }
+    SupervisorConfig next = cfg_;
+    next.overlays_dir     = body.at("overlays_dir").get<std::string>();
+    try {
+        save_config_json(cfg_.source_path, next, cfg_.source_stamp);
+    } catch (const std::exception& ex) {
+        return {500, {{"error", ex.what()}}};
+    }
+    next.source_stamp = config_file_stamp(cfg_.source_path);
+    cfg_              = next;
+    child_.update_config(next);
+    auto out  = overlays_json();
+    out["ok"] = true;
+    return {200, std::move(out)};
+}
+
 void DashboardServer::stop() {
     stop_ = true;
     if (server_ != nullptr) { static_cast<httplib::Server*>(server_)->stop(); }
@@ -839,6 +1112,45 @@ void DashboardServer::run() {
         res.status                = result.status;
         res.set_content(result.body.dump(), "application/json; charset=utf-8");
     });
+
+    // Runtime overlays: scan overlays_dir + query/mutate live engine /admin/overlays without
+    // restarting base weights.
+    svr.Get("/api/overlays", [this](const httplib::Request& req, httplib::Response& res) {
+        if (!control_allowed(req.remote_addr)) {
+            res.status = 403;
+            res.set_content(nlohmann::json{{"error", "overlays are loopback-only"}}.dump(),
+                            "application/json; charset=utf-8");
+            return;
+        }
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(overlays_json().dump(), "application/json; charset=utf-8");
+    });
+    const auto post_overlay = [this, &svr](const char* path,
+                                           ConfigResult (DashboardServer::*fn)(const std::string&)) {
+        svr.Post(path, [this, fn](const httplib::Request& req, httplib::Response& res) {
+            if (!control_allowed(req.remote_addr)) {
+                res.status = 403;
+                res.set_content(nlohmann::json{{"error", "overlays are loopback-only"}}.dump(),
+                                "application/json; charset=utf-8");
+                return;
+            }
+            if (!supervisor_control_header_ok(
+                    req.get_header_value(std::string(kSupervisorControlHeader)))) {
+                res.status = 403;
+                res.set_content(nlohmann::json{{"error", "missing X-NInfer-Supervisor header"}}.dump(),
+                                "application/json; charset=utf-8");
+                return;
+            }
+            const ConfigResult result = (this->*fn)(req.body);
+            res.status                = result.status;
+            res.set_header("Cache-Control", "no-store");
+            res.set_content(result.body.dump(), "application/json; charset=utf-8");
+        });
+    };
+    post_overlay("/api/overlays/load", &DashboardServer::overlay_load);
+    post_overlay("/api/overlays/unload", &DashboardServer::overlay_unload);
+    post_overlay("/api/overlays/default", &DashboardServer::overlay_set_default);
+    post_overlay("/api/overlays/config", &DashboardServer::overlay_save_config);
 
     // The dashboard's API test bench: the engine's own routes, with the supervisor's
     // key, from the dashboard's origin.

@@ -184,6 +184,70 @@ bool apply_engine_idle_unload(const EngineSpec& engine, int minutes) {
     return result && result->status == 200;
 }
 
+namespace {
+
+EngineJsonResponse parse_engine_json_result(const httplib::Result& result) {
+    EngineJsonResponse out;
+    if (!result) {
+        out.error = httplib::to_string(result.error());
+        return out;
+    }
+    out.reachable = true;
+    out.status    = result->status;
+    auto parsed   = nlohmann::json::parse(result->body, nullptr, false);
+    if (!parsed.is_discarded()) {
+        out.body = std::move(parsed);
+    } else {
+        out.body = nlohmann::json{{"raw", result->body}};
+    }
+    if (out.status >= 400) {
+        if (out.body.is_object() && out.body.contains("error") &&
+            out.body.at("error").is_object() && out.body.at("error").contains("message") &&
+            out.body.at("error").at("message").is_string()) {
+            out.error = out.body.at("error").at("message").get<std::string>();
+        } else {
+            out.error = "engine returned HTTP " + std::to_string(out.status);
+        }
+    }
+    return out;
+}
+
+httplib::Client make_admin_client(const EngineSpec& engine, int read_timeout_s) {
+    httplib::Client client(engine_connect_host(engine), engine.engine_port);
+    client.set_connection_timeout(std::chrono::seconds(2));
+    client.set_read_timeout(std::chrono::seconds(read_timeout_s));
+    const std::string key = read_api_key_quiet(engine.api_key_file);
+    if (!key.empty()) { client.set_bearer_token_auth(key); }
+    return client;
+}
+
+} // namespace
+
+EngineJsonResponse fetch_engine_overlays(const EngineSpec& engine) {
+    auto client = make_admin_client(engine, 5);
+    return parse_engine_json_result(client.Get("/admin/overlays"));
+}
+
+EngineJsonResponse load_engine_overlay(const EngineSpec& engine, const std::string& id,
+                                       const std::string& path) {
+    auto client = make_admin_client(engine, 30);
+    return parse_engine_json_result(
+        client.Post("/admin/overlays", nlohmann::json{{"id", id}, {"path", path}}.dump(),
+                    "application/json"));
+}
+
+EngineJsonResponse unload_engine_overlay(const EngineSpec& engine, const std::string& id) {
+    auto client = make_admin_client(engine, 30);
+    return parse_engine_json_result(client.Delete("/admin/overlays/" + id));
+}
+
+EngineJsonResponse set_engine_default_overlay(const EngineSpec& engine,
+                                              const nlohmann::json& payload) {
+    auto client = make_admin_client(engine, 15);
+    return parse_engine_json_result(
+        client.Post("/admin/overlays/default", payload.dump(), "application/json"));
+}
+
 void add_engine_bench_routes(httplib::Server& server, EngineSpecProvider engine,
                              const std::atomic<bool>& stopping,
                              std::function<bool(const std::string& remote)> local_peer) {

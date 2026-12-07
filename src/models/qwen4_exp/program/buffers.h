@@ -14,7 +14,7 @@ struct BatchLayout {
     std::optional<TensorRegion> visual_indices;
     TensorRegion live_rows, valid_columns, source_offsets, destination_offsets, main_tables;
     TensorRegion base_positions, record_offsets, accepted_columns, count_columns;
-    TensorRegion raw_tail, raw_tail_offsets, count_slots, sampling_positions;
+    TensorRegion raw_tail, raw_tail_offsets, count_slots, sampling_positions, row_overlays;
     std::uint32_t max_positions;
 };
 
@@ -48,6 +48,7 @@ struct PackedInputLayout {
     TensorRegion cu_seqlens, seq_lengths, token_to_seq;
     TensorRegion source_offsets, destination_offsets, table_rows;
     std::optional<TensorRegion> raw_tail, raw_tail_offsets;
+    TensorRegion row_overlays;
     LayoutRegion ingress;
 };
 
@@ -65,6 +66,7 @@ struct BufferLayout {
     std::optional<TensorRegion> pending_conditioning;
     QsaRecordLayout main_qsa;
     TensorRegion ple_records;
+    TensorRegion overlay_expert_masks;
     std::optional<GdnReplayRecordLayout> gdn_records;
     std::optional<MtpBufferLayout> mtp;
     std::optional<DFlash2BufferLayout> dflash2;

@@ -39,6 +39,29 @@ struct BfloatResult {
     }
 };
 
+struct Split3BfloatResult {
+    __nv_bfloat16* shared       = nullptr;
+    __nv_bfloat16* routed_ones  = nullptr;
+    __nv_bfloat16* routed_zeros = nullptr;
+    const int* ids              = nullptr;
+    const int* expert_mask      = nullptr;
+    TokenValidity validity{};
+
+    __device__ __forceinline__ bool is_live(int token) const { return validity.contains(token); }
+
+    __device__ __forceinline__ bool expert_is_one(int expert_id) const {
+        return expert_id >= 0 && (!expert_mask || expert_mask[expert_id] != 0);
+    }
+
+    __device__ __forceinline__ void store3(std::int64_t index, float sh, float r1, float r0,
+                                           bool live) const {
+        const __nv_bfloat16 zero = __float2bfloat16_rn(0.0F);
+        shared[index]            = live ? __float2bfloat16_rn(sh) : zero;
+        routed_ones[index]       = live ? __float2bfloat16_rn(r1) : zero;
+        routed_zeros[index]      = live ? __float2bfloat16_rn(r0) : zero;
+    }
+};
+
 template <class Function>
 void with_output(Tensor& output, MoeEpilogue epilogue, Function&& function,
                  TokenValidity validity = {}) {

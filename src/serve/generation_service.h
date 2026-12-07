@@ -166,6 +166,30 @@ public:
         return engine_->run_at_quiescence(std::move(work));
     }
 
+    [[nodiscard]] ninfer::PlePatchResult
+    patch_ple_rows(std::string_view overlay_id, std::span<const ninfer::PleRowPatch> rows,
+                   bool invalidate_prefix_cache = true) const {
+        return engine_->patch_ple_rows(overlay_id, rows, invalidate_prefix_cache);
+    }
+
+    [[nodiscard]] ninfer::PlePatchResult
+    revert_ple_rows(std::string_view overlay_id, bool invalidate_prefix_cache = true) const {
+        return engine_->revert_ple_rows(overlay_id, invalidate_prefix_cache);
+    }
+
+    [[nodiscard]] ninfer::OverlaySlotInfo load_overlay(std::string_view id,
+                                                       const std::string& path) const {
+        return engine_->load_overlay(id, path);
+    }
+
+    void unload_overlay(std::string_view id) const { engine_->unload_overlay(id); }
+
+    [[nodiscard]] std::vector<ninfer::OverlaySlotInfo> list_overlays() const {
+        return engine_->list_overlays();
+    }
+
+    [[nodiscard]] std::string artifact_id_hex() const { return engine_->artifact_id_hex(); }
+
     [[nodiscard]] ninfer::ModelSamplingDefaults sampling_defaults() const {
         return engine_->sampling_defaults();
     }

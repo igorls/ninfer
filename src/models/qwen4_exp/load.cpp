@@ -162,6 +162,8 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
                                            [&](std::size_t i) -> const WeightParent& {
                                                return parent(plan.selection_->ple[i]);
                                            });
+        out->overlays_ = std::make_unique<OverlayRegistry>(out->definition_->config(),
+                                                           out->definition_->artifact_id(), device);
         return out;
     }
     std::vector<PendingWeight> pending;
@@ -185,6 +187,8 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
                     out->definition_->ple_parameters().shards.at(shard_id).object);
             });
     }
+    out->overlays_ = std::make_unique<OverlayRegistry>(out->definition_->config(),
+                                                       out->definition_->artifact_id(), device);
     return out;
 }
 

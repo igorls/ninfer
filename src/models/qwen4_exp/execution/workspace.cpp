@@ -137,6 +137,37 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
         scratch(hc_workspace(layer.moe_hc, lo, hi));
         scratch(moe::workspace_bytes(layer.moe.math, ops::MoeEpilogue::Write, minimum, columns,
                                      layer.moe.subset));
+        if (!mtp && layer.moe.subset == ops::ExpertSubsetKind::All) {
+            if (ops::topk_softmax_swiglu_moe_supports_split3(layer.moe.math)) {
+                auto scope    = a.scope();
+                const auto& r = layer.moe.math.routed;
+                (void)a.alloc(DType::BF16, {r.ffn.hidden, columns});
+                (void)a.alloc(DType::BF16, {r.ffn.hidden, columns});
+                (void)a.alloc(DType::BF16, {r.ffn.hidden, columns});
+                scratch(ops::topk_softmax_swiglu_moe_workspace_capacity_bytes(
+                    layer.moe.math, ops::ExpertSubsetKind::All, ops::MoeEpilogue::Write, minimum,
+                    columns));
+            } else {
+                auto scope    = a.scope();
+                const auto& r = layer.moe.math.routed;
+                (void)a.alloc(DType::I32, {r.top_k, columns});
+                (void)a.alloc(DType::FP32, {r.top_k, columns});
+                (void)a.alloc(DType::FP32, {columns});
+                (void)a.alloc(DType::BF16, {r.ffn.hidden, columns});
+                const ops::RouteProfile route_profile{r.ffn.hidden, r.experts, r.top_k};
+                scratch(ops::topk_softmax_route_workspace_capacity_bytes(route_profile, minimum,
+                                                                         columns));
+                scratch(ops::routed_swiglu_workspace_capacity_bytes(
+                    r, layer.moe.math.shared, ops::ExpertSubsetKind::None, DType::BF16,
+                    ops::MoeEpilogue::Write, minimum, columns));
+                scratch(ops::routed_swiglu_workspace_capacity_bytes(
+                    r, ops::ExpertSubsetKind::MaskOnes, DType::BF16, ops::MoeEpilogue::Write,
+                    minimum, columns));
+                scratch(ops::routed_swiglu_workspace_capacity_bytes(
+                    r, ops::ExpertSubsetKind::MaskZeros, DType::BF16, ops::MoeEpilogue::Write,
+                    minimum, columns));
+            }
+        }
         if (!mtp && offload) {
             scratch(offload->workspace_bytes(layer.moe.bank, minimum, columns, !prefill));
         }

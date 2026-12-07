@@ -377,6 +377,15 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         case Field::RerankModelId:
             value = server->rerank_model_id;
             break;
+        case Field::Overlays:
+            value = server->overlays;
+            break;
+        case Field::OverlayDir:
+            value = server->overlay_dir.string();
+            break;
+        case Field::DefaultOverlay:
+            value = server->default_overlay;
+            break;
         case Field::Count:
             continue;
         }
