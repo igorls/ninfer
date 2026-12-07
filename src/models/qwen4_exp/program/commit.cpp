@@ -371,24 +371,33 @@ void RankProgramImpl::append_dflash2_prefill_context() {
             return;
         }
         // Slice the trailing <= sliding_window tokens per segment so no two writes collide
-        // on the same cyclic ring slot (pos % sliding_window).
+        // on the same cyclic ring slot (pos % sliding_window). Index distinct pinned host/device
+        // slots per segment so async H2D transfers cannot race across iterations.
         auto all_features = device_tensor(df.prefill_features).slice(1, 0, f.tokens);
-        auto count_host   = static_cast<std::int32_t*>(host_tensor(df.extents).data);
-        auto count_dev    = device_tensor(df.extents).slice(0, 0, 1);
-        auto dest_host    = static_cast<std::int64_t*>(host_tensor(io.commit_destination_offsets).data);
-        auto dest_dev     = device_tensor(io.commit_destination_offsets).slice(0, 0, 1);
-        for (std::uint32_t b : packed.segments) {
-            const auto seg_len = static_cast<std::uint32_t>(f.rows[b].ids.size());
+        auto* count_host  = static_cast<std::int32_t*>(host_tensor(df.extents).data);
+        auto* dest_host   = static_cast<std::int64_t*>(host_tensor(io.commit_destination_offsets).data);
+        auto counts_dev   = device_tensor(df.extents);
+        auto dests_dev    = device_tensor(io.commit_destination_offsets);
+        const auto capacity = std::min<std::size_t>(static_cast<std::size_t>(counts_dev.ne[0]),
+                                                    static_cast<std::size_t>(dests_dev.ne[0]));
+        if (packed.segments.size() > capacity || packed.segments.size() > f.physical.rows) {
+            throw std::logic_error("packed DFlash2 segments exceed commit buffer capacity");
+        }
+        for (std::size_t s = 0; s < packed.segments.size(); ++s) {
+            const std::uint32_t b = packed.segments[s];
+            const auto seg_len    = static_cast<std::uint32_t>(f.rows[b].ids.size());
             if (!seg_len) continue;
             const auto tail    = std::min(seg_len, window);
             const auto seg_end = static_cast<std::uint32_t>(packed.last_columns[b] + 1);
             const auto begin   = seg_end - tail;
-            *count_host        = static_cast<std::int32_t>(tail);
-            *dest_host         = f.rows[b].states.at(rank).destination;
+            count_host[s]      = static_cast<std::int32_t>(tail);
+            dest_host[s]       = f.rows[b].states.at(rank).destination;
+            auto count_dev     = counts_dev.slice(0, static_cast<int>(s), 1);
+            auto dest_dev      = dests_dev.slice(0, static_cast<int>(s), 1);
             copy_bytes_async({count_dev.data, sizeof(std::int32_t), cuda.device()},
-                             {count_host, sizeof(std::int32_t), Device::cpu(), true}, cuda);
+                             {count_host + s, sizeof(std::int32_t), Device::cpu(), true}, cuda);
             copy_bytes_async({dest_dev.data, sizeof(std::int64_t), cuda.device()},
-                             {dest_host, sizeof(std::int64_t), Device::cpu(), true}, cuda);
+                             {dest_host + s, sizeof(std::int64_t), Device::cpu(), true}, cuda);
             auto feat_slice =
                 all_features.slice(1, begin, tail).view({feat_width, static_cast<int>(tail), 1});
             auto pos_slice =
