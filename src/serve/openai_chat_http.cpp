@@ -42,6 +42,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             resolve_model_and_overlays(request.model, served_model_names_, json_overlays);
         request.model = resolved_model.public_model;
         apply_request_overlays(request.generation, resolved_model.explicit_overlays);
+        apply_kb_cartridges(request.generation);
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());
         return;

@@ -36,6 +36,7 @@ struct RequestLogContext {
     std::string requested_model;
     std::vector<ninfer::OverlayRequestBinding> overlays;
     bool overlays_explicit                  = false;
+    std::optional<KbCartridgeStats> kb_cartridge;
     bool stream                             = false;
     std::size_t message_count               = 0;
     std::size_t media_item_count            = 0;
@@ -78,6 +79,7 @@ struct RequestRejectionLogContext {
     std::string requested_model;
     std::vector<ninfer::OverlayRequestBinding> overlays;
     bool overlays_explicit                  = false;
+    std::optional<KbCartridgeStats> kb_cartridge;
     bool stream                             = false;
     std::size_t message_count               = 0;
     std::size_t media_item_count            = 0;

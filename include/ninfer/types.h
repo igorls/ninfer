@@ -452,6 +452,7 @@ enum class OverlayKind : std::uint8_t {
     SubspaceV1,
     PleEngramV1,
     LoraV1,
+    KbCartridgeV1,
 };
 
 [[nodiscard]] inline constexpr const char* overlay_kind_name(OverlayKind kind) noexcept {
@@ -459,6 +460,7 @@ enum class OverlayKind : std::uint8_t {
     case OverlayKind::SubspaceV1: return "subspace_v1";
     case OverlayKind::PleEngramV1: return "ple_engram_v1";
     case OverlayKind::LoraV1: return "lora_v1";
+    case OverlayKind::KbCartridgeV1: return "kb_cartridge_v1";
     }
     return "unknown";
 }

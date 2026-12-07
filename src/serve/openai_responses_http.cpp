@@ -260,6 +260,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         apply_request_overlays(request.prompt.generation, resolved_model.explicit_overlays);
         resolved = resolve_openai_responses_prompt(request.prompt, openai_responses_store_, id,
                                                    request.store);
+        apply_kb_cartridges(resolved.generation);
     } catch (const ApiException& exception) {
         write_openai_error(res, responses_error(exception.error()));
         return;

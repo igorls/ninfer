@@ -23,6 +23,7 @@ add_library(ninfer_serve STATIC
   monitor.cpp
   metrics.cpp
   http_server.cpp
+  kb_cartridge.cpp
   llamacpp_props.cpp
   ninfer_hidden_states_http.cpp
   ninfer_overlays_http.cpp

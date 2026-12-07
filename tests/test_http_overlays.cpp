@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/overlays.h"
+#include "serve/kb_cartridge.h"
 #include "serve/ninfer_overlays.h"
 #include "serve/openai_common.h"
 
@@ -656,6 +657,284 @@ int test_models_list_overlay_aliases() {
     return failures;
 }
 
+int test_kb_cartridge_v1() {
+    int failures       = 0;
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const auto write_kb = [](const std::filesystem::path& p, const nlohmann::json& meta,
+                             const std::string& manifest_str,
+                             const std::string& tensor_dtype = "U8") {
+        nlohmann::json hdr = {
+            {"__metadata__", meta},
+            {"kb.manifest_json",
+             {{"dtype", tensor_dtype},
+              {"shape", {manifest_str.size()}},
+              {"data_offsets", {0, manifest_str.size()}}}},
+        };
+        const std::string hdr_str = hdr.dump();
+        const std::uint64_t n     = hdr_str.size();
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(&n), 8);
+        f.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
+        f.write(manifest_str.data(), static_cast<std::streamsize>(manifest_str.size()));
+    };
+
+    const auto vexor_path  = tmp_dir / "ninfer_test_vexordb.kb.ninfer-overlay";
+    const auto botany_path = tmp_dir / "ninfer_test_botany.kb-cartridge.ninfer-overlay";
+    const auto always_path = tmp_dir / "ninfer_test_always.kb.ninfer-overlay";
+    const auto bad_path    = tmp_dir / "ninfer_test_bad_kb.ninfer-overlay";
+
+    const nlohmann::json vexor_manifest = {
+        {"avg_doc_len", 48.5},
+        {"idf", {{"vexordb", 2.8}, {"grpc", 2.1}, {"9184", 3.0}, {"wal-z4", 3.2}, {"crc32c", 2.9}}},
+        {"chunks",
+         {{{"id", 0},
+           {"title", "VexorDB v4.2 Technical Reference"},
+           {"source", "kb_vexordb_api.md"},
+           {"text", "VexorDB v4.2 listens on gRPC port 9184 using WAL-Z4 with CRC32C checksums."},
+           {"entities", {"vexordb", "vexordb v4.2", "wal-z4", "raft-lite", "vql"}},
+           {"terms", {{"vexordb", 2}, {"grpc", 1}, {"9184", 1}, {"wal-z4", 1}, {"crc32c", 1}}},
+           {"doc_len", 45}}}},
+    };
+    const nlohmann::json botany_manifest = {
+        {"avg_doc_len", 30.0},
+        {"idf", {{"solanum", 1.2}, {"cryophyla", 4.0}, {"glacier", 2.5}, {"blue", 1.8}}},
+        {"chunks",
+         {{{"id", 0},
+           {"title", "Solanum Cryophyla Field Notes"},
+           {"source", "botany.md"},
+           {"text", "Solanum Cryophyla is a fictional alpine nightshade thriving at -18C."},
+           {"entities", {"solanum cryophyla"}},
+           {"terms", {{"solanum", 1}, {"cryophyla", 1}, {"alpine", 1}, {"nightshade", 1}}},
+           {"doc_len", 28}}}},
+    };
+    const nlohmann::json always_manifest = {
+        {"avg_doc_len", 10.0},
+        {"idf", {{"alpha", 1.5}}},
+        {"chunks",
+         {{{"id", 0},
+           {"title", "Pinned Briefing"},
+           {"source", "brief.md"},
+           {"text", "Codename Aurora launches Tuesday at 09:00 UTC."},
+           {"entities", {"codename aurora"}},
+           {"terms", {{"aurora", 1}, {"tuesday", 1}}},
+           {"doc_len", 8}}}},
+    };
+
+    write_kb(vexor_path,
+             {{"format", "ninfer_overlay_v1"},
+              {"kind", "kb_cartridge_v1"},
+              {"name", "vexordb-kb"},
+              {"architecture", "any"},
+              {"default_scale", "1.0"},
+              {"spec_json",
+               R"({"version":1,"top_k":3,"max_inject_chars":4000,"min_score":2.0,"min_term_hits":2,"always_inject_if_chars_le":0,"num_chunks":1})"}},
+             vexor_manifest.dump());
+    write_kb(botany_path,
+             {{"format", "ninfer_overlay_v1"},
+              {"kind", "kb_cartridge_v1"},
+              {"name", "botany-kb"},
+              {"architecture", "any"},
+              {"default_scale", "1.0"},
+              {"spec_json", R"({"version":1,"top_k":3,"min_score":2.0,"min_term_hits":2,"num_chunks":1})"}},
+             botany_manifest.dump());
+    write_kb(always_path,
+             {{"format", "ninfer_overlay_v1"},
+              {"kind", "kb_cartridge_v1"},
+              {"name", "always-kb"},
+              {"architecture", "any"},
+              {"default_scale", "1.0"},
+              {"spec_json", R"({"version":1,"always_inject_if_chars_le":512,"num_chunks":1})"}},
+             always_manifest.dump());
+
+    const auto peeked = peek_overlay_kind_from_file(vexor_path.string());
+    if (!peeked || *peeked != "kb_cartridge_v1") {
+        std::cerr << "FAIL: peek_overlay_kind_from_file failed for kb_cartridge_v1\n";
+        ++failures;
+    }
+    if (derive_overlay_id_from_path(vexor_path.string()) != "ninfer_test_vexordb" ||
+        derive_overlay_id_from_path(botany_path.string()) != "ninfer_test_botany") {
+        std::cerr << "FAIL: derive_overlay_id_from_path did not strip .kb / .kb-cartridge\n";
+        ++failures;
+    }
+
+    KbCartridgeStore store;
+    const auto v_info = store.load("vexordb_kb", vexor_path.string());
+    const auto b_info = store.load("botany_kb", botany_path.string());
+    const auto a_info = store.load("always_kb", always_path.string());
+    if (v_info.kind != ninfer::OverlayKind::KbCartridgeV1 || v_info.vram_bytes != 0 ||
+        v_info.layer_count != 0 || v_info.row_count != 1 || v_info.sha256.size() != 64 ||
+        b_info.row_count != 1 || a_info.row_count != 1) {
+        std::cerr << "FAIL: kb_cartridge_v1 loaded OverlaySlotInfo mismatch\n";
+        ++failures;
+    }
+
+    // Multi-cartridge + subspace_v1 composition
+    const auto spec_bindings = parse_overlay_spec("v04e+vexordb_kb+botany_kb@0.5");
+    std::vector<KbCartridgeBinding> kb_out;
+    std::vector<ninfer::OverlayRequestBinding> gpu_out;
+    store.partition_bindings(spec_bindings, kb_out, gpu_out);
+    if (kb_out.size() != 2 || gpu_out.size() != 1 || gpu_out[0].id != "v04e" ||
+        kb_out[0].cartridge->info.id != "vexordb_kb" || kb_out[0].scale != 1.0F ||
+        kb_out[1].cartridge->info.id != "botany_kb" || std::fabs(kb_out[1].scale - 0.5F) > 1e-6F) {
+        std::cerr << "FAIL: multi-cartridge + subspace_v1 partition_bindings mismatch\n";
+        ++failures;
+    }
+
+    const auto make_turn = [](ninfer::ChatRole role, std::string text) {
+        ChatTurn t;
+        t.role = role;
+        ContentPart p;
+        p.kind     = ContentKind::Text;
+        p.type_raw = "text";
+        p.text     = std::move(text);
+        t.content.push_back(std::move(p));
+        return t;
+    };
+
+    // Exact entity match injects B_user_prefix while leaving system turn untouched
+    {
+        std::vector<ChatTurn> msgs{
+            make_turn(ninfer::ChatRole::System, "You are a helpful assistant."),
+            make_turn(ninfer::ChatRole::User, "What port does VexorDB v4.2 use?"),
+        };
+        const auto stats = retrieve_and_inject_kb_cartridges(msgs, kb_out);
+        if (stats.matched_chunks != 1 || stats.top_score < 20.0 || stats.injected_chars == 0 ||
+            msgs[0].content[0].text != "You are a helpful assistant." ||
+            msgs[1].content[0].text.find("[Established Knowledge") != 0 ||
+            msgs[1].content[0].text.find("9184") == std::string::npos ||
+            msgs[1].content[0].text.find("What port does VexorDB v4.2 use?") == std::string::npos) {
+            std::cerr << "FAIL: VexorDB v4.2 entity match injection failed\n";
+            ++failures;
+        }
+    }
+
+    // Close-cousin rejection: Solanum tuberosum MUST NOT trigger Solanum Cryophyla;
+    // InfluxDB MUST NOT trigger VexorDB; substring "myvexordb" MUST NOT match "vexordb"
+    for (const char* q :
+         {"Tell me about Solanum tuberosum.", "How does InfluxDB store time series?",
+          "Does myvexordb work on ARM?"}) {
+        std::vector<ChatTurn> msgs{make_turn(ninfer::ChatRole::User, q)};
+        const auto stats = retrieve_and_inject_kb_cartridges(msgs, kb_out);
+        if (stats.matched_chunks != 0 || stats.injected_chars != 0 ||
+            msgs[0].content[0].text != q) {
+            std::cerr << "FAIL: close-cousin query triggered false positive: " << q << "\n";
+            ++failures;
+        }
+    }
+
+    // Positive check for Solanum Cryophyla
+    {
+        std::vector<ChatTurn> msgs{
+            make_turn(ninfer::ChatRole::User, "Describe Solanum Cryophyla habitat.")};
+        const auto stats = retrieve_and_inject_kb_cartridges(msgs, kb_out);
+        if (stats.matched_chunks != 1 ||
+            msgs[0].content[0].text.find("-18C") == std::string::npos) {
+            std::cerr << "FAIL: Solanum Cryophyla positive match failed\n";
+            ++failures;
+        }
+    }
+
+    // Multi-turn <80-char follow-up query window concatenates previous user turn
+    {
+        std::vector<ChatTurn> msgs{
+            make_turn(ninfer::ChatRole::User, "We are evaluating VexorDB v4.2 for storage."),
+            make_turn(ninfer::ChatRole::Assistant, "What would you like to know?"),
+            make_turn(ninfer::ChatRole::User, "what port does it use?"),
+        };
+        const auto stats = retrieve_and_inject_kb_cartridges(msgs, kb_out);
+        if (stats.matched_chunks != 1 ||
+            msgs[0].content[0].text != "We are evaluating VexorDB v4.2 for storage." ||
+            msgs[2].content[0].text.find("9184") == std::string::npos ||
+            msgs[2].content[0].text.find("what port does it use?") == std::string::npos) {
+            std::cerr << "FAIL: multi-turn short follow-up retrieval failed\n";
+            ++failures;
+        }
+    }
+
+    // scale=0.0f disables cartridge completely (bit-exact Stock)
+    {
+        std::vector<KbCartridgeBinding> zero_bindings = kb_out;
+        for (auto& b : zero_bindings) b.scale = 0.0F;
+        std::vector<ChatTurn> msgs{
+            make_turn(ninfer::ChatRole::User, "What port does VexorDB v4.2 use?")};
+        const auto stats = retrieve_and_inject_kb_cartridges(msgs, zero_bindings);
+        if (stats.matched_chunks != 0 || stats.injected_chars != 0 ||
+            msgs[0].content[0].text != "What port does VexorDB v4.2 use?") {
+            std::cerr << "FAIL: scale=0.0 kb_cartridge_v1 did not behave as exact no-op\n";
+            ++failures;
+        }
+    }
+
+    // Multimodal user message array injection preserves image parts and prepends to first text
+    {
+        ChatTurn mm;
+        mm.role = ninfer::ChatRole::User;
+        ContentPart img;
+        img.kind     = ContentKind::Image;
+        img.type_raw = "image_url";
+        mm.content.push_back(img);
+        ContentPart txt;
+        txt.kind     = ContentKind::Text;
+        txt.type_raw = "text";
+        txt.text     = "Check the WAL-Z4 config in this screenshot.";
+        mm.content.push_back(txt);
+        std::vector<ChatTurn> msgs{mm};
+        const auto stats = retrieve_and_inject_kb_cartridges(msgs, kb_out);
+        if (stats.matched_chunks != 1 || msgs[0].content.size() != 2 ||
+            msgs[0].content[0].kind != ContentKind::Image ||
+            msgs[0].content[1].kind != ContentKind::Text ||
+            msgs[0].content[1].text.find("[Established Knowledge") != 0 ||
+            msgs[0].content[1].text.find("Check the WAL-Z4 config") == std::string::npos) {
+            std::cerr << "FAIL: multimodal user array injection failed\n";
+            ++failures;
+        }
+    }
+
+    // always_inject_if_chars_le injects small cartridge on unrelated prompt
+    {
+        std::vector<KbCartridgeBinding> always_kb;
+        std::vector<ninfer::OverlayRequestBinding> gpu_none;
+        store.partition_bindings(parse_overlay_spec("always_kb"), always_kb, gpu_none);
+        std::vector<ChatTurn> msgs{make_turn(ninfer::ChatRole::User, "Hello world!")};
+        const auto stats = retrieve_and_inject_kb_cartridges(msgs, always_kb);
+        if (stats.matched_chunks != 1 || !gpu_none.empty() ||
+            msgs[0].content[0].text.find("Codename Aurora") == std::string::npos) {
+            std::cerr << "FAIL: always_inject_if_chars_le did not inject\n";
+            ++failures;
+        }
+    }
+
+    // Validation errors: bad version throws InvalidArgument
+    write_kb(bad_path,
+             {{"format", "ninfer_overlay_v1"},
+              {"kind", "kb_cartridge_v1"},
+              {"spec_json", R"({"version":2})"}},
+             vexor_manifest.dump());
+    bool rejected_bad_ver = false;
+    try {
+        (void)parse_kb_cartridge_file(bad_path.string());
+    } catch (const ninfer::OverlayError& ex) {
+        rejected_bad_ver = (ex.kind() == ninfer::OverlayErrorKind::InvalidArgument);
+    }
+    if (!rejected_bad_ver) {
+        std::cerr << "FAIL: invalid kb_cartridge_v1 version should throw InvalidArgument\n";
+        ++failures;
+    }
+
+    store.unload("vexordb_kb");
+    if (store.contains("vexordb_kb") || store.list().size() != 2) {
+        std::cerr << "FAIL: KbCartridgeStore::unload failed\n";
+        ++failures;
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(vexor_path, ec);
+    std::filesystem::remove(botany_path, ec);
+    std::filesystem::remove(always_path, ec);
+    std::filesystem::remove(bad_path, ec);
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -666,6 +945,7 @@ int main() {
     failures += test_model_alias_and_spec_routing();
     failures += test_overlay_signature_and_parser();
     failures += test_models_list_overlay_aliases();
+    failures += test_kb_cartridge_v1();
     if (failures != 0) {
         std::cerr << "ninfer_http_overlays_test FAILED (" << failures << ")\n";
         return 1;

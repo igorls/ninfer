@@ -1066,6 +1066,7 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
   .ov-badge.subspace{border-color:color-mix(in srgb,var(--s-accent) 45%,var(--s-border));color:var(--s-accent)}
   .ov-badge.engram{border-color:color-mix(in srgb,#2da44e 45%,var(--s-border));color:#2da44e}
   .ov-badge.lora{border-color:color-mix(in srgb,#d29922 45%,var(--s-border));color:#d29922}
+.ov-badge.kb{border-color:color-mix(in srgb,#8957e5 45%,var(--s-border));color:#8957e5}
   .ov-badge.live{background:color-mix(in srgb,var(--s-accent) 16%,transparent);border-color:var(--s-accent);color:var(--s-accent)}
   .ov-badge.warn{border-color:color-mix(in srgb,#cf222e 45%,var(--s-border));color:#cf222e}
   .ov-meta{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12px;color:var(--s-ink-2);font-variant-numeric:tabular-nums}
@@ -1593,8 +1594,8 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
         </section>
 
         <section class="s-section" id="set-overlays" aria-labelledby="set-overlays-title">
-          <header class="s-head"><h2 id="set-overlays-title">Runtime Overlays</h2><p class="s-lede">Hot-load subspace behavior profiles and PLE Engram memory cartridges without restarting the model or touching base weights.</p></header>
-          <div class="s-block" id="overlays-panel" data-find="overlays runtime subspace engram ple lora hot load scale default">
+          <header class="s-head"><h2 id="set-overlays-title">Runtime Overlays</h2><p class="s-lede">Hot-load subspace behavior profiles, knowledge cartridges, LoRA adapters, and PLE Engram overlays without restarting the model or touching base weights.</p></header>
+          <div class="s-block" id="overlays-panel" data-find="overlays runtime subspace engram ple lora kb cartridge knowledge hot load scale default">
             <div class="ov-toolbar">
               <label class="sr-only" for="ov-dir-input">Overlays directory</label>
               <input id="ov-dir-input" class="s-input" type="text" placeholder="Directory of .ninfer-overlay files (defaults to model folder)" spellcheck="false">
@@ -1622,6 +1623,13 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
                 <label class="s-help" for="ov-def-eng-scale" style="margin:0">Scale:</label>
                 <input id="ov-def-eng-scale" class="s-range" type="range" min="0" max="1" step="0.05" value="1" style="width:110px">
                 <code id="ov-def-eng-val" style="min-width:34px">1.00</code>
+              </div>
+              <div class="ov-default-row">
+                <label class="s-help" for="ov-def-kb" style="margin:0">KB Cartridge:</label>
+                <select id="ov-def-kb" class="s-input"></select>
+                <label class="s-help" for="ov-def-kb-scale" style="margin:0">Scale:</label>
+                <input id="ov-def-kb-scale" class="s-range" type="range" min="0" max="2" step="0.05" value="1" style="width:110px">
+                <code id="ov-def-kb-val" style="min-width:34px">1.00</code>
               </div>
               <div class="ov-actions">
                 <button id="ov-def-apply" class="s-btn s-btn-small s-primary" type="button">Apply default (live)</button>
@@ -8119,11 +8127,15 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     const subScale = Number($('ov-def-sub-scale').value);
     const engId = $('ov-def-engram').value;
     const engScale = Number($('ov-def-eng-scale').value);
+    const kbId = $('ov-def-kb').value;
+    const kbScale = Number($('ov-def-kb-scale').value);
     $('ov-def-sub-val').textContent = subScale.toFixed(2);
     $('ov-def-eng-val').textContent = engScale.toFixed(2);
+    $('ov-def-kb-val').textContent = kbScale.toFixed(2);
     const parts = [];
     if (subId) parts.push(Math.abs(subScale - 1) > 1e-4 ? `${subId}@${Number(subScale.toFixed(2))}` : subId);
     if (engId) parts.push(Math.abs(engScale - 1) > 1e-4 ? `${engId}@${Number(engScale.toFixed(2))}` : engId);
+    if (kbId) parts.push(Math.abs(kbScale - 1) > 1e-4 ? `${kbId}@${Number(kbScale.toFixed(2))}` : kbId);
     $('ov-alias-preview').textContent = parts.length ? `${base}:${parts.join('+')}` : `${base}:stock`;
   }
   function renderOverlays(data) {
@@ -8135,7 +8147,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     const loadedByPath = new Map(loadedList.map(x => [(x.path || '').toLowerCase(), x]));
     const artShort = data.active_artifact_id ? data.active_artifact_id.slice(0, 12) + '…' : 'unknown';
     $('ov-summary').textContent = (data.engine_reachable
-      ? `Active base artifact ${artShort} · ${loadedList.length} overlay(s) loaded in VRAM · scanning ${data.effective_overlays_dir || '(no directory)'}`
+      ? `Active base artifact ${artShort} · ${loadedList.length} overlay(s) loaded · scanning ${data.effective_overlays_dir || '(no directory)'}`
       : `Engine not reachable (${data.engine_error || 'stopped'}) · scanning ${data.effective_overlays_dir || '(no directory)'}`);
 
     const defLive = data.default_overlays_live || [];
@@ -8143,20 +8155,25 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
       ? defLive.map(d => d.id + (d.scale != null ? '@' + Number(d.scale).toFixed(2) : '')).join(' + ')
       : 'Stock';
 
-    const subSel = $('ov-def-subspace'), engSel = $('ov-def-engram');
-    const prevSub = subSel.value, prevEng = engSel.value;
+    const subSel = $('ov-def-subspace'), engSel = $('ov-def-engram'), kbSel = $('ov-def-kb');
+    const prevSub = subSel.value, prevEng = engSel.value, prevKb = kbSel.value;
     subSel.replaceChildren(new Option('None (Stock)', ''));
     engSel.replaceChildren(new Option('None (Stock)', ''));
+    kbSel.replaceChildren(new Option('None (Stock)', ''));
     loadedList.forEach(ov => {
       if (ov.kind === 'subspace_v1') subSel.append(new Option(`${ov.id} (slot ${ov.slot})`, ov.id));
       if (ov.kind === 'ple_engram_v1') engSel.append(new Option(`${ov.id} (slot ${ov.slot})`, ov.id));
+      if (ov.kind === 'kb_cartridge_v1') kbSel.append(new Option(`${ov.id} (${ov.chunk_count ?? ov.row_count ?? 0} chunks)`, ov.id));
     });
     const liveSub = defLive.find(d => (loadedById.get(d.id) || {}).kind === 'subspace_v1');
     const liveEng = defLive.find(d => (loadedById.get(d.id) || {}).kind === 'ple_engram_v1');
+    const liveKb = defLive.find(d => (loadedById.get(d.id) || {}).kind === 'kb_cartridge_v1');
     subSel.value = liveSub ? liveSub.id : (loadedById.has(prevSub) ? prevSub : '');
     engSel.value = liveEng ? liveEng.id : (loadedById.has(prevEng) ? prevEng : '');
+    kbSel.value = liveKb ? liveKb.id : (loadedById.has(prevKb) ? prevKb : '');
     $('ov-def-sub-scale').value = liveSub && liveSub.scale != null ? String(liveSub.scale) : '1';
     $('ov-def-eng-scale').value = liveEng && liveEng.scale != null ? String(liveEng.scale) : '1';
+    $('ov-def-kb-scale').value = liveKb && liveKb.scale != null ? String(liveKb.scale) : '1';
     $('ov-def-apply').disabled = overlaysBusy || !data.engine_reachable;
     $('ov-def-stock').disabled = overlaysBusy || !data.engine_reachable;
     updateOverlayAliasPreview();
@@ -8192,7 +8209,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
       const title = document.createElement('div'); title.className = 'ov-title';
       const nameSpan = document.createElement('span'); nameSpan.textContent = id;
       const kindBadge = document.createElement('span');
-      kindBadge.className = 'ov-badge ' + (kind === 'subspace_v1' ? 'subspace' : kind === 'ple_engram_v1' ? 'engram' : kind === 'lora_v1' ? 'lora' : '');
+      kindBadge.className = 'ov-badge ' + (kind === 'subspace_v1' ? 'subspace' : kind === 'ple_engram_v1' ? 'engram' : kind === 'lora_v1' ? 'lora' : kind === 'kb_cartridge_v1' ? 'kb' : '');
       kindBadge.textContent = kind;
       title.append(nameSpan, kindBadge);
       if (live) {
@@ -8239,6 +8256,10 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
         if ((live && live.has_routed_expert_mask) || (disc && disc.has_routed_expert_mask)) bits.push('expert mask');
       } else if (kind === 'ple_engram_v1') {
         bits.push(`${rows} PLE rows`);
+      } else if (kind === 'kb_cartridge_v1') {
+        bits.push(`${(live && live.chunk_count != null) ? live.chunk_count : rows} chunks · 0 VRAM (CPU)`);
+      } else if (kind === 'lora_v1') {
+        bits.push(`${layers}L · rank ≤ ${maxRank}`);
       }
       if (live && live.sha256) bits.push(`sha256 ${live.sha256.slice(0, 12)}`);
       if (live) bits.push(`active reqs: ${live.active_requests || 0}`);
@@ -8294,8 +8315,10 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
   $('ov-dir-save').onclick = () => overlayAction('/api/overlays/config', {overlays_dir: $('ov-dir-input').value.trim()});
   $('ov-def-subspace').onchange = updateOverlayAliasPreview;
   $('ov-def-engram').onchange = updateOverlayAliasPreview;
+  $('ov-def-kb').onchange = updateOverlayAliasPreview;
   $('ov-def-sub-scale').oninput = updateOverlayAliasPreview;
   $('ov-def-eng-scale').oninput = updateOverlayAliasPreview;
+  $('ov-def-kb-scale').oninput = updateOverlayAliasPreview;
   $('ov-alias-copy').onclick = () => {
     const txt = $('ov-alias-preview').textContent;
     if (txt && txt !== '—') navigator.clipboard.writeText(txt).then(() => notify('Copied ' + txt));
@@ -8304,6 +8327,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     const overlays = [];
     if ($('ov-def-subspace').value) overlays.push({id: $('ov-def-subspace').value, scale: Number($('ov-def-sub-scale').value)});
     if ($('ov-def-engram').value) overlays.push({id: $('ov-def-engram').value, scale: Number($('ov-def-eng-scale').value)});
+    if ($('ov-def-kb').value) overlays.push({id: $('ov-def-kb').value, scale: Number($('ov-def-kb-scale').value)});
     overlayAction('/api/overlays/default', {overlays});
   };
   $('ov-def-stock').onclick = () => overlayAction('/api/overlays/default', {overlays: []});

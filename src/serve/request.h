@@ -185,6 +185,13 @@ struct LogprobCandidate {
     std::optional<std::int64_t> token_id;
 };
 
+struct KbCartridgeStats {
+    std::uint32_t matched_chunks = 0;
+    double top_score             = 0.0;
+    std::size_t injected_chars   = 0;
+    std::uint64_t elapsed_us     = 0;
+};
+
 struct GenerationRequest {
     std::optional<OutputConstraint> constraint;
     std::string constraint_param;
@@ -217,9 +224,15 @@ struct GenerationRequest {
     ninfer::PromptContinuationMode continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
     bool allow_engine_automatic_shared_prefixes = true;
     SamplingParams sampling;
-    // Per-request runtime overlays (subspace_v1, ple_engram_v1). Empty with overlays_explicit=true
-    // forces Stock even when the server has a default overlay configured.
+    // Per-request GPU runtime overlays (subspace_v1, lora_v1, ple_engram_v1) passed to Engine.
+    // Empty with overlays_explicit=true forces Stock even when a default overlay is configured.
     std::vector<ninfer::OverlayRequestBinding> overlays;
+    // All bound overlays (GPU + host-CPU kb_cartridge_v1) preserved for observability logging.
+    std::vector<ninfer::OverlayRequestBinding> logged_overlays;
+    // Host-CPU kb_cartridge_v1 bindings resolved in serve layer (never sent to GPU Engine).
+    std::vector<ninfer::OverlayRequestBinding> kb_cartridge_overlays;
+    // Retrieval telemetry populated when >= 1 kb_cartridge_v1 overlay is bound on this request.
+    std::optional<KbCartridgeStats> kb_cartridge;
     bool overlays_explicit = false;
 
     [[nodiscard]] bool uses_tools() const noexcept {

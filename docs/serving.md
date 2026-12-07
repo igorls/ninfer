@@ -2288,6 +2288,8 @@ Qwen4Exp serving supports hot-loaded `.ninfer-overlay` v1 artifacts:
   `lora_B_shared`) — rank `1..256`, `BF16`/`F32` weights, optional `lora_bias`, `activation`
   `none`/`relu`/`silu`, and `norm_input`. Unknown `lora_v1` tensor targets return HTTP 501
   `unsupported`.
+- `kb_cartridge_v1`: host-CPU knowledge cartridges (`kb.manifest_json`) with entity + BM25
+  retrieval and `B_user_prefix` prompt injection (zero VRAM, composable with GPU overlays).
 
 Overlays validate `base_artifact_id` against the active `.ninfer` v3 artifact (when non-empty), run
 without modifying base weights, compose per request across `subspace_v1`, `lora_v1`, and

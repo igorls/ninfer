@@ -130,6 +130,8 @@ inline std::string derive_supervisor_overlay_id(const std::filesystem::path& pat
     strip_suffix(".subspace");
     strip_suffix(".ple-engram");
     strip_suffix(".lora");
+    strip_suffix(".kb-cartridge");
+    strip_suffix(".kb");
     std::string out;
     out.reserve(stem.size());
     for (const unsigned char c : stem) {
@@ -209,6 +211,7 @@ inline OverlayFileEntry inspect_overlay_file(const std::filesystem::path& path,
         std::set<std::string> lora_layers;
         bool lora_has_supported_target   = false;
         bool lora_has_unsupported_target = false;
+        bool kb_has_manifest             = false;
         for (auto it = hdr.begin(); it != hdr.end(); ++it) {
             const std::string& key = it.key();
             if (key == "__metadata__" || !it.value().is_object()) continue;
@@ -229,6 +232,8 @@ inline OverlayFileEntry inspect_overlay_file(const std::filesystem::path& path,
                     !it.value().at("shape").empty()) {
                     out.row_count = it.value().at("shape")[0].get<std::uint32_t>();
                 }
+            } else if (key == "kb.manifest_json") {
+                kb_has_manifest = true;
             } else if (out.kind == "lora_v1") {
                 const auto record_layer = [&]() {
                     const auto dot = key.find('.', 7);
@@ -279,6 +284,15 @@ inline OverlayFileEntry inspect_overlay_file(const std::filesystem::path& path,
         }
         if (out.kind == "lora_v1") {
             out.layer_count = static_cast<std::uint32_t>(lora_layers.size());
+        } else if (out.kind == "kb_cartridge_v1" && meta.contains("spec_json") &&
+                   meta.at("spec_json").is_string()) {
+            try {
+                const auto spec = nlohmann::json::parse(meta.at("spec_json").get<std::string>());
+                if (spec.is_object() && spec.contains("num_chunks") &&
+                    spec.at("num_chunks").is_number_unsigned()) {
+                    out.row_count = spec.at("num_chunks").get<std::uint32_t>();
+                }
+            } catch (...) {}
         }
         auto lower = [](std::string s) {
             for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -286,9 +300,12 @@ inline OverlayFileEntry inspect_overlay_file(const std::filesystem::path& path,
         };
         const bool lora_supported =
             (out.kind == "lora_v1") && lora_has_supported_target && !lora_has_unsupported_target;
-        out.supported =
-            (out.kind == "subspace_v1" || out.kind == "ple_engram_v1" || lora_supported);
-        if (!active_artifact_id.empty() && !out.base_artifact_id.empty() &&
+        const bool kb_supported = (out.kind == "kb_cartridge_v1") && kb_has_manifest;
+        const bool any_arch =
+            (out.kind == "kb_cartridge_v1") || lower(out.architecture) == "any";
+        out.supported = (out.kind == "subspace_v1" || out.kind == "ple_engram_v1" ||
+                         lora_supported || kb_supported);
+        if (!any_arch && !active_artifact_id.empty() && !out.base_artifact_id.empty() &&
             lower(out.base_artifact_id) != lower(active_artifact_id)) {
             out.compatible = false;
             out.reason     = "built for a different base artifact";
@@ -296,7 +313,9 @@ inline OverlayFileEntry inspect_overlay_file(const std::filesystem::path& path,
             out.compatible = true;
             out.reason     = out.kind == "lora_v1"
                                  ? "lora_v1 overlay uses unsupported tensor targets"
-                                 : "unsupported overlay kind '" + out.kind + "'";
+                                 : (out.kind == "kb_cartridge_v1"
+                                        ? "kb_cartridge_v1 missing kb.manifest_json tensor"
+                                        : "unsupported overlay kind '" + out.kind + "'");
         } else {
             out.compatible = true;
         }

@@ -996,7 +996,7 @@ void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) 
         make_service_models_list(served_model_names_, options_.rerank_model_id, unix_time_now(),
                                  loaded_unix_seconds_, options_.launch.engine.max_context);
     if (const auto resident = residency_->peek()) {
-        const auto overlays = service_->list_overlays();
+        const auto overlays = list_all_overlays();
         bool has_default_overlays = false;
         {
             std::lock_guard lock(overlays_mutex_);
@@ -1029,7 +1029,7 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
                 accepted = true;
                 if (!resolved.explicit_overlays->empty()) {
                     if (const auto resident = residency_->peek()) {
-                        const auto loaded = service_->list_overlays();
+                        const auto loaded = list_all_overlays();
                         for (const auto& req_ov : *resolved.explicit_overlays) {
                             const bool found = std::any_of(
                                 loaded.begin(), loaded.end(),

@@ -468,8 +468,22 @@ int main() {
         const Json def_start =
             Json::parse(format_request_start_json("serve-test", 2005, def_ctx));
         failures += check(def_start.at("request").at("overlays").size() == 1 &&
-                              def_start.at("request").at("overlays_source") == "server_default",
+                              def_start.at("request").at("overlays_source") == "server_default" &&
+                              !def_start.at("request").contains("kb_cartridge"),
                           "server_default overlay log fields mismatch");
+
+        RequestLogContext kb_ctx = context;
+        kb_ctx.requested_model   = "Qwen4-35B-A3B:vexordb_kb";
+        kb_ctx.overlays          = {{"vexordb_kb", std::nullopt}};
+        kb_ctx.overlays_explicit = true;
+        kb_ctx.kb_cartridge      = KbCartridgeStats{2, 24.5, 412, 85};
+        const Json kb_done = Json::parse(format_request_done_json("serve-test", 2006, kb_ctx, {}));
+        failures += check(kb_done.at("request").contains("kb_cartridge") &&
+                              kb_done.at("request").at("kb_cartridge").at("matched_chunks") == 2 &&
+                              kb_done.at("request").at("kb_cartridge").at("top_score") == 24.5 &&
+                              kb_done.at("request").at("kb_cartridge").at("injected_chars") == 412 &&
+                              kb_done.at("request").at("kb_cartridge").at("elapsed_us") == 85,
+                          "kb_cartridge request_done telemetry fields mismatch");
     }
     failures += check(started.at("request").at("preserve_thinking") == true &&
                           started.at("request").at("preserve_thinking_semantic_change") == true,

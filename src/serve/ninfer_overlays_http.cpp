@@ -170,7 +170,7 @@ float parse_finite_scale_text(std::string_view text, std::string_view param) {
 }
 
 nlohmann::json overlay_slot_to_json(const ninfer::OverlaySlotInfo& info) {
-    return nlohmann::json{
+    nlohmann::json obj{
         {"id", info.id},
         {"kind", std::string(ninfer::overlay_kind_name(info.kind))},
         {"slot", info.slot_index},
@@ -187,6 +187,8 @@ nlohmann::json overlay_slot_to_json(const ninfer::OverlaySlotInfo& info) {
         {"has_routed_expert_mask", info.has_routed_expert_mask},
         {"active_requests", info.active_requests},
     };
+    if (info.kind == ninfer::OverlayKind::KbCartridgeV1) { obj["chunk_count"] = info.row_count; }
+    return obj;
 }
 
 nlohmann::json default_overlays_to_json(const std::vector<ninfer::OverlayRequestBinding>& list) {
@@ -274,6 +276,8 @@ std::string derive_overlay_id_from_path(std::string_view path) {
     strip_suffix(".subspace");
     strip_suffix(".ple-engram");
     strip_suffix(".lora");
+    strip_suffix(".kb-cartridge");
+    strip_suffix(".kb");
     std::string sanitized;
     sanitized.reserve(stem.size());
     for (const unsigned char c : stem) {
@@ -533,17 +537,65 @@ PatchPleRequest parse_patch_ple_request(std::string_view body) {
     return out;
 }
 
+std::vector<ninfer::OverlaySlotInfo> HttpServer::list_all_overlays() const {
+    std::vector<ninfer::OverlaySlotInfo> out;
+    if (const auto resident = residency_->peek()) { out = service_->list_overlays(); }
+    auto kb = kb_cartridges_.list();
+    out.insert(out.end(), std::make_move_iterator(kb.begin()), std::make_move_iterator(kb.end()));
+    return out;
+}
+
 void HttpServer::apply_request_overlays(
     GenerationRequest& request,
     const std::optional<std::vector<ninfer::OverlayRequestBinding>>& explicit_overlays) const {
+    std::vector<ninfer::OverlayRequestBinding> requested;
     if (explicit_overlays.has_value()) {
-        request.overlays          = *explicit_overlays;
+        requested                 = *explicit_overlays;
         request.overlays_explicit = true;
-        return;
+    } else {
+        std::lock_guard lock(overlays_mutex_);
+        requested                 = default_overlays_;
+        request.overlays_explicit = false;
     }
-    std::lock_guard lock(overlays_mutex_);
-    request.overlays          = default_overlays_;
-    request.overlays_explicit = false;
+    request.logged_overlays = requested;
+    request.overlays.clear();
+    request.kb_cartridge_overlays.clear();
+    request.kb_cartridge.reset();
+    if (requested.empty()) return;
+
+    std::vector<KbCartridgeBinding> kb_resolved;
+    try {
+        kb_cartridges_.partition_bindings(requested, kb_resolved, request.overlays);
+    } catch (const ninfer::OverlayError& ex) {
+        throw ApiException(overlay_error_to_api_error(ex));
+    }
+    if (!kb_resolved.empty()) {
+        request.kb_cartridge_overlays.reserve(kb_resolved.size());
+        for (const auto& kb : kb_resolved) {
+            request.kb_cartridge_overlays.push_back({kb.cartridge->info.id, kb.scale});
+        }
+    }
+}
+
+void HttpServer::apply_kb_cartridges(GenerationRequest& request) const {
+    if (request.kb_cartridge_overlays.empty()) return;
+    std::vector<KbCartridgeBinding> kb_bindings;
+    std::vector<ninfer::OverlayRequestBinding> missing;
+    try {
+        kb_cartridges_.partition_bindings(request.kb_cartridge_overlays, kb_bindings, missing);
+    } catch (const ninfer::OverlayError& ex) {
+        throw ApiException(overlay_error_to_api_error(ex));
+    }
+    if (!missing.empty()) {
+        ApiError error;
+        error.status  = 404;
+        error.type    = "invalid_request_error";
+        error.param   = "ninfer_overlays";
+        error.code    = "overlay_not_found";
+        error.message = "requested overlay '" + missing.front().id + "' is not loaded";
+        throw ApiException(std::move(error));
+    }
+    request.kb_cartridge = retrieve_and_inject_kb_cartridges(request.messages, kb_bindings);
 }
 
 void HttpServer::mount_configured_overlays(GenerationService& service, LoadCause cause) {
@@ -602,7 +654,12 @@ void HttpServer::mount_configured_overlays(GenerationService& service, LoadCause
     std::vector<std::pair<std::string, std::string>> mounted_ok;
     for (const auto& [id, path] : to_mount) {
         try {
-            (void)service.load_overlay(id, path);
+            const auto kind = peek_overlay_kind_from_file(path);
+            if (kind && *kind == "kb_cartridge_v1") {
+                if (!kb_cartridges_.contains(id)) { (void)kb_cartridges_.load(id, path); }
+            } else {
+                (void)service.load_overlay(id, path);
+            }
             mounted_ok.emplace_back(id, path);
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "ninfer-serve: warning: failed to auto-mount overlay '%s' (%s): %s\n",
@@ -669,7 +726,7 @@ void HttpServer::handle_admin_overlays_get(const httplib::Request& req,
         write_model_not_resident(res);
         return;
     }
-    const auto slots = service_->list_overlays();
+    const auto slots = list_all_overlays();
     nlohmann::json overlays_json = nlohmann::json::array();
     for (const auto& info : slots) { overlays_json.push_back(overlay_slot_to_json(info)); }
     nlohmann::json defaults_json;
@@ -718,7 +775,24 @@ void HttpServer::handle_admin_overlays_load(const httplib::Request& req, httplib
 
     const auto resident = acquire_model();
     try {
-        const ninfer::OverlaySlotInfo info = service_->load_overlay(id, path);
+        ninfer::OverlaySlotInfo info;
+        const auto peeked_kind = peek_overlay_kind_from_file(path);
+        if (peeked_kind && *peeked_kind == "kb_cartridge_v1") {
+            const auto gpu_loaded = service_->list_overlays();
+            for (const auto& gpu_ov : gpu_loaded) {
+                if (gpu_ov.id == id) {
+                    throw ninfer::OverlayError(ninfer::OverlayErrorKind::Conflict,
+                                               "overlay id '" + id + "' is already loaded");
+                }
+            }
+            info = kb_cartridges_.load(id, path);
+        } else {
+            if (kb_cartridges_.contains(id)) {
+                throw ninfer::OverlayError(ninfer::OverlayErrorKind::Conflict,
+                                           "overlay id '" + id + "' is already loaded");
+            }
+            info = service_->load_overlay(id, path);
+        }
         {
             std::lock_guard lock(overlays_mutex_);
             auto it = std::find_if(mounted_overlay_specs_.begin(), mounted_overlay_specs_.end(),
@@ -752,7 +826,11 @@ void HttpServer::handle_admin_overlays_unload(const httplib::Request& req, httpl
         return;
     }
     try {
-        service_->unload_overlay(id);
+        if (kb_cartridges_.contains(id)) {
+            kb_cartridges_.unload(id);
+        } else {
+            service_->unload_overlay(id);
+        }
         {
             std::lock_guard lock(overlays_mutex_);
             std::erase_if(mounted_overlay_specs_, [&](const auto& p) { return p.first == id; });
@@ -803,11 +881,12 @@ void HttpServer::handle_admin_overlays_default(const httplib::Request& req,
         return;
     }
 
-    // Validate every referenced overlay is currently loaded and at most one per kind.
-    const auto loaded = service_->list_overlays();
+    // Validate every referenced overlay is currently loaded and at most one per GPU kind
+    // (multiple kb_cartridge_v1 overlays may compose simultaneously).
+    const auto loaded = list_all_overlays();
     std::unordered_map<std::string, ninfer::OverlayKind> loaded_kinds;
     for (const auto& info : loaded) loaded_kinds.emplace(info.id, info.kind);
-    std::unordered_set<int> used_kinds;
+    std::unordered_set<int> used_gpu_kinds;
     for (const auto& binding : next_defaults) {
         const auto it = loaded_kinds.find(binding.id);
         if (it == loaded_kinds.end()) {
@@ -820,7 +899,8 @@ void HttpServer::handle_admin_overlays_default(const httplib::Request& req,
             write_openai_error(res, error);
             return;
         }
-        if (!used_kinds.insert(static_cast<int>(it->second)).second) {
+        if (it->second != ninfer::OverlayKind::KbCartridgeV1 &&
+            !used_gpu_kinds.insert(static_cast<int>(it->second)).second) {
             ApiError error;
             error.status  = 409;
             error.type    = "conflict";
