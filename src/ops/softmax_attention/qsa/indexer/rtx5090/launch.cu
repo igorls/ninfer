@@ -43,10 +43,19 @@ void launch_score(Arguments a, IndexerWindowPlan plan, cudaStream_t stream) {
             }
         }
         launch_score_mma<32, VectorCache, MaxQueries, BatchedLoop>(a, plan, stream);
-    } else if (plan.query_tile == 64)
-        launch_score_pipeline<64, VectorCache, 2, pipe_map>(a, plan, stream);
-    else
-        launch_score_pipeline<128, VectorCache, 2, pipe_map>(a, plan, stream);
+    } else if (plan.query_tile == 64) {
+        if constexpr (!BatchedLoop) {
+            launch_score_pipeline<64, VectorCache, 2, pipe_map>(a, plan, stream);
+            return;
+        }
+        launch_score_mma<32, VectorCache, MaxQueries, BatchedLoop>(a, plan, stream);
+    } else {
+        if constexpr (!BatchedLoop) {
+            launch_score_pipeline<128, VectorCache, 2, pipe_map>(a, plan, stream);
+            return;
+        }
+        launch_score_mma<32, VectorCache, MaxQueries, BatchedLoop>(a, plan, stream);
+    }
 }
 
 template <class Arguments>

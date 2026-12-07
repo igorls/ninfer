@@ -746,6 +746,7 @@ int main(int argc, char** argv) {
         add(t, 1, 32772, t % 2, Pattern::Dyadic, t == 4 || t == 65);
     for (int b = 2; b <= 8; ++b) add(64 / b + 1, b, 32772, b % 2, Pattern::Dyadic, true);
     add(16, 17, 4096, 1, Pattern::Dyadic, true);
+    add(64, 33, 4096, 0, Pattern::Dyadic, false);
     add(1, 65, 2055, 0, Pattern::Dyadic, false);
     for (int t : {128, 256, 257, 1024, 2048, 4096}) add(t, 1, 262144, 0, Pattern::Dyadic);
     add(257, 1, 131076, 1, Pattern::Dense, true);
