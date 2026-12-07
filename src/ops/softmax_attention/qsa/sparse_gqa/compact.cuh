@@ -361,16 +361,26 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_compact_kern
     }
     const int head = a.group_head(Prefix ? blockIdx.x : sparse_gqa_group_block(a, blockIdx.x));
     if constexpr (Prefix) {
-        if (sparse_gqa_all_selected<Queries>(a, first, packed))
-            sparse_gqa_compact<Storage, N, Warps, Vector, Load, true, DelaySoftmax, WarpAddresses>(
-                a, s, first, head, blockIdx.y, packed);
-        else {
-            const auto total = std::int64_t(a.tokens) * a.batch;
-            for (int i = 0; i < packed && first + i < total; ++i) {
-                sparse_gqa_compact<Storage, N, Warps, Vector, Load, false, DelaySoftmax,
-                                   WarpAddresses>(a, s, first + i, head, blockIdx.y);
-                sparse_gqa_sync<Warps>();
+        const auto limit = Ragged ? a.packet_end(first, packed)
+                                  : min(first + packed, std::int64_t(a.tokens) * a.batch);
+        const int end    = int(limit > first ? limit - first : 0);
+        for (int offset = 0; offset < end;) {
+            int sub_len = 1;
+            while (offset + sub_len < end &&
+                   a.same_segment(first + offset, first + offset + sub_len + 1))
+                ++sub_len;
+            if (sparse_gqa_all_selected<Queries>(a, first + offset, sub_len)) {
+                sparse_gqa_compact<Storage, N, Warps, Vector, Load, true, DelaySoftmax,
+                                   WarpAddresses>(a, s, first + offset, head, blockIdx.y, sub_len);
+                if (offset + sub_len < end) sparse_gqa_sync<Warps>();
+            } else {
+                for (int i = 0; i < sub_len; ++i) {
+                    sparse_gqa_compact<Storage, N, Warps, Vector, Load, false, DelaySoftmax,
+                                       WarpAddresses>(a, s, first + offset + i, head, blockIdx.y);
+                    sparse_gqa_sync<Warps>();
+                }
             }
+            offset += sub_len;
         }
     } else
         sparse_gqa_compact<Storage, N, Warps, Vector, Load, false, DelaySoftmax, WarpAddresses>(

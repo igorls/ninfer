@@ -275,7 +275,10 @@ SparseGqaPlan select_plan(KvCacheStorage storage, std::int64_t queries, int batc
         }
         constexpr int rows = 64, packet = rows / 16;
         int splits = 1;
-        if (queries < 256 && (!native || queries < std::int64_t(sms) * 4)) {
+        // Keep 16Q/2KV K2 FullPrefix unsplit across all prefill widths (>48) so packed
+        // and single-sequence prefill share the exact same single-pass softmax reduction.
+        if (!(kv_heads == 2 && query_heads == 16) && queries < 256 &&
+            (!native || queries < std::int64_t(sms) * 4)) {
             const auto groups = (queries + packet - 1) / packet * kv_heads;
             const auto slots  = std::int64_t(native && queries <= 8 ? 1 : 2) * sms;
             const int tiles   = (int(visible) + rows - 1) / rows;

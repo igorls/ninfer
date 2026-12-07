@@ -1577,6 +1577,103 @@ void add_h16_2_cases(OpSuite& suite, KvCacheStorage storage) {
                                  16, 2);
         });
     if (storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0) {
+        special("ragged/k2_pack_invariance", [=] {
+            // Regression: 16Q/2KV K2 ragged packed prefill must be bit-identical across
+            // single-segment (M=140), 2-segment (M=280), and 4-segment crossing/rotated
+            // packings (M=562).
+            const std::vector<int> base_lengths{140, 140, 141, 141};
+            const std::vector<int> caps{512, 512, 512, 512};
+            const int width = 141;
+            Fixture f(width, 4, 192, false, storage, false, 16, 2);
+            f.bucket = ContextBucket::K2;
+            f.reset(0, 512, 0.7F, base_lengths, base_lengths, caps);
+            const auto execution = cuda_environment().context.execution_view();
+            const int elements   = 256 * f.q_heads;
+
+            auto run_order = [&](const std::vector<int>& order) {
+                std::vector<int> lengths;
+                lengths.reserve(order.size());
+                for (int idx : order) lengths.push_back(base_lengths[idx]);
+                RaggedFixture ragged(lengths);
+                const int n = ragged.tokens(), s = ragged.segments();
+                const auto shape  = Tensor::metadata(DType::BF16, {256, f.q_heads, n});
+                const auto flat   = Tensor::metadata(DType::I32, {n});
+                const auto ids    = Tensor::metadata(DType::I32, {512, n});
+                const auto rows_m = Tensor::metadata(DType::I32, {s});
+                const auto prefix = qsa::prefix_bytes({ragged.view.cu_seqlens,
+                                                       ragged.view.seq_lengths,
+                                                       ragged.view.token_to_seq, shape, shape,
+                                                       shape, flat, rows_m, ids, flat});
+                const auto bytes  = ops::qsa_sparse_gqa_ragged_workspace_capacity_bytes(
+                    storage, f.q_heads, f.kv_heads, f.bucket, n, n, s, s,
+                    execution.multiprocessor_count());
+                GuardedDeviceBuffer backing(prefix + bytes);
+                MemoryArena arena(backing.span());
+                const auto seq  = qsa::packed_metadata(arena, ragged);
+                const auto q    = qsa::packed_tensor(arena, DType::BF16, {256, f.q_heads, n});
+                const auto gate = qsa::packed_tensor(arena, DType::BF16, {256, f.q_heads, n});
+                auto out        = qsa::packed_tensor(arena, DType::BF16, {256, f.q_heads, n});
+                const ops::QsaRaggedBatchView batch{seq, qsa::packed_tensor(arena, DType::I32, {n}),
+                                                    qsa::packed_tensor(arena, DType::I32, {s})};
+                const ops::QsaBlockSelection selected{
+                    qsa::packed_tensor(arena, DType::I32, {512, n}),
+                    qsa::packed_tensor(arena, DType::I32, {n})};
+                qsa::finish_prefix(arena, prefix);
+
+                std::vector<std::uint16_t> q_w, g_w;
+                std::vector<int> pos_w, cnt_w, id_w, sel_w;
+                q_w.reserve(std::size_t(n) * elements);
+                g_w.reserve(std::size_t(n) * elements);
+                pos_w.reserve(n);
+                cnt_w.reserve(n);
+                id_w.reserve(std::size_t(n) * 512);
+                sel_w.reserve(s);
+                int target_offset = -1;
+                for (int r = 0; r < s; ++r) {
+                    const int src = order[r];
+                    if (src == 0) target_offset = int(pos_w.size());
+                    const int len = base_lengths[src];
+                    const auto q0 = f.qhost.begin() + std::size_t(src) * width * elements;
+                    const auto g0 = f.ghost.begin() + std::size_t(src) * width * elements;
+                    q_w.insert(q_w.end(), q0, q0 + std::size_t(len) * elements);
+                    g_w.insert(g_w.end(), g0, g0 + std::size_t(len) * elements);
+                    const auto p0 = f.positions.begin() + std::size_t(src) * width;
+                    const auto c0 = f.counts.begin() + std::size_t(src) * width;
+                    const auto i0 = f.ids.begin() + std::size_t(src) * width * 512;
+                    pos_w.insert(pos_w.end(), p0, p0 + len);
+                    cnt_w.insert(cnt_w.end(), c0, c0 + len);
+                    id_w.insert(id_w.end(), i0, i0 + std::size_t(len) * 512);
+                    sel_w.push_back(f.selectors[src]);
+                }
+                const auto upload = [](const Tensor& dst, const auto& words) {
+                    CUDA_CHECK(cudaMemcpy(dst.data, words.data(), dst.bytes(),
+                                          cudaMemcpyHostToDevice));
+                };
+                upload(q, q_w);
+                upload(gate, g_w);
+                upload(batch.positions, pos_w);
+                upload(batch.table_rows, sel_w);
+                upload(selected.block_counts, cnt_w);
+                upload(selected.block_ids, id_w);
+                CUDA_CHECK(cudaMemset(out.data, 0xff, out.bytes()));
+                ops::qsa_sparse_gqa(q, gate, f.cache, batch, selected, f.bucket, arena, out,
+                                    execution);
+                cuda_synchronize();
+                const auto all_out = from_device<std::uint16_t>(out.data, std::size_t(n) * elements);
+                return std::vector<std::uint16_t>(
+                    all_out.begin() + std::size_t(target_offset) * elements,
+                    all_out.begin() + std::size_t(target_offset + base_lengths[0]) * elements);
+            };
+
+            const auto ref = run_order({0});
+            int failures   = 0;
+            failures += verify_exact("k2_pack_invariance s2 {0,1}", run_order({0, 1}), ref);
+            failures += verify_exact("k2_pack_invariance s4 crossing {0,1,2,3}",
+                                     run_order({0, 1, 2, 3}), ref);
+            failures += verify_exact("k2_pack_invariance s4 rotated {2,3,0,1}",
+                                     run_order({2, 3, 0, 1}), ref);
+            return failures;
+        });
         special("union_grouped/overlap_mixed",
                 [=] { return union_grouped_patterns(cuda_environment().context, false, false); });
         special("union_grouped/disjoint_4096",
