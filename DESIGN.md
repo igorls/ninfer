@@ -17,6 +17,12 @@ colors:
   s-ring: "rgba(155,145,255,.35)"
   s-bad: "#ff8378"
   s-wash: "rgba(242,242,242,.035)"
+  s-gen: "#4fd1a5"
+  s-gen-fill: "rgba(79,209,165,.14)"
+  s-gen-bar: "rgba(79,209,165,.30)"
+  s-read: "#6ea8fe"
+  s-read-fill: "rgba(110,168,254,.36)"
+  s-read-soft: "rgba(110,168,254,.14)"
   backdrop: "rgba(0,0,0,.6)"
   day-s-bg: "#fafafa"
   day-s-surface: "#ffffff"
@@ -33,6 +39,12 @@ colors:
   day-s-ring: "rgba(91,76,219,.25)"
   day-s-bad: "#c4322b"
   day-s-wash: "rgba(17,17,17,.03)"
+  day-s-gen: "#0f7b5b"
+  day-s-gen-fill: "rgba(15,123,91,.11)"
+  day-s-gen-bar: "rgba(15,123,91,.24)"
+  day-s-read: "#2563c9"
+  day-s-read-fill: "rgba(37,99,201,.30)"
+  day-s-read-soft: "rgba(37,99,201,.12)"
   day-backdrop: "rgba(40,40,40,.35)"
 typography:
   s-page-title:
@@ -388,7 +400,7 @@ Readings are drawn the same way: charts are ink and gray on a hairline scale, th
 It is calm on purpose. Lettering is Segoe UI Variable in sentence case, never condensed and never in capitals; numbers are tabular; approximate figures carry a `~`. Density comes from short rows, one-line bands and index lines that already show the current values, not from small type.
 
 **Key Characteristics:**
-- One neutral scale, near-white to near-black, mirrored between Day and Night; one violet accent; red only for failure. No amber, green or blue anywhere.
+- One neutral scale, near-white to near-black, mirrored between Day and Night; one violet accent for user actions; red only for failure; two restrained telemetry series hues (emerald for generation, steel-sky blue for prompt reading) reserved exclusively for the Monitor Rates chart.
 - Segoe UI Variable in sentence case at 400 and 600 (500 for unselected segments, tabs and page tabs); Cascadia Mono only for flags, paths, addresses, logs and request bodies.
 - Hairline borders, 8px control radii, 12px cards, sheets and proof panels, 3px bar segments; flat except focus rings, the switch knob and the one floating dialog.
 - Claim and proof: a control on the left, a soft panel on the right with one sentence and one small bar chart that redraws as the control moves.
@@ -416,14 +428,18 @@ A neutral scale in two mirrored modes with one violet accent and one red. Every 
 ### Failure
 - **Red** (s-bad; day-s-bad): something will fail or is wrong. A plan that would not start (the memory bar status, a proof claim, the red reserve hatch and the free-memory outline); the engine inside the desktop reserve (the scale hatch, dashed line, band label and reading label on Monitor turn red); an invalid field or request body; the error list above the save bar; a red alert or scratchpad line; the alerts button when a finding is a problem; an offline live dot; a Problem finding; error log lines; the Stop button. Never decoration and never a warning-in-advance tint.
 
+### Telemetry Series (Monitor Rates only)
+- **Generating** (s-gen / s-gen-fill / s-gen-bar; day-s-gen / day-s-gen-fill / day-s-gen-bar): calm emerald (`#4fd1a5` Night, `#0f7b5b` Day, ≥5.3:1 on Surface) reserved strictly for the top lane of the Monitor Rates chart, its legend swatch, its active left-scale reading pill, and its hover marker/readout.
+- **Reading** (s-read / s-read-fill / s-read-soft; day-s-read / day-s-read-fill / day-s-read-soft): muted steel-sky blue (`#6ea8fe` Night, `#2563c9` Day, ≥5.6:1 on Surface) reserved strictly for the bottom lane burst bars of the Monitor Rates chart, its bar swatch, its active left-scale reading pill, and its hover marker/readout.
+
 ### Named Rules
-**The One Hand Rule.** Violet marks only what the user is doing or has set: focus, an unsaved change, the chosen slider value, the commit action, the user's own budget cut. A resting reading is ink and gray. If an element is not focusable, not changed, not a commit and not the user's own setting, it is not violet.
+**The One Hand Rule.** Violet marks only what the user is doing or has set: focus, an unsaved change, the chosen slider value, the commit action, the user's own budget cut. If an element is not focusable, not changed, not a commit and not the user's own setting, it is not violet.
 
 **The Ink Is Chosen Rule.** A saved choice is solid ink (the selected segment, tab or toggle, the switch that is on); the same choice turns violet only while it is unsaved. The two never mean the same thing.
 
 **The Red Means It Fails Rule.** Red is spent only on a state that would fail, is failing or has failed. There is no amber and no caution tint; severity below a problem is a word in ink or gray.
 
-**The No Signal Hues Rule.** There is no amber, green or blue in the system. Script state classes still carry historical names (green, amber, cyan, magenta, ice); they resolve to Ink, Ink, Violet, Violet and Gray, and red to Red. A new state uses those four values, never a new hue.
+**The Restrained Telemetry Rule.** Beyond the neutral scale, Violet (user hand) and Red (failure), only the two Rates chart series carry hue: emerald (`--s-gen`) for generation and steel-sky blue (`--s-read`) for prompt reading. No other UI surface, badge, status word or card introduces colour; historical state class names still resolve to Ink, Gray, Violet or Red.
 
 **The Mirror Rule.** Day and Night are the same scale reversed, not two palettes; every `--s-*` token has both values, and nothing exists in only one mode.
 
@@ -525,8 +541,8 @@ Sheet tabs and choices (Diagnose sections, Thinking, API examples and response v
 ### Scratchpad
 One bordered line per message under the engine line: Surface, 1px Line, 8px corners, 13px Ink text, an optional small clear button. A notice (disconnected, memory guidance) takes Soft; an error takes a red stroke and red text.
 
-### Signature: the monochrome chart
-Memory and rates draw on one grammar. A hairline value axis stands at the right of a 66px scale column with Gray figures; the current reading sits in a small rounded label (Surface, 1px stroke, 5px corners, 600 12.5px) joined to the axis. The history runs on a dotted Line Strong grid over a relative time axis (`−10m 0s` to `now`). Memory is a 1.5px Ink line over the Wash, with Gray 2 ticks for the range inside each pixel and an Ink trend stroke on the scale when it is moving. Generation is the heavier Ink line (1.75px) over the Wash, read off the left scale; prompt reading is a thin Gray line (1.25px) read off Gray figures at the right; the legend names each scale (`left scale`, `right scale`) beside a matching swatch. Engine events are dashed Ink verticals with a small triangle. The desktop reserve is an Ink hatch on the scale and a faint hatched band above a dashed Gray line labelled `Desktop reserve` across the memory history; all of it, and the reading label, turns red only while the engine is inside the reserve. The next start's reserve is a small Ink 2 marker on the scale, Violet while Settings holds an unsaved value. Figures and bars travel 380ms on an ease-out cubic.
+### Signature: memory and twin-track rates charts
+Memory and rates draw on one time grammar over a relative time axis (`−10m 0s` to `now`) with a shared 8px right margin so both traces, their event verticals and their hover crosshairs stay vertically locked. Memory stays monochrome: a 1.5px Ink line over the Wash on a single 66px left scale, with Gray 2 range ticks, an Ink trend stroke and the desktop reserve hatch (turning red only while the engine is inside it). Rates splits vertically into two stacked lanes, each with its own independent left axis in the 66px scale column and compact `k` tick labels: **Generating** occupies the upper lane (~57%) as gap-aware emerald stepped burst plateaus (`--s-gen` / `--s-gen-fill`, isolated bursts as rounded columns) resting on a hairline zero baseline so idle silence never draws false diagonal ramps; **Reading** occupies the lower lane (~43%) as crisp steel-sky blue vertical burst bars (`--s-read` / `--s-read-fill`) with bright top caps and peak-preserving column binning under high density. The legend names each lane (`top lane`, `bottom lane`) beside a matching line/bar swatch, and hovering over an idle gap leaves the crosshair smoothly in place and reads `Idle` rather than snapping minutes sideways. Figures and scales travel 380ms on an ease-out cubic.
 
 ### Signature: claim and proof row
 Each memory control (Context capacity, Max context with KV format, Concurrent requests, Desktop reserve) sits beside a proof panel on Soft with 12px corners: one claim sentence with its figures in 600 at 18px, one small horizontal bar chart (18px; 28px column cells for requests), and a two-ended caption. Dragging any control redraws every proof and the memory bar in the same frame; bars ease 150ms, and reduced motion jumps. If the plan would not start the claim turns Red, other charts dim to 40% and claims prefix `If it fit:`. With no running engine every proof says `Start the engine to see what this buys.`
@@ -550,7 +566,7 @@ A Surface strip under the Settings body with a hairline on top: Discard, a statu
 - **Do** put a live proof beside any control whose cost the user cannot otherwise see, with one sentence and one small bar chart from the same reading.
 - **Do** mark an unsaved change in Violet at the field, the row, the index line, the page tab, the save bar and any marker that shows it, and return it to Ink once saved.
 - **Do** keep the current value visible: in the index summary, beside each control (`Running 12.00 GiB`), and as the running plan on the engine line.
-- **Do** draw charts in Ink and Gray on a hairline scale, name each scale in the legend, and show the current reading in the rounded label.
+- **Do** keep Memory monochrome in Ink and Gray, and restrict `--s-gen` / `--s-read` hues to the Rates twin-track chart, its swatches, active scale pills and cursor readout.
 - **Do** draw the desktop reserve as the hatch everywhere it appears.
 - **Do** state severity as a word: Problem, Review, Note, Info.
 - **Do** mark approximate figures with `~` and say why a figure is unavailable instead of showing zero.
@@ -560,7 +576,7 @@ A Surface strip under the Settings body with a hairline on top: Discard, a statu
 ### Don't:
 - **Don't** use Violet for a resting reading, a heading, a status or decoration; the only violet fills are Save, Load and restart, Send and Confirm.
 - **Don't** set anything in capitals, condensed type or letter-spaced labels.
-- **Don't** add amber, green, blue or any second hue; red is only for a plan, input or state that fails.
+- **Don't** add hues outside `--s-accent` (user hand), `--s-bad` (failure), and `--s-gen`/`--s-read` (Rates series only); never add amber or signal tints to status labels or cards.
 - **Don't** give a state class a new colour; historical class names resolve to Ink, Gray, Violet or Red.
 - **Don't** use monospace for numbers or sentences.
 - **Don't** add drop shadows, gradients, bezels, sheen or blur to cards and panels; the dialog is the only floating surface and the reserve hatch is the only pattern.

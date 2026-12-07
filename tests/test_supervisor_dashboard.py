@@ -349,6 +349,65 @@ const S = window.NInferSpeedChart;
 console.log('chat speed chart ok');
 """
 
+RATE_CHART_CHECKS = r"""
+const assert = require('assert');
+const R = window.NInferRateChart;
+
+// 1. Compact tick formatting keeps 66px left tape legible up to tens of thousands tok/s.
+assert.strictEqual(R.compactTick(0), '0');
+assert.strictEqual(R.compactTick(400), '400');
+assert.strictEqual(R.compactTick(2000), '2k');
+assert.strictEqual(R.compactTick(2500), '2.5k');
+assert.strictEqual(R.compactTick(24000), '24k');
+
+// 2. Cadence inference + gap-aware burst splitting mirrors real 5s reporting with idle gaps.
+{
+  const t = [0, 5000, 10000, 15000, 20000, 40000, 45000, 390000];
+  const dec = [374.5, 386.0, 381.7, 380.3, 202.3, 223.3, 52.0, 20.4];
+  const {cadenceMs, gapMs} = R.inferCadence(t, 5);
+  assert.strictEqual(cadenceMs, 5000, 'median active interval is 5s: ' + cadenceMs);
+  assert.strictEqual(gapMs, 12000, 'idle gap threshold is 2.4x cadence: ' + gapMs);
+  const runs = R.splitBursts(t, dec, gapMs, cadenceMs);
+  assert.strictEqual(runs.length, 3, '20s and 345s idle gaps split into 3 distinct bursts');
+  assert.deepStrictEqual(runs.map(r => r.length), [5, 2, 1], 'burst lengths preserved exactly');
+  assert.strictEqual(runs[0][0].tStart, -5000, 'leading burst starts one cadence before first sample');
+  assert.strictEqual(runs[2][0].t, 390000, 'isolated sample stays its own 1-point burst');
+
+  // Zero-rate entries also break runs cleanly instead of drawing ramps to zero.
+  const zRuns = R.splitBursts([0, 5000, 10000, 15000], [300, 0, 0, 250], gapMs, cadenceMs);
+  assert.strictEqual(zRuns.length, 2, 'zero samples separate runs cleanly');
+
+  // Hovering in a 345s idle gap returns -1 (Idle) instead of snapping minutes away.
+  assert.strictEqual(R.cursorSample(t, 200000, gapMs, 600000), -1, 'idle gap hover reports idle');
+  assert.strictEqual(R.cursorSample(t, 10200, gapMs, 600000), 2, 'hover near sample snaps to exact index');
+}
+
+// 3. Twin-track lane geometry stays disjoint and bounded across desktop and compact heights.
+for (const H of [320, 220, 140, 96]) {
+  const L = R.laneGeometry(H, 8, 18);
+  assert.ok(L.genBot < L.readTop, 'top and bottom lanes have a clean separating gap at H=' + H);
+  assert.strictEqual(L.readBot, H - 18, 'bottom lane sits flush on the time axis at H=' + H);
+  assert.ok(L.genH >= L.readH, 'generating lane gets primary vertical share at H=' + H);
+}
+
+// 4. Prefill burst bar binning handles both sparse (non-overlapping) and dense (peak-preserving) series.
+{
+  const win = {t0: 0, t1: 600000};
+  const xOf = tt => 1 + 598 * ((tt - win.t0) / (win.t1 - win.t0));
+  const sparse = R.binBars([60000, 65000, 400000], [1200, 2400, 0], xOf, 5000, 600, win);
+  assert.strictEqual(sparse.length, 2, 'zero prefill samples produce no bar');
+  assert.ok(sparse[1].x0 >= sparse[0].x1, 'adjacent sparse bars never overlap');
+
+  const dt = [], dp = [];
+  for (let i = 0; i < 600; i++) { dt.push(i * 1000); dp.push(i === 250 ? 18500 : 1000); }
+  const dense = R.binBars(dt, dp, xOf, 1000, 600, win);
+  assert.ok(dense.length <= 205, 'dense series bins cleanly into 3px columns: ' + dense.length);
+  assert.ok(dense.some(b => b.v === 18500), 'dense binning preserves exact peak prefill spike');
+}
+
+console.log('monitor rate chart ok');
+"""
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -399,6 +458,15 @@ def main():
                             encoding="utf-8", capture_output=True, check=False)
     if result.returncode:
         raise AssertionError(f"Chat speed chart failed:\n{result.stderr}")
+    print(result.stdout.strip())
+
+    rates = next((script for script, _, name in html.scripts if name == "monitor-rate-chart"), None)
+    if rates is None:
+        raise AssertionError("Supervisor resource has no monitor-rate-chart script")
+    result = subprocess.run([args.node, "-"], input="const window = {};\n" + rates + RATE_CHART_CHECKS, text=True,
+                            encoding="utf-8", capture_output=True, check=False)
+    if result.returncode:
+        raise AssertionError(f"Monitor rate chart failed:\n{result.stderr}")
     print(result.stdout.strip())
 
 

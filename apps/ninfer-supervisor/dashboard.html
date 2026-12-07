@@ -11,6 +11,8 @@
   --s-bg:#111111;--s-surface:#191919;--s-soft:#202020;--s-line:#2b2b2b;--s-line-strong:#3b3b3b;
   --s-ink:#f2f2f2;--s-ink-2:#c8c8c8;--s-gray:#a1a1a1;--s-gray-2:#7c7c7c;--s-gray-3:#3e3e3e;
   --s-accent:#9b91ff;--s-accent-ink:#111111;--s-ring:rgba(155,145,255,.35);--s-bad:#ff8378;--s-wash:rgba(242,242,242,.035);
+  --s-gen:#4fd1a5;--s-gen-fill:rgba(79,209,165,.14);--s-gen-bar:rgba(79,209,165,.30);
+  --s-read:#6ea8fe;--s-read-fill:rgba(110,168,254,.36);--s-read-soft:rgba(110,168,254,.14);
   --s-font:'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;--s-display:'Segoe UI Variable Display','Segoe UI',system-ui,sans-serif;
   --f-mono:'Cascadia Mono','Cascadia Code',Consolas,monospace;
   --backdrop:rgba(0,0,0,.6);--dialog-shadow:rgba(0,0,0,.5);
@@ -21,6 +23,8 @@
   --s-bg:#fafafa;--s-surface:#ffffff;--s-soft:#f2f2f3;--s-line:#e5e5e7;--s-line-strong:#c9c9ce;
   --s-ink:#111111;--s-ink-2:#3a3a3c;--s-gray:#6e6e73;--s-gray-2:#8e8e93;--s-gray-3:#d2d2d6;
   --s-accent:#5b4cdb;--s-accent-ink:#ffffff;--s-ring:rgba(91,76,219,.25);--s-bad:#c4322b;--s-wash:rgba(17,17,17,.03);
+  --s-gen:#0f7b5b;--s-gen-fill:rgba(15,123,91,.11);--s-gen-bar:rgba(15,123,91,.24);
+  --s-read:#2563c9;--s-read-fill:rgba(37,99,201,.30);--s-read-soft:rgba(37,99,201,.12);
   --backdrop:rgba(40,40,40,.35);--dialog-shadow:rgba(0,0,0,.18);
   color-scheme:light;
 }
@@ -184,6 +188,9 @@ body.explain .explain-only{display:block}
 .trace-empty{position:absolute;left:0;right:0;top:40%;text-align:center;font:600 12px var(--s-font);color:var(--s-gray);pointer-events:none}
 .cursor-readout{display:none;position:absolute;top:2px;left:50px;z-index:2;padding:4px 9px;background:var(--s-surface);border:1px solid var(--s-line-strong);border-radius:8px;font:500 12.5px/1.45 var(--s-font);color:var(--s-ink);font-variant-numeric:tabular-nums;pointer-events:none;white-space:nowrap}
 .cursor-readout .t{color:var(--s-gray)}
+.cursor-readout .tip-gen{color:var(--s-gen);font-weight:600}
+.cursor-readout .tip-read{color:var(--s-read);font-weight:600}
+.cursor-readout .tip-idle{color:var(--s-gray)}
 
 .readouts{display:grid;align-content:start;gap:7px;font-variant-numeric:tabular-nums}
 .ro{min-width:0}
@@ -201,9 +208,9 @@ body.explain .explain-only{display:block}
 .memory-readouts .ro:not(.ro-major){display:flex;align-items:baseline;justify-content:space-between;gap:8px}
 .memory-readouts .ro:not(.ro-major) dd b{font-size:15px}
 .ro-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.swatch{display:inline-block;width:14px;height:2px;border-radius:1px}
-.swatch-gen{height:3px;background:var(--s-ink)}
-.swatch-read{background:var(--s-gray)}
+.swatch{display:inline-block;width:14px;height:2px;border-radius:2px;flex-shrink:0}
+.swatch-gen{height:3px;background:var(--s-gen)}
+.swatch-read{width:11px;height:8px;border-radius:0;background:linear-gradient(to bottom,var(--s-read) 0 2px,var(--s-read-fill) 2px 100%)}
 
 .gpu-apps{display:flex;align-items:baseline;gap:12px;margin-top:8px;padding-top:8px;border-top:1px solid var(--s-line);min-width:0}
 .gpu-app-list{display:flex;flex-wrap:wrap;gap:2px 16px;min-width:0;font-size:12.5px;color:var(--s-gray);font-variant-numeric:tabular-nums}
@@ -1161,20 +1168,20 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
       <div class="display-body">
         <div class="tape"><canvas id="rate-tape" aria-hidden="true"></canvas></div>
         <div class="trace">
-          <canvas id="throughput-canvas" tabindex="0" role="img" aria-label="Generation and prompt-reading speed over time, on separate scales. Arrow keys move the time cursor."></canvas>
+          <canvas id="throughput-canvas" tabindex="0" role="img" aria-label="Generation speed (top lane) and prompt-reading speed (bottom lane) over time, on separate left scales with idle gaps resting on zero. Arrow keys move the time cursor."></canvas>
           <div id="throughput-tooltip" class="cursor-readout" aria-hidden="true"></div>
           <div id="throughput-empty" class="trace-empty">Waiting for request samples…</div>
         </div>
         <dl class="readouts rate-readouts">
-          <div class="ro ro-major"><dt><i class="swatch swatch-gen"></i>Generating<span class="ro-scale">left scale</span></dt><dd><b id="thr-decode">—</b></dd><dd id="kpi-decode-explainer" class="ro-sub">all requests together</dd></div>
-          <div class="ro ro-major"><dt><i class="swatch swatch-read"></i>Reading<span class="ro-scale">right scale</span></dt><dd><b id="thr-prefill">—</b></dd></div>
+          <div class="ro ro-major"><dt><i class="swatch swatch-gen"></i>Generating<span class="ro-scale">top lane</span></dt><dd><b id="thr-decode">—</b></dd><dd id="kpi-decode-explainer" class="ro-sub">all requests together</dd></div>
+          <div class="ro ro-major"><dt><i class="swatch swatch-read"></i>Reading<span class="ro-scale">bottom lane</span></dt><dd><b id="thr-prefill">—</b></dd></div>
           <div class="ro-pair">
             <div class="ro"><dt>First token</dt><dd><b id="kpi-ttft">—</b></dd></div>
             <div class="ro"><dt>Done</dt><dd><b id="kpi-done">—</b></dd></div>
           </div>
         </dl>
       </div>
-      <p class="note">Measured by the engine while work happens, so long answers count as they stream. Every generated token counts, reasoning included. Prompt reading runs far faster than generation, so the two traces use separate scales: generation (the heavier line, filled beneath) on the scale at the left, prompt reading (the thin gray line) on the gray figures at the right edge. First token is the average wait before a response begins; Done counts completed requests in the request log.</p>
+      <p class="note">Measured by the engine while work happens, so long answers count as they stream. Every generated token counts, reasoning included. Prompt reading runs far faster than generation, so each trace has its own left scale on a shared time axis: generation in the top lane (emerald burst plateaus) and prompt reading in the bottom lane (blue burst bars). Quiet gaps between requests drop cleanly to zero instead of bridging across idle time. First token is the average wait before a response begins; Done counts completed requests in the request log.</p>
     </section>
 
     <div class="monitor-side">
@@ -2052,6 +2059,135 @@ window.NInferSpeedChart = (() => {
   }
 
   return {MAX_POINTS, VB_W, VB_H, PAD_L, PAD_R, PAD_T, PAD_B, normalizeSeries, downsample, createRecorder, geometry, renderHtml, nearestPoint, defaultSummaryHtml, hoverSummaryHtml};
+})();
+</script>
+<script id="monitor-rate-chart">
+// Monitor Rates twin-track layout, cadence/idle-gap burst segmentation, compact tick
+// formatting, and cursor hit-testing. Kept pure and DOM-free so Node tests verify it directly.
+window.NInferRateChart = (() => {
+  'use strict';
+
+  function compactTick(v) {
+    if (!Number.isFinite(v) || v <= 0) return '0';
+    if (v >= 1000) {
+      const k = v / 1000;
+      if (Math.abs(k - Math.round(k)) < 1e-6) return `${Math.round(k)}k`;
+      return `${Number(k.toFixed(1))}k`;
+    }
+    return String(Math.round(v));
+  }
+
+  function inferCadence(t, hintWindowS) {
+    const dts = [];
+    for (let i = 1; i < t.length; i++) {
+      const dt = t[i] - t[i - 1];
+      if (dt >= 200 && dt <= 15000) dts.push(dt);
+    }
+    let cadenceMs;
+    if (dts.length >= 1) {
+      dts.sort((a, b) => a - b);
+      cadenceMs = dts[dts.length >> 1];
+    } else if (Number.isFinite(hintWindowS) && hintWindowS > 0) {
+      cadenceMs = hintWindowS * 1000;
+    } else {
+      cadenceMs = 5000;
+    }
+    cadenceMs = Math.max(500, Math.min(6000, cadenceMs));
+    const gapMs = Math.max(2500, Math.min(14000, Math.max(cadenceMs * 2.4, 2500)));
+    return {cadenceMs, gapMs};
+  }
+
+  function laneGeometry(H, padTop, padBottom) {
+    const avail = Math.max(0, H - padTop - padBottom);
+    const gap = avail >= 145 ? 22 : avail >= 96 ? 14 : 8;
+    const usable = Math.max(0, avail - gap);
+    const genH = Math.max(16, Math.round(usable * 0.56));
+    const readH = Math.max(14, usable - genH);
+    const genTop = padTop;
+    const genBot = genTop + genH;
+    const readTop = genBot + gap;
+    const readBot = readTop + readH;
+    return {genTop, genH, genBot, readTop, readH, readBot, gap, avail};
+  }
+
+  // Splits sparse active telemetry into contiguous burst runs so idle periods never bridge
+  // diagonally across silence. Each point records [tStart, t] for its reporting window.
+  function splitBursts(t, vals, gapMs, cadenceMs) {
+    const n = Math.min(t.length, vals.length);
+    const runs = [];
+    let cur = null;
+    for (let i = 0; i < n; i++) {
+      const v = Number(vals[i]) || 0;
+      const ti = t[i];
+      if (!(v > 0) || !Number.isFinite(ti)) {
+        cur = null;
+        continue;
+      }
+      if (!cur || (ti - cur[cur.length - 1].t) > gapMs) {
+        cur = [{index: i, t: ti, tStart: ti - cadenceMs, v}];
+        runs.push(cur);
+      } else {
+        const prev = cur[cur.length - 1];
+        cur.push({index: i, t: ti, tStart: Math.max(prev.t, ti - cadenceMs * 1.5), v});
+      }
+    }
+    return runs;
+  }
+
+  // Projects prefill burst samples into clean, non-overlapping vertical bars. When samples
+  // pack tighter than 3.5 px, aggregates into 3 px peak-preserving columns so spikes stay sharp.
+  function binBars(t, vals, xOf, cadenceMs, plotW, win) {
+    const n = Math.min(t.length, vals.length);
+    if (!n || !win || !(win.t1 > win.t0) || plotW <= 4) return [];
+    const span = win.t1 - win.t0;
+    const rawW = (cadenceMs / span) * (plotW - 2);
+    const bars = [];
+    if (rawW >= 3.5) {
+      const barW = Math.max(3, Math.min(12, rawW * 0.78));
+      for (let i = 0; i < n; i++) {
+        const v = Number(vals[i]) || 0;
+        if (!(v > 0)) continue;
+        const ti = t[i];
+        if (ti < win.t0 - cadenceMs || ti > win.t1 + cadenceMs) continue;
+        let x1 = Math.max(1 + barW, Math.min(plotW - 1, xOf(ti)));
+        let x0 = x1 - barW;
+        if (bars.length) {
+          const prev = bars[bars.length - 1];
+          if (x0 < prev.x1 + 1) x0 = Math.min(x1 - 2, prev.x1 + 1);
+        }
+        if (x1 > x0) bars.push({x0, x1, w: x1 - x0, v, index: i, t: ti});
+      }
+      return bars;
+    }
+    const stride = 3;
+    const cols = new Map();
+    for (let i = 0; i < n; i++) {
+      const v = Number(vals[i]) || 0;
+      if (!(v > 0)) continue;
+      const ti = t[i];
+      if (ti < win.t0 - cadenceMs || ti > win.t1 + cadenceMs) continue;
+      const px = Math.max(1, Math.min(plotW - 3, Math.floor(xOf(ti))));
+      const col = Math.floor(px / stride);
+      const prev = cols.get(col);
+      if (!prev || v > prev.v) cols.set(col, {x0: col * stride + 0.5, x1: col * stride + 2.5, w: 2, v, index: i, t: ti});
+    }
+    return Array.from(cols.values()).sort((a, b) => a.x0 - b.x0);
+  }
+
+  function cursorSample(t, cursorT, gapMs, spanMs) {
+    const n = t.length;
+    if (!n || cursorT == null) return -1;
+    let lo = 0, hi = n - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (t[mid] < cursorT) lo = mid; else hi = mid;
+    }
+    const i = Math.abs(t[lo] - cursorT) <= Math.abs(t[hi] - cursorT) ? lo : hi;
+    const tol = Math.max(gapMs * 0.65, (spanMs || 0) * 0.016);
+    return Math.abs(t[i] - cursorT) <= tol ? i : -1;
+  }
+
+  return {compactTick, inferCadence, laneGeometry, splitBursts, binBars, cursorSample};
 })();
 </script>
 <script id="chat-markdown">
@@ -3715,12 +3851,14 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     const cs = getComputedStyle(document.documentElement);
     const v = name => cs.getPropertyValue(name).trim();
     Object.assign(C, {ink: v('--s-ink'), ink2: v('--s-ink-2'), gray: v('--s-gray'), gray2: v('--s-gray-2'), line: v('--s-line'), lineStrong: v('--s-line-strong'),
-      surface: v('--s-surface'), soft: v('--s-soft'), accent: v('--s-accent'), bad: v('--s-bad'), wash: v('--s-wash'), font: v('--s-font')});
+      surface: v('--s-surface'), soft: v('--s-soft'), accent: v('--s-accent'), bad: v('--s-bad'), wash: v('--s-wash'),
+      gen: v('--s-gen'), genFill: v('--s-gen-fill'), genBar: v('--s-gen-bar'),
+      read: v('--s-read'), readFill: v('--s-read-fill'), readSoft: v('--s-read-soft'), font: v('--s-font')});
   }
   readPalette();
   const PAD_TOP = 8, PAD_BOTTOM = 18;
-  // Right gutter of both traces: the prompt-reading scale lives there, clear of the plot.
-  const GUTTER = 40;
+  // Shared right breathing room for both traces so the "now" edge and final bar never clip.
+  const GUTTER = 8;
   let cursorT = null;
 
   function prep(canvas) {
@@ -4007,103 +4145,240 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
   // reading runs an order of magnitude faster, so on one scale the line people
   // care about would sit on the floor. Generation reads off the scale at the left,
   // prompt reading off the gray figures at the right edge.
-  // Both channels share N divisions so their figures sit on the same lines, and
-  // each step is a whole nice number so every figure is exact. A floor keeps an
-  // idle instrument on a scale that means something.
+  // Generation (top lane) and prompt reading (bottom lane) share the time axis but each
+  // keeps its own independent left value scale so their vastly different speeds never collide.
   function niceUp(v) {
     const mag = Math.pow(10, Math.floor(Math.log10(v)));
     for (const m of [1, 2, 2.5, 4, 5, 8, 10]) if (m * mag >= v - 1e-9) return m * mag;
     return 10 * mag;
   }
-  function rateScales(s, plotH) {
-    const ser = s.throughput || {};
+  function rateScales(s, genH, readH) {
+    const ser = s.throughput || {}, reqs = s.requests || {};
     const dec = ser.decode_tok_s || [], pre = ser.prefill_tok_s || [];
-    const now = (s.requests || {}).decode_tok_s_total || 0;
-    const decRaw = Math.max(40, now, ...dec) * 1.1, preRaw = Math.max(400, ...pre) * 1.1;
-    const n = Math.max(2, Math.min(5, Math.floor((plotH || 120) / 26)));
-    let decStep = niceUp(decRaw / n), preStep = niceUp(preRaw / n);
+    const nowDec = reqs.decode_tok_s_total || 0, nowPre = reqs.prefill_tok_s_total || 0;
+    const decRaw = Math.max(40, nowDec, ...dec) * 1.12;
+    const preRaw = Math.max(400, nowPre, ...pre) * 1.12;
+    const decSteps = Math.max(2, Math.min(4, Math.floor((genH || 80) / 34)));
+    const preSteps = Math.max(2, Math.min(3, Math.floor((readH || 60) / 30)));
+    let decStep = niceUp(decRaw / decSteps), preStep = niceUp(preRaw / preSteps);
     if (decStep < 1) decStep = 1;
-    return {steps: n, decStep, preStep, decMax: decStep * n, preMax: preStep * n};
+    if (preStep < 10) preStep = 10;
+    return {
+      decSteps, preSteps, decStep, preStep,
+      decMax: decStep * decSteps, preMax: preStep * preSteps,
+    };
+  }
+  function drawLaneScale(c, W, top, h, step, shownMax, curVal, colour, showPill) {
+    const edge = W - 1.5;
+    const yOf = v => top + h - h * (Math.max(0, Math.min(v, shownMax)) / shownMax);
+    c.strokeStyle = C.lineStrong; c.lineWidth = 1;
+    c.beginPath(); c.moveTo(edge, top); c.lineTo(edge, top + h); c.stroke();
+    const pillH = h < 64 ? 8 : 10;
+    const readY = showPill ? Math.max(top + pillH, Math.min(top + h - pillH, yOf(curVal))) : null;
+    c.font = '500 10.5px ' + C.font; c.textAlign = 'right'; c.textBaseline = 'middle';
+    const half = step / 2;
+    for (let k = 0; k * half <= shownMax + 1e-6; k++) {
+      const v = half * k, y = Math.round(yOf(v)) + .5, major = k % 2 === 0;
+      if (y < top - 1 || y > top + h + 1) continue;
+      c.strokeStyle = major ? C.gray : C.lineStrong;
+      c.beginPath(); c.moveTo(edge - (major ? 6 : 3.5), y); c.lineTo(edge, y); c.stroke();
+      if (major && (readY == null || Math.abs(y - readY) > pillH + 7)) {
+        c.fillStyle = C.gray;
+        c.fillText(NInferRateChart.compactTick(v), edge - 9, y);
+      }
+    }
+    if (showPill) {
+      const active = curVal > 0.5;
+      const boxW = W - 8;
+      const stroke = active ? colour : C.lineStrong;
+      const ink = active ? colour : C.gray;
+      c.fillStyle = C.surface; c.strokeStyle = stroke; c.lineWidth = 1;
+      c.beginPath(); c.roundRect(.5, Math.round(readY - pillH) + .5, boxW - 1, 2 * pillH, 5); c.fill(); c.stroke();
+      c.beginPath(); c.moveTo(boxW, Math.round(readY) + .5); c.lineTo(edge, Math.round(readY) + .5); c.stroke();
+      c.font = `600 ${pillH < 10 ? 11 : 12}px ` + C.font; c.textAlign = 'right'; c.textBaseline = 'middle'; c.fillStyle = ink;
+      c.fillText(NInferRateChart.compactTick(curVal), boxW - 5, Math.round(readY) + .5);
+    }
   }
   function drawRateTape(s) {
     const {c, W, H} = prep(rateTape);
-    const plotH = H - PAD_TOP - PAD_BOTTOM;
-    if (plotH <= 10) return;
-    const {decMax, steps} = rateScales(s, plotH);
-    // Re-ranging slides the tape: each figure keeps its exact value and travels to its new
-    // place, so a changed scale reads as the same tape moving rather than a new one.
-    const shownMax = slew('rate.decMax', decMax);
-    const edge = W - 1.5;
-    const yOf = v => PAD_TOP + plotH - plotH * (Math.max(0, Math.min(v, shownMax)) / shownMax);
-    tapeBody(c, W, plotH);
-    const nowRate = slew('rate.dec', (s.requests || {}).decode_tok_s_total || 0);
-    const readY = Math.max(PAD_TOP + 10, Math.min(PAD_TOP + plotH - 10, yOf(nowRate)));
-    c.font = '500 11px ' + C.font; c.textAlign = 'right'; c.textBaseline = 'middle';
-    const half = decMax / (steps * 2);
-    for (let k = 0; k * half <= shownMax + 1e-6; k++) {
-      const v = half * k, y = Math.round(yOf(v)) + .5, major = k % 2 === 0;
-      c.strokeStyle = major ? C.gray : C.lineStrong;
-      c.beginPath(); c.moveTo(edge - (major ? 7 : 4), y); c.lineTo(edge, y); c.stroke();
-      if (major && Math.abs(y - readY) > 16) { c.fillStyle = C.ink2; c.fillText(Math.round(v).toLocaleString(), edge - 10, y); }
-    }
+    const L = NInferRateChart.laneGeometry(H, PAD_TOP, PAD_BOTTOM);
+    if (L.avail <= 24) return;
+    const sc = rateScales(s, L.genH, L.readH);
+    const decMax = slew('rate.decMax', sc.decMax);
+    const preMax = slew('rate.preMax', sc.preMax);
     const reqs = s.requests || {};
-    if (reqs.log_available === false) return;
-    readoutWindow(c, W, readY, rate(nowRate), C.ink);
+    const have = reqs.log_available !== false;
+    const nowDec = slew('rate.dec', reqs.decode_tok_s_total || 0);
+    const nowPre = slew('rate.pre', reqs.prefill_tok_s_total || 0);
+    drawLaneScale(c, W, L.genTop, L.genH, sc.decStep, decMax, nowDec, C.gen, have);
+    drawLaneScale(c, W, L.readTop, L.readH, sc.preStep, preMax, nowPre, C.read, have && nowPre > 0.5 && L.readH >= 48);
+  }
+  function drawLaneTag(c, x, y, text, swatchColour, isBar) {
+    c.font = '600 10.5px ' + C.font;
+    const tw = c.measureText(text).width;
+    const padX = 5, sw = isBar ? 7 : 9, gap = 5, boxW = padX * 2 + sw + gap + tw, boxH = 15;
+    c.save();
+    c.fillStyle = C.surface; c.globalAlpha = .86;
+    c.beginPath(); c.roundRect(x, y, boxW, boxH, 4); c.fill();
+    c.globalAlpha = 1;
+    if (isBar) {
+      c.fillStyle = C.readFill;
+      c.fillRect(x + padX, y + 4.5, sw, 6);
+      c.fillStyle = swatchColour;
+      c.fillRect(x + padX, y + 4, sw, 1.75);
+    } else {
+      c.fillStyle = swatchColour;
+      c.fillRect(x + padX, y + 6.5, sw, 2.25);
+    }
+    c.fillStyle = C.gray; c.textAlign = 'left'; c.textBaseline = 'middle';
+    c.fillText(text, x + padX + sw + gap, y + boxH / 2 + .5);
+    c.restore();
   }
   function drawRateTrace(s, win) {
     const {c, W, H} = prep(rateTrace);
-    const ser = s.throughput || {};
+    const ser = s.throughput || {}, reqs = s.requests || {};
     const t = ser.t_ms || [], dec = ser.decode_tok_s || [], pre = ser.prefill_tok_s || [];
     const n = Math.min(t.length, dec.length, pre.length);
-    $('throughput-empty').hidden = n >= 2;
-    // The history comes from the engine's 5-second throughput reports; the running count and
-    // the current rate come from the request log. An empty window says only what it knows.
-    const busy = ((s.requests || {}).running_requests || 0) > 0 || ((s.requests || {}).decode_tok_s_total || 0) > 0;
+    $('throughput-empty').hidden = n >= 1;
+    const busy = (reqs.running_requests || 0) > 0 || (reqs.decode_tok_s_total || 0) > 0 || (reqs.prefill_tok_s_total || 0) > 0;
     $('throughput-empty').textContent = busy ? 'Collecting rate samples…' : 'No rate samples in this window';
     if (!win || W <= 0) { rateTip.style.display = 'none'; return; }
-    const plotH = H - PAD_TOP - PAD_BOTTOM;
-    const scale = rateScales(s, plotH);
-    const decMax = slew('rate.decMax', scale.decMax), preMax = slew('rate.preMax', scale.preMax);
+    const L = NInferRateChart.laneGeometry(H, PAD_TOP, PAD_BOTTOM);
+    if (L.avail <= 24) { rateTip.style.display = 'none'; return; }
+    const sc = rateScales(s, L.genH, L.readH);
+    const decMax = slew('rate.decMax', sc.decMax), preMax = slew('rate.preMax', sc.preMax);
     const PW = W - GUTTER;
     const xOf = tt => 1 + (PW - 2) * ((tt - win.t0) / (win.t1 - win.t0));
-    const yAt = (v, max) => Math.round(PAD_TOP + plotH - plotH * (v / max)) + .5;
-    c.font = '500 11px ' + C.font; c.textBaseline = 'middle';
-    c.strokeStyle = C.lineStrong; c.lineWidth = 1; c.setLineDash([1, 4]);
-    for (let k = 1; k * scale.decStep <= decMax + 1e-6; k++) { const y = yAt(k * scale.decStep, decMax); c.beginPath(); c.moveTo(0, y); c.lineTo(PW, y); c.stroke(); }
-    c.setLineDash([]);
-    c.textAlign = 'right'; c.fillStyle = C.gray;
-    for (let k = 1; k * scale.preStep <= preMax + 1e-6; k++) {
-      const y = yAt(k * scale.preStep, preMax);
-      if (y >= PAD_TOP - .5) c.fillText(Math.round(k * scale.preStep).toLocaleString(), W - 2, y);
+    const yGen = v => L.genTop + L.genH - L.genH * (Math.max(0, Math.min(v || 0, decMax)) / decMax);
+    const yRead = v => L.readTop + L.readH - L.readH * (Math.max(0, Math.min(v || 0, preMax)) / preMax);
+
+    // Dotted value gridlines per lane, aligned with left scale ticks.
+    c.save();
+    c.strokeStyle = C.lineStrong; c.lineWidth = 1; c.globalAlpha = .72; c.setLineDash([1, 4]);
+    for (let k = 1; k * sc.decStep <= decMax + 1e-6; k++) {
+      const y = Math.round(yGen(k * sc.decStep)) + .5;
+      if (y >= L.genTop && y <= L.genBot) { c.beginPath(); c.moveTo(0, y); c.lineTo(PW, y); c.stroke(); }
     }
-    c.textBaseline = 'alphabetic';
+    for (let k = 1; k * sc.preStep <= preMax + 1e-6; k++) {
+      const y = Math.round(yRead(k * sc.preStep)) + .5;
+      if (y >= L.readTop && y <= L.readBot) { c.beginPath(); c.moveTo(0, y); c.lineTo(PW, y); c.stroke(); }
+    }
+    c.restore();
+
+    // Time axis at bottom of the lower lane (shared vertical grid across both lanes).
     drawTimeAxis(c, PW, H, win, xOf);
-    if (n < 2) { rateTip.style.display = 'none'; drawEvents(c, H, (s.series || {}), win, xOf, W); return; }
-    const line = (vals, max, colour, fill) => {
-      const yOf = v => PAD_TOP + plotH - plotH * (Math.max(0, v || 0) / max);
-      if (fill) {
-        c.beginPath(); c.moveTo(xOf(t[0]), PAD_TOP + plotH);
-        for (let i = 0; i < n; i++) c.lineTo(xOf(t[i]), yOf(vals[i]));
-        c.lineTo(xOf(t[n - 1]), PAD_TOP + plotH); c.closePath();
-        c.fillStyle = C.wash; c.fill();
+    // Clear vertical gridlines inside the inter-lane gap so the two lanes read as clean,
+    // separate instruments sharing one aligned timeline.
+    if (L.gap > 2) {
+      c.fillStyle = C.surface;
+      c.fillRect(0, L.genBot + 1, PW + 1, L.gap - 2);
+    }
+    // Crisp zero baseline for the upper Generating lane so idle gaps rest visibly on 0.
+    c.strokeStyle = C.lineStrong; c.lineWidth = 1;
+    c.beginPath(); c.moveTo(0, Math.round(L.genBot) + .5); c.lineTo(PW, Math.round(L.genBot) + .5); c.stroke();
+
+    const {cadenceMs, gapMs} = NInferRateChart.inferCadence(t, reqs.throughput_window_s);
+    const spanMs = win.t1 - win.t0;
+    const pxPerSample = (cadenceMs / spanMs) * (PW - 2);
+
+    if (n >= 1) {
+      // Top lane: Generating — gap-aware stepped burst plateaus (never bridging idle gaps).
+      const runs = NInferRateChart.splitBursts(t, dec, gapMs, cadenceMs);
+      const isoW = Math.max(4, Math.min(12, pxPerSample * 0.78));
+      c.save();
+      c.beginPath(); c.rect(0, L.genTop - 1, PW, L.genH + 1); c.clip();
+      for (const run of runs) {
+        if (run.length === 1) {
+          const p = run[0];
+          const x1 = Math.max(1 + isoW, Math.min(PW - 1, xOf(p.t)));
+          const x0 = x1 - isoW;
+          const y = Math.min(L.genBot - 2.5, yGen(p.v));
+          const bh = Math.max(2.5, L.genBot - y);
+          c.fillStyle = C.genBar;
+          c.beginPath(); c.roundRect(x0, y, isoW, bh, [2, 2, 0, 0]); c.fill();
+          c.strokeStyle = C.gen; c.lineWidth = 1.75;
+          c.beginPath(); c.moveTo(x0 + .5, y + .75); c.lineTo(x1 - .5, y + .75); c.stroke();
+        } else {
+          // Each point covers [tStart, t] at its measured window average rate, grounded
+          // cleanly to the zero baseline at both ends of the burst.
+          const first = run[0], last = run[run.length - 1];
+          const xStart = Math.max(1, Math.min(PW - 1, xOf(first.tStart)));
+          const xEnd = Math.max(xStart + 2, Math.min(PW - 1, xOf(last.t)));
+          c.beginPath();
+          c.moveTo(xStart, L.genBot);
+          for (let j = 0; j < run.length; j++) {
+            const p = run[j];
+            const xa = Math.max(1, Math.min(PW - 1, j === 0 ? xStart : xOf(p.tStart)));
+            const xb = Math.max(xa, Math.min(PW - 1, xOf(p.t)));
+            const y = Math.min(L.genBot - 1.5, yGen(p.v));
+            c.lineTo(xa, y);
+            c.lineTo(xb, y);
+          }
+          c.lineTo(xEnd, L.genBot);
+          c.closePath();
+          c.fillStyle = C.genFill; c.fill();
+
+          // Grounded stepped outline: rises from baseline at burst start and returns cleanly to baseline at burst end.
+          c.beginPath();
+          c.moveTo(xStart, L.genBot);
+          for (let j = 0; j < run.length; j++) {
+            const p = run[j];
+            const xa = Math.max(1, Math.min(PW - 1, j === 0 ? xStart : xOf(p.tStart)));
+            const xb = Math.max(xa, Math.min(PW - 1, xOf(p.t)));
+            const y = Math.min(L.genBot - 1.5, yGen(p.v));
+            c.lineTo(xa, y);
+            c.lineTo(xb, y);
+          }
+          c.lineTo(xEnd, L.genBot);
+          c.strokeStyle = C.gen; c.lineWidth = 1.65; c.lineJoin = 'round'; c.lineCap = 'butt';
+          c.stroke();
+        }
       }
-      c.beginPath(); c.lineWidth = fill ? 1.75 : 1.25; c.strokeStyle = colour; c.lineJoin = 'round';
-      for (let i = 0; i < n; i++) { if (i === 0) c.moveTo(xOf(t[i]), yOf(vals[i])); else c.lineTo(xOf(t[i]), yOf(vals[i])); }
-      c.stroke();
-      return yOf;
-    };
-    line(pre, preMax, C.gray, false);
-    const yDec = line(dec, decMax, C.ink, true);
+      c.restore();
+
+      // Bottom lane: Reading — crisp vertical burst bars with bright top caps.
+      const bars = NInferRateChart.binBars(t, pre, xOf, cadenceMs, PW, win);
+      c.save();
+      c.beginPath(); c.rect(0, L.readTop - 1, PW, L.readH + 1.5); c.clip();
+      for (const b of bars) {
+        const y = Math.min(L.readBot - 2.5, yRead(b.v));
+        const bh = Math.max(2.5, L.readBot - y);
+        c.fillStyle = C.readFill;
+        if (b.w >= 3) {
+          c.beginPath(); c.roundRect(b.x0, y, b.w, bh, [1.5, 1.5, 0, 0]); c.fill();
+        } else {
+          c.fillRect(b.x0, y, b.w, bh);
+        }
+        c.fillStyle = C.read;
+        c.fillRect(b.x0, y, b.w, 1.75);
+      }
+      c.restore();
+    }
+
     drawEvents(c, H, (s.series || {}), win, xOf, W);
+    if (L.genH >= 40) drawLaneTag(c, 5, L.genTop + 2, 'Generating', C.gen, false);
+    if (L.readH >= 34) drawLaneTag(c, 5, L.readTop + 2, 'Reading', C.read, true);
+
     if (cursorT != null) {
-      const i = nearest(t, cursorT);
-      const x = Math.round(xOf(t[i])) + .5;
+      const idx = n >= 1 ? NInferRateChart.cursorSample(t, cursorT, gapMs, spanMs) : -1;
+      const cx = idx >= 0 ? xOf(t[idx]) : xOf(cursorT);
+      const x = Math.round(Math.max(1, Math.min(PW - 1, cx))) + .5;
       c.strokeStyle = C.gray; c.lineWidth = 1;
-      c.beginPath(); c.moveTo(x, PAD_TOP); c.lineTo(x, H - PAD_BOTTOM); c.stroke();
-      c.fillStyle = C.ink; c.beginPath(); c.arc(x, yDec(dec[i]), 3.5, 0, Math.PI * 2); c.fill();
-      rateTip.innerHTML = `<span class="t">${esc(relTime(win.t1 - t[i]))}</span> · <span class="green">${esc(rate(dec[i]))} tok/s generating</span> · <span class="ice">${esc(rate(pre[i]))} tok/s reading</span>`;
+      c.beginPath(); c.moveTo(x, L.genTop); c.lineTo(x, L.readBot); c.stroke();
+      if (idx >= 0) {
+        const dVal = dec[idx] || 0, pVal = pre[idx] || 0;
+        const dot = (yy, col) => {
+          c.fillStyle = C.surface; c.beginPath(); c.arc(x, yy, 5, 0, Math.PI * 2); c.fill();
+          c.fillStyle = col; c.beginPath(); c.arc(x, yy, 3.25, 0, Math.PI * 2); c.fill();
+        };
+        if (dVal > 0) dot(Math.min(L.genBot - 1.5, yGen(dVal)), C.gen);
+        if (pVal > 0) dot(Math.min(L.readBot - 1.5, yRead(pVal)), C.read);
+        rateTip.innerHTML = `<span class="t">${esc(relTime(win.t1 - t[idx]))}</span> · <span class="tip-gen">${esc(rate(dVal))} tok/s</span> generating · <span class="tip-read">${esc(rate(pVal))} tok/s</span> reading`;
+      } else {
+        rateTip.innerHTML = `<span class="t">${esc(relTime(win.t1 - cursorT))}</span> · <span class="tip-idle">Idle</span>`;
+      }
       rateTip.style.display = 'block';
-      rateTip.style.left = (x > W * .55 ? Math.max(4, x - rateTip.offsetWidth - 10) : x + 10) + 'px';
+      rateTip.style.left = (x > W * .55 ? Math.max(4, x - rateTip.offsetWidth - 10) : Math.min(W - rateTip.offsetWidth - 4, x + 10)) + 'px';
     } else rateTip.style.display = 'none';
   }
 
@@ -4222,8 +4497,13 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
       drawAll();
       if (cursorT != null) {
         const ser = lastState.series || {}, thr = lastState.throughput || {};
-        const i = nearest(ser.t_ms || [], cursorT), j = nearest(thr.t_ms || [], cursorT);
-        a11yLive.textContent = `${relTime(win.t1 - cursorT)}: memory ${i >= 0 ? gib(ser.nvidia_used_bytes[i]) : 'unavailable'}, generating ${j >= 0 ? rate(thr.decode_tok_s[j]) : '—'} tokens per second, reading ${j >= 0 ? rate(thr.prefill_tok_s[j]) : '—'} tokens per second.`;
+        const i = nearest(ser.t_ms || [], cursorT);
+        const {gapMs} = NInferRateChart.inferCadence(thr.t_ms || [], (lastState.requests || {}).throughput_window_s);
+        const j = NInferRateChart.cursorSample(thr.t_ms || [], cursorT, gapMs, win.t1 - win.t0);
+        const rateSummary = j >= 0
+          ? `generating ${rate(thr.decode_tok_s[j])} tokens per second, reading ${rate(thr.prefill_tok_s[j])} tokens per second`
+          : 'idle';
+        a11yLive.textContent = `${relTime(win.t1 - cursorT)}: memory ${i >= 0 ? gib(ser.nvidia_used_bytes[i]) : 'unavailable'}, ${rateSummary}.`;
       }
     });
     canvas.addEventListener('blur', () => { cursorT = null; drawAll(); });
