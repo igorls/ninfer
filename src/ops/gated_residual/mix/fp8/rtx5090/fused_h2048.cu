@@ -888,6 +888,7 @@ __global__ __launch_bounds__(Threads) void combine_norm_encode_kernel(
     const int tid   = static_cast<int>(threadIdx.x);
 
     __shared__ float warp_red[kWarps];
+    __shared__ float warp_inj[kStreams][kWarps];
     __shared__ float s_inv[kStreams];
     __shared__ float s_scale;
 
@@ -954,7 +955,7 @@ __global__ __launch_bounds__(Threads) void combine_norm_encode_kernel(
     if constexpr (Inject) {
 #pragma unroll
         for (int is = 0; is < kStreams; ++is) {
-            const float dot = common::block_reduce_sum<Threads>(inj_dots[is], warp_red);
+            const float dot = common::block_reduce_sum<Threads>(inj_dots[is], warp_inj[is]);
             if (tid == 0) next_inj[token * kStreams + is] = 2.0F * common::sigmoid(dot * 0.25F);
         }
     }
