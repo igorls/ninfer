@@ -199,6 +199,10 @@ void add_segmented_cases(Suite& suite) {
                          192, 193, 256, 511, 512, 513, 1023, 1024, 1025, 2048, 4096, 4097}});
 #endif
     for (const auto& fixture : fixtures) {
+        // The index projection of a packed QSA input: its index keys are stored in the cache
+        // and its index queries rank blocks, on decode (one column) and verify (several).
+        if (fixture.profile.k == 2048 && fixture.profile.outputs == std::vector<int>{512, 128})
+            add_column_invariance(suite, fixture.profile, {2, 3, 5, 8, 16});
         std::set<int> tokens(fixture.tokens.begin(), fixture.tokens.end());
         std::set<int> graph_tokens{1, 8, 32, 64, 128, 129};
         const bool w_b =

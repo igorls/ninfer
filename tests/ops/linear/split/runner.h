@@ -56,6 +56,10 @@ struct Invocation {
 };
 
 void add_profile(Suite& suite, const Profile& profile, std::vector<Invocation> calls);
+// Batched decode and verify launch the columns of independent requests together. For each
+// width, every column of the launch must hold exactly the words that column produces when it
+// is launched alone, so a request's result cannot depend on how many columns share its launch.
+void add_column_invariance(Suite& suite, const Profile& profile, std::vector<int> widths);
 void add_preparation_cases(Suite& suite);
 void add_segmented_cases(Suite& suite);
 void add_two_output_cases(Suite& suite);
