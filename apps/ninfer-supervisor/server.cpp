@@ -654,7 +654,7 @@ void DashboardServer::run() {
     svr.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
         if (!host_header_allowed(req.get_header_value("Host"), cfg_.port, cfg_.host, cfg_.bind_any)) {
             res.status = 403;
-            res.set_content(nlohmann::json{{"error", "host not allowed"}}.dump(), "application/json");
+            res.set_content(nlohmann::json{{"error", "host not allowed"}}.dump(), "application/json; charset=utf-8");
             return httplib::Server::HandlerResponse::Handled;
         }
         return httplib::Server::HandlerResponse::Unhandled;
@@ -666,11 +666,11 @@ void DashboardServer::run() {
         res.status = 204;
     });
     svr.Get("/api/state", [this](const httplib::Request&, httplib::Response& res) {
-        res.set_content(state_json().dump(), "application/json");
+        res.set_content(state_json().dump(), "application/json; charset=utf-8");
     });
     svr.Get("/api/insights", [this](const httplib::Request&, httplib::Response& res) {
         (void)collector_.snapshot();
-        res.set_content(collector_.insights_report().dump(), "application/json");
+        res.set_content(collector_.insights_report().dump(), "application/json; charset=utf-8");
     });
     svr.Get("/api/events", [this](const httplib::Request&, httplib::Response& res) {
         res.set_header("Cache-Control", "no-cache");
@@ -692,23 +692,23 @@ void DashboardServer::run() {
         if (!control_allowed(req.remote_addr)) {
             res.status = 403;
             res.set_content(nlohmann::json{{"error", "control is loopback-only"}}.dump(),
-                            "application/json");
+                            "application/json; charset=utf-8");
             return;
         }
         if (!supervisor_control_header_ok(req.get_header_value(std::string(kSupervisorControlHeader)))) {
             res.status = 403;
             res.set_content(nlohmann::json{{"error", "missing X-NInfer-Supervisor header"}}.dump(),
-                            "application/json");
+                            "application/json; charset=utf-8");
             return;
         }
         if (!manages_engine_process(cfg_)) {
             res.status = 409;
             res.set_content(nlohmann::json{{"error", "engine is unmanaged"}}.dump(),
-                            "application/json");
+                            "application/json; charset=utf-8");
             return;
         }
         fn();
-        res.set_content(state_json().dump(), "application/json");
+        res.set_content(state_json().dump(), "application/json; charset=utf-8");
     };
     svr.Post("/api/start", [this, control](const httplib::Request& req, httplib::Response& res) {
         control(req, res, [this] { child_.start(); });
@@ -723,7 +723,7 @@ void DashboardServer::run() {
     svr.Post("/api/desktop-reserve", [this](const httplib::Request& req, httplib::Response& res) {
         auto error = [&res](int status, const char* message) {
             res.status = status;
-            res.set_content(nlohmann::json{{"error", message}}.dump(), "application/json");
+            res.set_content(nlohmann::json{{"error", message}}.dump(), "application/json; charset=utf-8");
         };
         if (!control_allowed(req.remote_addr) || !supervisor_control_header_ok(req.get_header_value(std::string(kSupervisorControlHeader)))) {
             error(403, "Reserve changes require a local supervisor request."); return;
@@ -753,7 +753,7 @@ void DashboardServer::run() {
         const int gib = body["gib"].get<int>();
         if ((gib == 0 ? 8 : gib) > budget.value("max_gib", 0)) { error(409, "That reserve would leave too little memory for this model and its configured capacity. Choose a value within the current slider limit."); return; }
         if (!child_.save_desktop_reserve_gib(gib, planned)) { error(409, "Could not save: the available model budget changed or the preferences folder is not writable. Refresh and try again."); return; }
-        res.set_content(state_json().dump(), "application/json");
+        res.set_content(state_json().dump(), "application/json; charset=utf-8");
     });
 
     // Reading the configuration is gated exactly like changing it. The payload
@@ -763,48 +763,48 @@ void DashboardServer::run() {
         if (!control_allowed(req.remote_addr)) {
             res.status = 403;
             res.set_content(nlohmann::json{{"error", "config is loopback-only"}}.dump(),
-                            "application/json");
+                            "application/json; charset=utf-8");
             return;
         }
-        res.set_content(config_json().dump(), "application/json");
+        res.set_content(config_json().dump(), "application/json; charset=utf-8");
     });
 
     svr.Post("/api/config", [this](const httplib::Request& req, httplib::Response& res) {
         if (!control_allowed(req.remote_addr)) {
             res.status = 403;
             res.set_content(nlohmann::json{{"error", "config is loopback-only"}}.dump(),
-                            "application/json");
+                            "application/json; charset=utf-8");
             return;
         }
         if (!supervisor_control_header_ok(
                 req.get_header_value(std::string(kSupervisorControlHeader)))) {
             res.status = 403;
             res.set_content(nlohmann::json{{"error", "missing X-NInfer-Supervisor header"}}.dump(),
-                            "application/json");
+                            "application/json; charset=utf-8");
             return;
         }
         const ConfigResult result = apply_config(req.body);
         res.status                = result.status;
-        res.set_content(result.body.dump(), "application/json");
+        res.set_content(result.body.dump(), "application/json; charset=utf-8");
     });
 
     svr.Post("/api/frontends", [this](const httplib::Request& req, httplib::Response& res) {
         if (!control_allowed(req.remote_addr)) {
             res.status = 403;
             res.set_content(nlohmann::json{{"error", "frontends are loopback-only"}}.dump(),
-                            "application/json");
+                            "application/json; charset=utf-8");
             return;
         }
         if (!supervisor_control_header_ok(
                 req.get_header_value(std::string(kSupervisorControlHeader)))) {
             res.status = 403;
             res.set_content(nlohmann::json{{"error", "missing X-NInfer-Supervisor header"}}.dump(),
-                            "application/json");
+                            "application/json; charset=utf-8");
             return;
         }
         const ConfigResult result = apply_frontends(req.body);
         res.status                = result.status;
-        res.set_content(result.body.dump(), "application/json");
+        res.set_content(result.body.dump(), "application/json; charset=utf-8");
     });
 
     // The catalog, with each artifact checked as the request is served rather
@@ -815,29 +815,29 @@ void DashboardServer::run() {
         if (!control_allowed(req.remote_addr)) {
             res.status = 403;
             res.set_content(nlohmann::json{{"error", "models are loopback-only"}}.dump(),
-                            "application/json");
+                            "application/json; charset=utf-8");
             return;
         }
-        res.set_content(models_json().dump(), "application/json");
+        res.set_content(models_json().dump(), "application/json; charset=utf-8");
     });
 
     svr.Post("/api/model", [this](const httplib::Request& req, httplib::Response& res) {
         if (!control_allowed(req.remote_addr)) {
             res.status = 403;
             res.set_content(nlohmann::json{{"error", "models are loopback-only"}}.dump(),
-                            "application/json");
+                            "application/json; charset=utf-8");
             return;
         }
         if (!supervisor_control_header_ok(
                 req.get_header_value(std::string(kSupervisorControlHeader)))) {
             res.status = 403;
             res.set_content(nlohmann::json{{"error", "missing X-NInfer-Supervisor header"}}.dump(),
-                            "application/json");
+                            "application/json; charset=utf-8");
             return;
         }
         const ConfigResult result = select_model(req.body);
         res.status                = result.status;
-        res.set_content(result.body.dump(), "application/json");
+        res.set_content(result.body.dump(), "application/json; charset=utf-8");
     });
 
     // The dashboard's API test bench: the engine's own routes, with the supervisor's
