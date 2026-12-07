@@ -47,6 +47,9 @@ SessionPlan plan_session(const ExecutionPlan& execution) {
         for (auto& pool : plan.context.pools)
             pool.histories = context::HistoryDirectory::capacity_for_metadata(
                 plan.context.metadata_budget_bytes);
+    if (execution.shape.speculative_backend == SpeculativeBackend::DFlash2 &&
+        execution.persistent.state.dflash2_kv)
+        plan.dflash2_kv = execution.persistent.state.dflash2_kv->group;
     if (execution.workspace.vision)
         plan.vision_max_features = execution.workspace.vision->max_features;
     return plan;

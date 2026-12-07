@@ -77,6 +77,12 @@ void encode(Encoder& out, const RankExecutionDescription& r) {
     context::encode_directory(out, p.context);
     out.u32(p.vision_max_features);
     out.u32(p.checkpoint_interval);
+    out.boolean(p.dflash2_kv.has_value());
+    if (p.dflash2_kv) {
+        out.u64(p.dflash2_kv->offset);
+        out.u64(p.dflash2_kv->bytes);
+        out.u64(p.dflash2_kv->alignment);
+    }
     out.u32(r.capacity.compute_frames);
     out.u32(r.capacity.context_frames);
     runtime::protocol::encode(out, r.budget);
@@ -107,6 +113,13 @@ RankExecutionDescription decode_rank_execution(Decoder& in) {
     p.context = context::decode_directory(in);
     p.vision_max_features = in.u32();
     p.checkpoint_interval = in.u32();
+    if (in.boolean()) {
+        LayoutRegion region;
+        region.offset    = in.u64();
+        region.bytes     = in.u64();
+        region.alignment = in.u64();
+        p.dflash2_kv     = region;
+    }
     r.capacity            = {in.u32(), in.u32()};
     r.budget              = runtime::protocol::memory_budget(in);
     r.observation         = runtime::protocol::rank_snapshot(in);

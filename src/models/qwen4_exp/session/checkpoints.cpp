@@ -305,8 +305,12 @@ runtime::ContextStart Session::start_capture(SequenceHandle h) {
                 s.histories[pool].handle(), pool == 0
                                                 ? s.continuation.metadata.main_frontier
                                                 : s.continuation.metadata.mtp_frontier.value()));
+        const bool host = reservation.host.has_value();
         context::prepare_capture_state(migration, p.directory.states(), s.continuation.image,
                                        reservation.host);
+        if (!host && p.plan.dflash2_kv)
+            migration.add_state_group(s.continuation.image, p.plan.dflash2_kv->offset,
+                                      p.plan.dflash2_kv->bytes);
         tx.snapshot.emplace(p.directory.states(), s.continuation, std::move(prefixes),
                             std::move(reservation.identity));
         p.submit_context();
