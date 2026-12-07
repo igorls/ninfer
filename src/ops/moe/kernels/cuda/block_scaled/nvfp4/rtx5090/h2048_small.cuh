@@ -39,7 +39,10 @@ __device__ __forceinline__ int inclusive_scan_256(int value, int (&warp_totals)[
         if (lane < (E / 32)) warp_totals[lane] = sum;
     }
     __syncthreads();
-    return value + (warp ? warp_totals[warp - 1] : 0);
+    const int out = value + (warp ? warp_totals[warp - 1] : 0);
+    // Ensure every warp finishes reading warp_totals before a caller can reuse the buffer.
+    __syncthreads();
+    return out;
 }
 
 // Compacts up to kSmallBatch * K = 128 route assignments into a dense list of unique active
