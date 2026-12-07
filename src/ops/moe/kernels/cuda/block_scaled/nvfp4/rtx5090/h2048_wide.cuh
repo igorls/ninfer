@@ -29,18 +29,19 @@ using decode::K;
 __device__ __forceinline__ void publish_groups(block_scaled::Groups g, int count, int columns,
                                                int* gate_cursor = nullptr,
                                                int* down_cursor = nullptr) {
-    __shared__ int scan[E / 32];
+    __shared__ int scan_counts[E / 32];
+    __shared__ int scan_jobs[E / 32];
     const int e  = threadIdx.x;
     g.counts[e]  = count;
     block_scaled::publish_load_range<E>(g.load_range, count);
-    const int end  = small_batch::inclusive_scan_256(count, scan);
+    const int end  = small_batch::inclusive_scan_256(count, scan_counts);
     const int base = end - count;
     g.offsets[e]   = base;
     if (g.cursors) g.cursors[e] = base;
     if (e == E - 1) g.offsets[E] = end;
 
     const int jobs    = (count + columns - 1) / columns;
-    const int end_job = small_batch::inclusive_scan_256(jobs, scan);
+    const int end_job = small_batch::inclusive_scan_256(jobs, scan_jobs);
     const int first   = end_job - jobs;
     for (int j = 0; j < jobs; ++j) {
         g.job_experts[first + j] = e;

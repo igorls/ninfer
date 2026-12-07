@@ -768,6 +768,172 @@ int route_cases(Fixture& f, CudaExecutionView execution) {
     return failures;
 }
 
+// 20x bit-exact repeatability + FP64 oracle across all 8 scan warps (e = 0..255) with
+// warp-distinct expert weights, covering group_small_h2048 (M=50), wide_route_select_and_group
+// (M=50 complete), and count_tiles+scan_tiles (M=157, 615) callers of publish_groups.
+int repeatability_cases(Fixture& f, CudaExecutionView execution) {
+    const int H = f.g.hidden, E = f.g.experts, TopK = f.g.top_k;
+    constexpr int kRepeats = 20;
+    std::vector<float> repeat_dw(E);
+    for (int e = 0; e < E; ++e) {
+        repeat_dw[e] = f.down.dw[e] * (1.0F + static_cast<float>(e / 32) * 0.25F);
+    }
+    DeviceBuffer repeat_divisors(execution.device(), repeat_dw.size() * sizeof(float));
+    repeat_divisors.copy_from_host(repeat_dw.data(), repeat_divisors.size());
+    const float* const saved_down_scales = f.weights.routed.bank.down.matrix_scales;
+    struct RestoreScales {
+        const float*& slot;
+        const float* saved;
+        ~RestoreScales() { slot = saved; }
+    } restore{f.weights.routed.bank.down.matrix_scales, saved_down_scales};
+    f.weights.routed.bank.down.matrix_scales = static_cast<const float*>(repeat_divisors.data());
+
+    // Pre-populate cached FP64 expert outputs before parallel_rows reads f.expert().
+    for (int p = 0; p < 3; ++p) {
+        for (int e = 0; e < 8; ++e) { (void)f.expert(p, e, false); }
+    }
+
+    int failures = 0;
+    const auto criterion = f.a16_only ? kA16 : kA4;
+    for (int tokens : {50, 157, 615}) {
+        std::vector<float> x(std::size_t(tokens) * H);
+        std::vector<int> ids(tokens * TopK);
+        std::vector<float> alpha(ids.size()), beta(tokens);
+        std::vector<double> ref(x.size(), 0.0);
+        for (int t = 0; t < tokens; ++t) {
+            const int p = t % 3;
+            for (int j = 0; j < TopK; ++j) {
+                const int e         = j * 32 + ((t * 7 + j * 5) % 32);
+                ids[t * TopK + j]   = e;
+                alpha[t * TopK + j] = 0.025F + j * 0.007F;
+            }
+            beta[t] = 0.25F + p * 0.125F;
+        }
+        parallel_rows(tokens, std::uint64_t(tokens) * H * TopK, [&](int first, int last) {
+            for (int t = first; t < last; ++t) {
+                const int p       = t % 3;
+                const auto offset = std::size_t(t) * H;
+                std::copy(f.x[p].begin(), f.x[p].end(), x.begin() + offset);
+                for (int j = 0; j < TopK; ++j) {
+                    const int e        = ids[t * TopK + j];
+                    const double scale = double(alpha[t * TopK + j]) /
+                                         (1.0 + 0.25 * static_cast<double>(e / 32));
+                    const auto& value = f.expert(p, e, false);
+                    for (int h = 0; h < H; ++h) ref[offset + h] += scale * value[h];
+                }
+                for (int h = 0; h < H; ++h) {
+                    ref[offset + h] += double(beta[t]) * f.shared_values[p][h];
+                }
+            }
+        });
+        auto dx = to_device_bf16(x), di = to_device(ids), da = to_device(alpha),
+             db = to_device(beta);
+        Tensor input(dx.span(), DType::BF16, {H, tokens}),
+            shared_tensor(db.span(), DType::FP32, {tokens});
+        ops::ExpertRoutes routes{Tensor(di.span(), DType::I32, {TopK, tokens}),
+                                 Tensor(da.span(), DType::FP32, {TopK, tokens})};
+        ops::ExpertSubset subset{ops::ExpertSubsetKind::All, Tensor{}};
+        const std::size_t bytes = ops::routed_swiglu_workspace_capacity_bytes(
+            f.profile.routed, f.profile.shared, ops::ExpertSubsetKind::All, DType::BF16,
+            ops::MoeEpilogue::Write, tokens, tokens);
+        GuardedDeviceBuffer scratch(bytes), result(x.size() * 2);
+        MemoryArena arena(scratch.span());
+        Tensor output(result.span(), DType::BF16, {H, tokens});
+        const std::string label = f.name + " all_warps_repeat M=" + std::to_string(tokens);
+        std::vector<std::uint8_t> baseline;
+        for (int repeat = 0; repeat < kRepeats; ++repeat) {
+            scratch.fill(static_cast<std::uint8_t>(0x5a ^ repeat));
+            result.fill(static_cast<std::uint8_t>(0xa5 ^ repeat));
+            ops::routed_swiglu(input, f.profile.routed, f.weights.routed, routes, subset,
+                               {f.weights.shared, shared_tensor}, ops::MoeEpilogue::Write, output,
+                               arena, execution);
+            cuda_synchronize(execution.stream());
+            const auto raw = from_device<std::uint8_t>(output.data, output.bytes());
+            if (repeat == 0) {
+                baseline = raw;
+                failures += verify_reduction(label + " oracle",
+                                             from_device_bf16(output.data, x.size()), ref,
+                                             criterion);
+            } else {
+                const int diff = verify_exact((label + " iter=" + std::to_string(repeat)).c_str(),
+                                              raw, baseline);
+                failures += diff;
+                if (diff) break;
+            }
+            failures += scratch.verify_guards(label) + result.verify_guards(label);
+        }
+    }
+
+    // Also exercise the cluster select+group path (wide_route_select_and_group) at M=50.
+    {
+        constexpr int tokens = 50;
+        std::vector<float> x(std::size_t(tokens) * H);
+        std::vector<double> ref(x.size(), 0.0);
+        std::array<std::vector<int>, 3> orders;
+        for (int p = 0; p < 3; ++p) {
+            orders[p].resize(E);
+            std::iota(orders[p].begin(), orders[p].end(), 0);
+            std::stable_sort(orders[p].begin(), orders[p].end(),
+                             [&](int a, int b) { return f.logits[p][a] > f.logits[p][b]; });
+        }
+        parallel_rows(tokens, std::uint64_t(tokens) * H * TopK, [&](int first, int last) {
+            for (int t = first; t < last; ++t) {
+                const int p       = t % 3;
+                const auto offset = std::size_t(t) * H;
+                std::copy(f.x[p].begin(), f.x[p].end(), x.begin() + offset);
+                double total = 0.0;
+                std::vector<double> coeff(TopK);
+                for (int j = 0; j < TopK; ++j) {
+                    coeff[j] = std::exp(f.logits[p][orders[p][j]] - f.logits[p][orders[p][0]]);
+                    total += coeff[j];
+                }
+                for (int j = 0; j < TopK; ++j) {
+                    const int e        = orders[p][j];
+                    const double scale = (coeff[j] / total) /
+                                         (1.0 + 0.25 * static_cast<double>(e / 32));
+                    const auto& value = f.expert(p, e, false);
+                    for (int h = 0; h < H; ++h) ref[offset + h] += scale * value[h];
+                }
+                const double shared_coeff = 1.0 / (1.0 + std::exp(-f.logits[p][E]));
+                for (int h = 0; h < H; ++h) {
+                    ref[offset + h] += shared_coeff * f.shared_values[p][h];
+                }
+            }
+        });
+        auto dx = to_device_bf16(x);
+        Tensor input(dx.span(), DType::BF16, {H, tokens});
+        ops::ExpertSubset subset{ops::ExpertSubsetKind::All, Tensor{}};
+        const std::size_t bytes = ops::topk_softmax_swiglu_moe_workspace_capacity_bytes(
+            f.profile, ops::ExpertSubsetKind::All, ops::MoeEpilogue::Write, tokens, tokens);
+        GuardedDeviceBuffer scratch(bytes), result(x.size() * 2);
+        MemoryArena arena(scratch.span());
+        Tensor output(result.span(), DType::BF16, {H, tokens});
+        const std::string label = f.name + " cluster_repeat M=50";
+        std::vector<std::uint8_t> baseline;
+        for (int repeat = 0; repeat < kRepeats; ++repeat) {
+            scratch.fill(static_cast<std::uint8_t>(0x3c ^ repeat));
+            result.fill(static_cast<std::uint8_t>(0xc3 ^ repeat));
+            ops::topk_softmax_swiglu_moe(input, f.profile, f.weights, subset,
+                                         ops::MoeEpilogue::Write, output, {}, arena, execution);
+            cuda_synchronize(execution.stream());
+            const auto raw = from_device<std::uint8_t>(output.data, output.bytes());
+            if (repeat == 0) {
+                baseline = raw;
+                failures += verify_reduction(label + " oracle",
+                                             from_device_bf16(output.data, x.size()), ref,
+                                             criterion);
+            } else {
+                const int diff = verify_exact((label + " iter=" + std::to_string(repeat)).c_str(),
+                                              raw, baseline);
+                failures += diff;
+                if (diff) break;
+            }
+            failures += scratch.verify_guards(label) + result.verify_guards(label);
+        }
+    }
+    return failures;
+}
+
 int affine_cases(Fixture& f, CudaExecutionView execution) {
     const int E = f.g.experts;
     auto gu_codes    = DeviceBuffer(execution.device(), E * f.gu.code_bytes);
@@ -845,6 +1011,9 @@ int affine_cases(Fixture& f, CudaExecutionView execution) {
                                 DType::BF16, ops::MoeEpilogue::Write, false);
             }
             f.weights.routed.activation_calibration = saved_cal;
+        }
+        if (f.shared_qtype == QType::BF16) {
+            failures += repeatability_cases(f, execution);
         }
         f.wide_rows = {};
     }
