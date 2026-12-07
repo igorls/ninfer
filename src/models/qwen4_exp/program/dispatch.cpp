@@ -34,7 +34,11 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
     const bool any_subspace = std::ranges::any_of(f.rows, [](const WorkRow& row) {
         return row.overlay.subspace_slot >= 0 && row.overlay.subspace_scale != 0.0F;
     });
-    models::DecodeGraphSuite* suite = any_subspace ? subspace_graphs.get() : graphs.get();
+    const bool any_lora = std::ranges::any_of(f.rows, [](const WorkRow& row) {
+        return row.overlay.lora_slot >= 0 && row.overlay.lora_scale != 0.0F;
+    });
+    models::DecodeGraphSuite* suite =
+        (any_subspace || any_lora) ? overlay_graphs.get() : graphs.get();
     if (suite && (mtp || (forward && forward->kind == ForwardKind::Ordinary))) {
         const auto& geometry = mtp ? mtp->speculative : forward->speculative;
         const auto backend   = geometry ? shape.speculative_backend : SpeculativeBackend::None;

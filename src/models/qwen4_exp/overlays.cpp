@@ -20,7 +20,7 @@
 namespace ninfer::models::qwen4_exp {
 namespace {
 
-constexpr std::uint64_t kMaxOverlayFileBytes   = 256ULL << 20;
+constexpr std::uint64_t kMaxOverlayFileBytes   = 512ULL << 20;
 constexpr std::uint64_t kMaxOverlayHeaderBytes = 16ULL << 20;
 constexpr std::size_t kPleNf4RowBytes          = 72;
 constexpr std::size_t kMaxPleEngramRows        = 1048576;
@@ -72,6 +72,28 @@ float read_f32_le(const std::uint8_t* p) noexcept {
     return out;
 }
 
+float read_bf16_le(const std::uint8_t* p) noexcept {
+    const std::uint32_t bits = static_cast<std::uint32_t>(read_u16_le(p)) << 16U;
+    float out                = 0.0F;
+    std::memcpy(&out, &bits, sizeof(float));
+    return out;
+}
+
+ops::LoraActivation parse_lora_activation(std::string_view name) {
+    if (name.empty() || ascii_iequals(name, "none")) return ops::LoraActivation::None;
+    if (ascii_iequals(name, "relu")) return ops::LoraActivation::Relu;
+    if (ascii_iequals(name, "silu")) return ops::LoraActivation::Silu;
+    throw OverlayError(OverlayErrorKind::InvalidArgument,
+                       "unsupported lora_v1 activation '" + std::string(name) +
+                           "', expected 'none', 'relu', or 'silu'");
+}
+
+bool is_phase3a_lora_suffix(std::string_view suffix) noexcept {
+    return suffix == "attn_in_out.lora_A" || suffix == "attn_in_out.lora_B" ||
+           suffix == "attn_in_out.lora_bias" || suffix == "mlp_in_out.lora_A" ||
+           suffix == "mlp_in_out.lora_B" || suffix == "mlp_in_out.lora_bias";
+}
+
 std::size_t safetensors_dtype_size(std::string_view dtype) noexcept {
     if (dtype == "F32" || dtype == "U32" || dtype == "I32") return 4;
     if (dtype == "F64" || dtype == "U64" || dtype == "I64") return 8;
@@ -86,6 +108,11 @@ struct TensorSlice {
     const std::uint8_t* data = nullptr;
     std::size_t bytes        = 0;
 };
+
+float read_float_elem(const TensorSlice& slice, std::size_t index) noexcept {
+    if (slice.dtype == "BF16") return read_bf16_le(slice.data + index * 2U);
+    return read_f32_le(slice.data + index * 4U);
+}
 
 bool parse_layer_tensor_name(std::string_view name, std::uint32_t& layer_out,
                              std::string_view& suffix_out) noexcept {
@@ -190,7 +217,7 @@ ParsedOverlayFile parse_overlay_file(const std::string& path, std::uint32_t expe
     const std::uint64_t file_size = static_cast<std::uint64_t>(std::filesystem::file_size(fs_path, ec));
     if (ec || file_size < 16ULL || file_size > kMaxOverlayFileBytes) {
         throw OverlayError(OverlayErrorKind::InvalidArgument,
-                           "overlay file size is invalid or exceeds 256 MiB limit: " + path);
+                           "overlay file size is invalid or exceeds 512 MiB limit: " + path);
     }
 
     std::vector<std::uint8_t> raw(static_cast<std::size_t>(file_size));
@@ -257,8 +284,7 @@ ParsedOverlayFile parse_overlay_file(const std::string& path, std::uint32_t expe
     } else if (kind_str == "ple_engram_v1") {
         out.kind = OverlayKind::PleEngramV1;
     } else if (kind_str == "lora_v1") {
-        throw OverlayError(OverlayErrorKind::Unsupported,
-                           "lora_v1 overlays are not yet supported by runtime execution (Phase 3)");
+        out.kind = OverlayKind::LoraV1;
     } else {
         throw OverlayError(OverlayErrorKind::InvalidArgument,
                            "unknown overlay kind '" + kind_str + "'");
@@ -464,6 +490,204 @@ ParsedOverlayFile parse_overlay_file(const std::string& path, std::uint32_t expe
             out.max_rank = std::max(out.max_rank, parsed_layer.rank);
             out.subspace_layers.push_back(std::move(parsed_layer));
         }
+    } else if (out.kind == OverlayKind::LoraV1) {
+        if (expected_num_layers > ops::kMaxSubspaceLayers) {
+            throw OverlayError(OverlayErrorKind::Unsupported,
+                               "model layer count exceeds kMaxSubspaceLayers");
+        }
+        out.hidden_size = expected_hidden_size;
+
+        ops::LoraActivation activation = ops::LoraActivation::None;
+        bool norm_input                = false;
+        bool has_spec_activation       = false;
+        bool has_spec_norm_input       = false;
+        const std::string spec_str     = meta_str("spec_json");
+        if (!spec_str.empty()) {
+            nlohmann::json spec;
+            try {
+                spec = nlohmann::json::parse(spec_str);
+            } catch (const std::exception& ex) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   std::string("invalid lora_v1 spec_json metadata: ") + ex.what());
+            }
+            if (!spec.is_object()) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "lora_v1 spec_json metadata must be a JSON object");
+            }
+            if (spec.contains("activation") && !spec.at("activation").is_null()) {
+                if (!spec.at("activation").is_string()) {
+                    throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                       "lora_v1 spec_json.activation must be a string");
+                }
+                activation          = parse_lora_activation(spec.at("activation").get<std::string>());
+                has_spec_activation = true;
+            }
+            if (spec.contains("norm_input") && !spec.at("norm_input").is_null()) {
+                if (!spec.at("norm_input").is_boolean()) {
+                    throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                       "lora_v1 spec_json.norm_input must be a boolean");
+                }
+                norm_input          = spec.at("norm_input").get<bool>();
+                has_spec_norm_input = true;
+            }
+        }
+        if (!has_spec_activation) {
+            const std::string act_meta = meta_str("activation");
+            if (!act_meta.empty()) activation = parse_lora_activation(act_meta);
+        }
+        if (!has_spec_norm_input) {
+            const std::string norm_meta = meta_str("norm_input");
+            if (!norm_meta.empty()) {
+                if (ascii_iequals(norm_meta, "true") || norm_meta == "1") {
+                    norm_input = true;
+                } else if (ascii_iequals(norm_meta, "false") || norm_meta == "0") {
+                    norm_input = false;
+                } else {
+                    throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                       "invalid lora_v1 norm_input metadata: '" + norm_meta + "'");
+                }
+            }
+        }
+
+        std::map<std::uint32_t, std::map<std::string, const TensorSlice*>> by_layer;
+        for (const auto& [name, slice] : tensors) {
+            std::uint32_t layer = 0;
+            std::string_view suffix;
+            if (!parse_layer_tensor_name(name, layer, suffix)) {
+                throw OverlayError(OverlayErrorKind::Unsupported,
+                                   "lora_v1 overlay contains unsupported tensor '" + name +
+                                       "'; Phase 3a supports dense residual attn_in_out and "
+                                       "mlp_in_out targets");
+            }
+            if (!is_phase3a_lora_suffix(suffix)) {
+                throw OverlayError(OverlayErrorKind::Unsupported,
+                                   "lora_v1 overlay uses unsupported target '" + name +
+                                       "'; Phase 3a supports dense residual attn_in_out and "
+                                       "mlp_in_out targets");
+            }
+            if (layer >= expected_num_layers) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "lora_v1 layer index " + std::to_string(layer) +
+                                       " exceeds model layer count " +
+                                       std::to_string(expected_num_layers));
+            }
+            by_layer[layer][std::string(suffix)] = &slice;
+        }
+        if (by_layer.empty()) {
+            throw OverlayError(OverlayErrorKind::InvalidArgument,
+                               "lora_v1 overlay contains no layer tensors");
+        }
+
+        const auto parse_target = [&](std::uint32_t layer,
+                                      const std::map<std::string, const TensorSlice*>& entries,
+                                      std::string_view prefix) -> std::optional<ParsedLoraTarget> {
+            const std::string k_a    = std::string(prefix) + ".lora_A";
+            const std::string k_b    = std::string(prefix) + ".lora_B";
+            const std::string k_bias = std::string(prefix) + ".lora_bias";
+            const auto a_it          = entries.find(k_a);
+            const auto b_it          = entries.find(k_b);
+            const auto bias_it       = entries.find(k_bias);
+            if (a_it == entries.end() && b_it == entries.end() && bias_it == entries.end()) {
+                return std::nullopt;
+            }
+            if (a_it == entries.end() || b_it == entries.end()) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "layers." + std::to_string(layer) + "." + std::string(prefix) +
+                                       " requires both lora_A and lora_B");
+            }
+            const auto& a_slice = *a_it->second;
+            const auto& b_slice = *b_it->second;
+            if ((a_slice.dtype != "BF16" && a_slice.dtype != "F32") || a_slice.shape.size() != 2) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "layers." + std::to_string(layer) + "." + k_a +
+                                       " must be BF16 or F32 [r, H]");
+            }
+            if ((b_slice.dtype != "BF16" && b_slice.dtype != "F32") || b_slice.shape.size() != 2) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "layers." + std::to_string(layer) + "." + k_b +
+                                       " must be BF16 or F32 [H, r]");
+            }
+            const std::uint64_t r   = a_slice.shape[0];
+            const std::uint64_t h_a = a_slice.shape[1];
+            const std::uint64_t h_b = b_slice.shape[0];
+            const std::uint64_t r_b = b_slice.shape[1];
+            if (h_a != expected_hidden_size || h_b != expected_hidden_size) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "layers." + std::to_string(layer) + "." + std::string(prefix) +
+                                       " hidden_size mismatch (expected " +
+                                       std::to_string(expected_hidden_size) + ")");
+            }
+            if (r == 0 || r > ops::kMaxLoraRank || r != r_b) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "layers." + std::to_string(layer) + "." + std::string(prefix) +
+                                       " rank mismatch or outside [1, " +
+                                       std::to_string(ops::kMaxLoraRank) + "]");
+            }
+
+            ParsedLoraTarget parsed_target;
+            parsed_target.rank       = static_cast<std::uint32_t>(r);
+            parsed_target.activation = activation;
+            parsed_target.norm_input = norm_input;
+            parsed_target.a_rows.resize(static_cast<std::size_t>(r * expected_hidden_size));
+            parsed_target.b_cols.resize(static_cast<std::size_t>(r * expected_hidden_size));
+
+            for (std::size_t idx = 0; idx < parsed_target.a_rows.size(); ++idx) {
+                const float v = read_float_elem(a_slice, idx);
+                if (!std::isfinite(v)) {
+                    throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                       "layers." + std::to_string(layer) + "." + k_a +
+                                           " contains non-finite value");
+                }
+                parsed_target.a_rows[idx] = v;
+            }
+            // Transpose lora_B from row-major [H, r] to column-major [r, H] for coalesced loads.
+            for (std::uint64_t i = 0; i < h_b; ++i) {
+                for (std::uint64_t k = 0; k < r; ++k) {
+                    const float v = read_float_elem(b_slice, static_cast<std::size_t>(i * r + k));
+                    if (!std::isfinite(v)) {
+                        throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                           "layers." + std::to_string(layer) + "." + k_b +
+                                               " contains non-finite value");
+                    }
+                    parsed_target.b_cols[static_cast<std::size_t>(k * h_b + i)] = v;
+                }
+            }
+
+            if (bias_it != entries.end()) {
+                const auto& bias_slice = *bias_it->second;
+                if ((bias_slice.dtype != "F32" && bias_slice.dtype != "BF16") ||
+                    bias_slice.shape.size() != 1 || bias_slice.shape[0] != r) {
+                    throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                       "layers." + std::to_string(layer) + "." + k_bias +
+                                           " must be F32 or BF16 [r]");
+                }
+                parsed_target.bias.resize(static_cast<std::size_t>(r));
+                for (std::size_t k = 0; k < static_cast<std::size_t>(r); ++k) {
+                    const float v = read_float_elem(bias_slice, k);
+                    if (!std::isfinite(v)) {
+                        throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                           "layers." + std::to_string(layer) + "." + k_bias +
+                                               " contains non-finite value");
+                    }
+                    parsed_target.bias[k] = v;
+                }
+            }
+            return parsed_target;
+        };
+
+        for (const auto& [layer, entries] : by_layer) {
+            ParsedLoraLayer parsed_layer;
+            parsed_layer.layer       = layer;
+            parsed_layer.attn_in_out = parse_target(layer, entries, "attn_in_out");
+            parsed_layer.mlp_in_out  = parse_target(layer, entries, "mlp_in_out");
+            if (parsed_layer.attn_in_out) {
+                out.max_rank = std::max(out.max_rank, parsed_layer.attn_in_out->rank);
+            }
+            if (parsed_layer.mlp_in_out) {
+                out.max_rank = std::max(out.max_rank, parsed_layer.mlp_in_out->rank);
+            }
+            out.lora_layers.push_back(std::move(parsed_layer));
+        }
     } else if (out.kind == OverlayKind::PleEngramV1) {
         const auto rows_it = tensors.find("ple.global_rows");
         const auto nf4_it  = tensors.find("ple.nf4_rows");
@@ -579,10 +803,13 @@ struct OverlayRegistry::State {
     mutable std::mutex mutex;
     std::map<std::string, MountedEntry, std::less<>> entries;
     std::array<bool, ops::kMaxOverlaySlots> subspace_used{};
+    std::array<bool, ops::kMaxOverlaySlots> lora_used{};
     std::array<bool, ops::kMaxOverlaySlots> engram_used{};
     std::array<ops::SubspaceOverlayDeviceSlot, ops::kMaxOverlaySlots> subspace_host{};
+    std::array<ops::LoraOverlayDeviceSlot, ops::kMaxOverlaySlots> lora_host{};
     std::array<ops::PleEngramDeviceSlot, ops::kMaxOverlaySlots> engram_host{};
     DeviceBuffer subspace_dev;
+    DeviceBuffer lora_dev;
     DeviceBuffer engram_dev;
 
     State(const Config& config, DeviceContext& dev)
@@ -591,8 +818,10 @@ struct OverlayRegistry::State {
           num_experts(config.text.moe.experts), device(dev.device()),
           subspace_dev(dev.device(),
                        sizeof(ops::SubspaceOverlayDeviceSlot) * ops::kMaxOverlaySlots),
+          lora_dev(dev.device(), sizeof(ops::LoraOverlayDeviceSlot) * ops::kMaxOverlaySlots),
           engram_dev(dev.device(), sizeof(ops::PleEngramDeviceSlot) * ops::kMaxOverlaySlots) {
         CUDA_CHECK(cudaMemsetAsync(subspace_dev.data(), 0, subspace_dev.size(), dev.stream()));
+        CUDA_CHECK(cudaMemsetAsync(lora_dev.data(), 0, lora_dev.size(), dev.stream()));
         CUDA_CHECK(cudaMemsetAsync(engram_dev.data(), 0, engram_dev.size(), dev.stream()));
         CUDA_CHECK(cudaStreamSynchronize(dev.stream()));
     }
@@ -607,6 +836,10 @@ OverlayRegistry::~OverlayRegistry() = default;
 
 const ops::SubspaceOverlayDeviceSlot* OverlayRegistry::subspace_device_slots() const noexcept {
     return static_cast<const ops::SubspaceOverlayDeviceSlot*>(state_->subspace_dev.data());
+}
+
+const ops::LoraOverlayDeviceSlot* OverlayRegistry::lora_device_slots() const noexcept {
+    return static_cast<const ops::LoraOverlayDeviceSlot*>(state_->lora_dev.data());
 }
 
 const ops::PleEngramDeviceSlot* OverlayRegistry::engram_device_slots() const noexcept {
@@ -768,6 +1001,133 @@ OverlaySlotInfo OverlayRegistry::load_overlay(std::string_view id, const std::st
         return info;
     }
 
+    if (parsed.kind == OverlayKind::LoraV1) {
+        std::int32_t slot_idx = -1;
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            for (std::uint32_t i = 0; i < ops::kMaxOverlaySlots; ++i) {
+                if (!state_->lora_used[i]) {
+                    slot_idx = static_cast<std::int32_t>(i);
+                    break;
+                }
+            }
+        }
+        if (slot_idx < 0) {
+            throw OverlayError(OverlayErrorKind::Conflict,
+                               "lora_v1 overlay slot capacity (" +
+                                   std::to_string(ops::kMaxOverlaySlots) + ") reached");
+        }
+
+        struct TargetOffsets {
+            std::size_t a_off    = std::numeric_limits<std::size_t>::max();
+            std::size_t b_off    = std::numeric_limits<std::size_t>::max();
+            std::size_t bias_off = std::numeric_limits<std::size_t>::max();
+        };
+        struct LayerOffsets {
+            TargetOffsets attn;
+            TargetOffsets mlp;
+        };
+        std::vector<LayerOffsets> offsets(parsed.lora_layers.size());
+        std::size_t total_bytes = 0;
+        const auto reserve_target = [&](const std::optional<ParsedLoraTarget>& t,
+                                        TargetOffsets& off) {
+            if (!t) return;
+            off.a_off   = total_bytes;
+            total_bytes = align_up(total_bytes + t->a_rows.size() * sizeof(float), kDeviceAlign);
+            off.b_off   = total_bytes;
+            total_bytes = align_up(total_bytes + t->b_cols.size() * sizeof(float), kDeviceAlign);
+            if (!t->bias.empty()) {
+                off.bias_off = total_bytes;
+                total_bytes  = align_up(total_bytes + t->bias.size() * sizeof(float), kDeviceAlign);
+            }
+        };
+        for (std::size_t idx = 0; idx < parsed.lora_layers.size(); ++idx) {
+            reserve_target(parsed.lora_layers[idx].attn_in_out, offsets[idx].attn);
+            reserve_target(parsed.lora_layers[idx].mlp_in_out, offsets[idx].mlp);
+        }
+
+        std::vector<std::uint8_t> staging(total_bytes, 0);
+        const auto stage_target = [&](const std::optional<ParsedLoraTarget>& t,
+                                      const TargetOffsets& off) {
+            if (!t) return;
+            std::memcpy(staging.data() + off.a_off, t->a_rows.data(),
+                        t->a_rows.size() * sizeof(float));
+            std::memcpy(staging.data() + off.b_off, t->b_cols.data(),
+                        t->b_cols.size() * sizeof(float));
+            if (off.bias_off != std::numeric_limits<std::size_t>::max()) {
+                std::memcpy(staging.data() + off.bias_off, t->bias.data(),
+                            t->bias.size() * sizeof(float));
+            }
+        };
+        for (std::size_t idx = 0; idx < parsed.lora_layers.size(); ++idx) {
+            stage_target(parsed.lora_layers[idx].attn_in_out, offsets[idx].attn);
+            stage_target(parsed.lora_layers[idx].mlp_in_out, offsets[idx].mlp);
+        }
+
+        auto dev_buf = std::make_unique<DeviceBuffer>(state_->device, total_bytes);
+        copy_bytes({dev_buf->data(), total_bytes, state_->device},
+                   {staging.data(), total_bytes, Device::cpu()}, transfer);
+
+        ops::LoraOverlayDeviceSlot slot{};
+        slot.active      = 1;
+        slot.hidden_size = state_->hidden_size;
+        slot.num_layers  = state_->num_layers;
+        const auto* base = static_cast<const std::uint8_t*>(dev_buf->data());
+        const auto bind_target = [&](const std::optional<ParsedLoraTarget>& t,
+                                     const TargetOffsets& off, ops::LoraTargetDevice& dst) {
+            if (!t) return;
+            dst.a_rows     = reinterpret_cast<const float*>(base + off.a_off);
+            dst.b_cols     = reinterpret_cast<const float*>(base + off.b_off);
+            if (off.bias_off != std::numeric_limits<std::size_t>::max()) {
+                dst.bias = reinterpret_cast<const float*>(base + off.bias_off);
+            }
+            dst.rank       = static_cast<std::int32_t>(t->rank);
+            dst.activation = static_cast<std::uint8_t>(t->activation);
+            dst.norm_input = t->norm_input ? 1U : 0U;
+        };
+        for (std::size_t idx = 0; idx < parsed.lora_layers.size(); ++idx) {
+            const auto& l = parsed.lora_layers[idx];
+            auto& d       = slot.layers[l.layer];
+            bind_target(l.attn_in_out, offsets[idx].attn, d.attn_in_out);
+            bind_target(l.mlp_in_out, offsets[idx].mlp, d.mlp_in_out);
+        }
+
+        OverlaySlotInfo info;
+        info.id               = std::string(id);
+        info.kind             = OverlayKind::LoraV1;
+        info.name             = parsed.name;
+        info.path             = parsed.path;
+        info.sha256           = parsed.sha256_hex;
+        info.base_artifact_id = parsed.base_artifact_id;
+        info.architecture     = parsed.architecture;
+        info.base_model       = parsed.base_model;
+        info.default_scale    = parsed.default_scale;
+        info.slot_index       = slot_idx;
+        info.vram_bytes       = total_bytes;
+        info.file_bytes       = parsed.file_bytes;
+        info.layer_count      = static_cast<std::uint32_t>(parsed.lora_layers.size());
+        info.max_rank         = parsed.max_rank;
+
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            state_->lora_used[slot_idx] = true;
+            state_->lora_host[slot_idx] = slot;
+            copy_bytes(
+                {static_cast<std::uint8_t*>(state_->lora_dev.data()) +
+                     std::size_t(slot_idx) * sizeof(ops::LoraOverlayDeviceSlot),
+                 sizeof(ops::LoraOverlayDeviceSlot), state_->device},
+                {&state_->lora_host[slot_idx], sizeof(ops::LoraOverlayDeviceSlot), Device::cpu()},
+                transfer);
+            CUDA_CHECK(cudaStreamSynchronize(transfer.stream()));
+            State::MountedEntry mounted;
+            mounted.info           = info;
+            mounted.sha256_bytes   = parsed.sha256_bytes;
+            mounted.device_storage = std::move(dev_buf);
+            state_->entries.emplace(info.id, std::move(mounted));
+        }
+        return info;
+    }
+
     // ple_engram_v1
     if (ple_shards.empty()) {
         throw OverlayError(OverlayErrorKind::Unsupported,
@@ -901,6 +1261,15 @@ void OverlayRegistry::unload_overlay(std::string_view id, CudaExecutionView tran
                 {&state_->subspace_host[slot_idx], sizeof(ops::SubspaceOverlayDeviceSlot),
                  Device::cpu()},
                 transfer);
+        } else if (it->second.info.kind == OverlayKind::LoraV1) {
+            state_->lora_host[slot_idx] = {};
+            state_->lora_used[slot_idx] = false;
+            copy_bytes(
+                {static_cast<std::uint8_t*>(state_->lora_dev.data()) +
+                     std::size_t(slot_idx) * sizeof(ops::LoraOverlayDeviceSlot),
+                 sizeof(ops::LoraOverlayDeviceSlot), state_->device},
+                {&state_->lora_host[slot_idx], sizeof(ops::LoraOverlayDeviceSlot), Device::cpu()},
+                transfer);
         } else if (it->second.info.kind == OverlayKind::PleEngramV1) {
             state_->engram_host[slot_idx] = {};
             state_->engram_used[slot_idx] = false;
@@ -976,6 +1345,33 @@ SubspaceLayerPlan OverlayRegistry::subspace_layer_plan() const {
     return plan;
 }
 
+LoraLayerPlan OverlayRegistry::lora_layer_plan() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    LoraLayerPlan plan;
+    plan.num_layers = state_->num_layers;
+    for (std::uint32_t s = 0; s < ops::kMaxOverlaySlots; ++s) {
+        if (!state_->lora_used[s]) continue;
+        const auto& slot = state_->lora_host[s];
+        if (!slot.active) continue;
+        plan.any_loaded           = true;
+        const std::uint32_t limit = std::min(slot.num_layers, ops::kMaxSubspaceLayers);
+        for (std::uint32_t l = 0; l < limit; ++l) {
+            const auto& ld = slot.layers[l];
+            if (ld.attn_in_out.rank > 0 && ld.attn_in_out.a_rows && ld.attn_in_out.b_cols) {
+                plan.has_attn[l] = true;
+            }
+            if (ld.mlp_in_out.rank > 0 && ld.mlp_in_out.a_rows && ld.mlp_in_out.b_cols) {
+                plan.has_mlp[l] = true;
+            }
+        }
+    }
+    return plan;
+}
+
+OverlayGraphPlan OverlayRegistry::overlay_graph_plan() const {
+    return {subspace_layer_plan(), lora_layer_plan()};
+}
+
 ResolvedOverlaySelection
 OverlayRegistry::resolve(std::span<const OverlayRequestBinding> requests) const {
     ResolvedOverlaySelection out;
@@ -987,6 +1383,7 @@ OverlayRegistry::resolve(std::span<const OverlayRequestBinding> requests) const 
     std::vector<std::string> leased_ids;
     leased_ids.reserve(requests.size());
     bool has_subspace = false;
+    bool has_lora     = false;
     bool has_engram   = false;
 
     for (const auto& req : requests) {
@@ -1021,6 +1418,19 @@ OverlayRegistry::resolve(std::span<const OverlayRequestBinding> requests) const 
                 out.binding.subspace_slot  = entry.info.slot_index;
                 out.binding.subspace_scale = scale;
                 sig_parts.push_back({OverlayKind::SubspaceV1, entry.sha256_bytes, q_scale_i32});
+                leased_ids.push_back(entry.info.id);
+            }
+        } else if (entry.info.kind == OverlayKind::LoraV1) {
+            if (has_lora) {
+                throw OverlayError(
+                    OverlayErrorKind::InvalidArgument,
+                    "at most one lora_v1 overlay may be active per request");
+            }
+            has_lora = true;
+            if (q_scale_i32 != 0) {
+                out.binding.lora_slot  = entry.info.slot_index;
+                out.binding.lora_scale = scale;
+                sig_parts.push_back({OverlayKind::LoraV1, entry.sha256_bytes, q_scale_i32});
                 leased_ids.push_back(entry.info.id);
             }
         } else if (entry.info.kind == OverlayKind::PleEngramV1) {

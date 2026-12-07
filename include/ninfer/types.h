@@ -428,6 +428,26 @@ inline constexpr std::uint32_t kMaximumHiddenStateTapLayers = 8;
 inline constexpr std::int32_t kHiddenStateTapFinalNorm      = -1;
 inline constexpr std::int32_t kHiddenStateTapEmbedding      = -2;
 
+enum class HiddenStateTapPoint : std::uint8_t {
+    PostLayer  = 0, // post-layer residual stream [4*H], or -2 embedding, or -1 final RMSNorm [H]
+    AttnInput  = 1, // pre-mixer input [H] right before gdn/qsa
+    AttnOutput = 2, // post-mixer output [H] after reduce_output + active overlays, before combine
+    MlpInput   = 3, // pre-MoE input [H] right before resident/offloaded MoE
+    MlpOutput  = 4, // post-MoE output [H] after MoE + active overlays, before hc_combine
+};
+
+[[nodiscard]] inline constexpr const char*
+hidden_state_tap_point_name(HiddenStateTapPoint point) noexcept {
+    switch (point) {
+    case HiddenStateTapPoint::PostLayer: return "post_layer";
+    case HiddenStateTapPoint::AttnInput: return "attn_input";
+    case HiddenStateTapPoint::AttnOutput: return "attn_output";
+    case HiddenStateTapPoint::MlpInput: return "mlp_input";
+    case HiddenStateTapPoint::MlpOutput: return "mlp_output";
+    }
+    return "post_layer";
+}
+
 enum class OverlayKind : std::uint8_t {
     SubspaceV1,
     PleEngramV1,
@@ -499,8 +519,9 @@ struct ExecutionOptions {
     // Each entry in hidden_states_layers is 0..N-1 (post-layer residual), kHiddenStateTapFinalNorm (-1),
     // or kHiddenStateTapEmbedding (-2, post-prefix raw embeddings). Empty defaults to {-1}.
     // Rows are emitted token-major as [seq_len, layers.size(), hidden_size]. Disables prefix reuse.
-    bool capture_prompt_hidden_states     = false;
+    bool capture_prompt_hidden_states        = false;
     std::vector<std::int32_t> hidden_states_layers;
+    HiddenStateTapPoint hidden_states_tap_point = HiddenStateTapPoint::PostLayer;
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
     // With allow_prefix_reuse, false makes the request read-only in the context cache: it may
@@ -512,7 +533,7 @@ struct ExecutionOptions {
     // prefills remain width-independent of concurrent arrivals.
     bool allow_packed_prefill     = false;
     ThinkingControlOptions thinking;
-    // Per-request runtime overlays mounted in the Engine (subspace_v1 / ple_engram_v1).
+    // Per-request runtime overlays mounted in the Engine (subspace_v1 / lora_v1 / ple_engram_v1).
     // Empty selects Stock weights.
     std::vector<OverlayRequestBinding> overlays;
 };

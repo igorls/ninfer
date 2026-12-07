@@ -63,6 +63,7 @@ struct PromptReadout {
     // Hidden taps in output order: a block index, kHiddenStateTapEmbedding for the residual
     // stream before block 0, or kHiddenStateTapFinalNorm alone. Empty requests no capture.
     std::vector<std::int32_t> hidden_layers;
+    HiddenStateTapPoint hidden_tap_point = HiddenStateTapPoint::PostLayer;
 };
 
 // The final normalized output is one hidden row wide and is read alone; every other tap reads

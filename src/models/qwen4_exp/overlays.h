@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -38,6 +39,24 @@ struct ParsedPleEngramData {
     std::vector<std::uint8_t> nf4_rows; // [num_rows * 72]
 };
 
+struct ParsedLoraTarget {
+    std::uint32_t rank             = 0;
+    ops::LoraActivation activation = ops::LoraActivation::None;
+    bool norm_input                = false;
+    // Row-major A[k * hidden + i] (FP32 [rank, hidden]).
+    std::vector<float> a_rows;
+    // Column-major B_col[k * hidden + i] (FP32 [rank, hidden], transposed from [hidden, rank]).
+    std::vector<float> b_cols;
+    // Optional FP32 [rank] bias.
+    std::vector<float> bias;
+};
+
+struct ParsedLoraLayer {
+    std::uint32_t layer = 0;
+    std::optional<ParsedLoraTarget> attn_in_out;
+    std::optional<ParsedLoraTarget> mlp_in_out;
+};
+
 struct ParsedOverlayFile {
     OverlayKind kind = OverlayKind::SubspaceV1;
     std::string name;
@@ -54,6 +73,7 @@ struct ParsedOverlayFile {
     bool has_row_norm_scales    = false;
     bool has_routed_expert_mask = false;
     std::vector<ParsedSubspaceLayer> subspace_layers;
+    std::vector<ParsedLoraLayer> lora_layers;
     ParsedPleEngramData ple_engram;
 };
 
@@ -106,6 +126,7 @@ struct SubspaceLayerPlan {
     std::array<SubspaceLayerMoEMode, ops::kMaxSubspaceLayers> moe_mode{};
 
     [[nodiscard]] bool covers(const SubspaceLayerPlan& required) const noexcept {
+        if (!required.any_loaded) return true;
         if (!any_loaded || num_layers != required.num_layers) return false;
         const std::uint32_t limit = std::min(num_layers, ops::kMaxSubspaceLayers);
         for (std::uint32_t l = 0; l < limit; ++l) {
@@ -115,6 +136,40 @@ struct SubspaceLayerPlan {
                 return false;
             }
         }
+        return true;
+    }
+};
+
+struct LoraLayerPlan {
+    std::uint32_t num_layers = 0;
+    bool any_loaded          = false;
+    std::array<bool, ops::kMaxSubspaceLayers> has_attn{};
+    std::array<bool, ops::kMaxSubspaceLayers> has_mlp{};
+
+    [[nodiscard]] bool covers(const LoraLayerPlan& required) const noexcept {
+        if (!required.any_loaded) return true;
+        if (!any_loaded || num_layers != required.num_layers) return false;
+        const std::uint32_t limit = std::min(num_layers, ops::kMaxSubspaceLayers);
+        for (std::uint32_t l = 0; l < limit; ++l) {
+            if (required.has_attn[l] && !has_attn[l]) return false;
+            if (required.has_mlp[l] && !has_mlp[l]) return false;
+        }
+        return true;
+    }
+};
+
+struct OverlayGraphPlan {
+    SubspaceLayerPlan subspace;
+    LoraLayerPlan lora;
+
+    [[nodiscard]] bool any_loaded() const noexcept {
+        return subspace.any_loaded || lora.any_loaded;
+    }
+
+    [[nodiscard]] bool covers(const OverlayGraphPlan& required) const noexcept {
+        if (!required.any_loaded()) return true;
+        if (required.subspace.any_loaded && !subspace.covers(required.subspace)) return false;
+        if (required.lora.any_loaded && !lora.covers(required.lora)) return false;
         return true;
     }
 };
@@ -132,6 +187,7 @@ public:
     OverlayRegistry& operator=(const OverlayRegistry&) = delete;
 
     [[nodiscard]] const ops::SubspaceOverlayDeviceSlot* subspace_device_slots() const noexcept;
+    [[nodiscard]] const ops::LoraOverlayDeviceSlot* lora_device_slots() const noexcept;
     [[nodiscard]] const ops::PleEngramDeviceSlot* engram_device_slots() const noexcept;
     [[nodiscard]] const std::string& artifact_id_hex() const noexcept { return artifact_id_hex_; }
 
@@ -144,6 +200,8 @@ public:
     // Thread-safe reads and per-request resolution.
     [[nodiscard]] std::vector<OverlaySlotInfo> list_overlays() const;
     [[nodiscard]] SubspaceLayerPlan subspace_layer_plan() const;
+    [[nodiscard]] LoraLayerPlan lora_layer_plan() const;
+    [[nodiscard]] OverlayGraphPlan overlay_graph_plan() const;
     [[nodiscard]] ResolvedOverlaySelection
     resolve(std::span<const OverlayRequestBinding> requests) const;
 

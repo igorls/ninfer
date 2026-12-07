@@ -33,8 +33,9 @@ struct ResolvedExecutionOptions {
     // Prompt position whose final-normalized hidden row the Program copies out during prefill.
     std::optional<std::uint32_t> reasoning_feature_position;
     // Prompt-wide BF16 hidden readout (empty defaults to {kHiddenStateTapFinalNorm}).
-    bool capture_prompt_hidden_states = false;
+    bool capture_prompt_hidden_states           = false;
     std::vector<std::int32_t> hidden_states_layers;
+    HiddenStateTapPoint hidden_states_tap_point = HiddenStateTapPoint::PostLayer;
     // Resolved per-request runtime overlays (default = Stock / disabled).
     ops::RowOverlayBinding overlay_binding{};
     std::array<std::uint64_t, 2> overlay_signature{0, 0};

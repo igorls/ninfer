@@ -503,9 +503,23 @@ chat template. `model` is optional. `enable_thinking` defaults to `false`; a
 `chat_template_kwargs` object replaces it when present.
 
 Name the layers with `layers`, an array of 1 to 8 integers, or with a single `layer`; sending
-both is an error, and sending neither reads the final normalized state.
+both is an error, and sending neither reads the final normalized state (when `tap_point` is
+omitted or `"post_layer"`).
 
-| Layer | Hidden state |
+An optional `tap_point` field selects which per-block hook point is captured:
+
+| `tap_point` | Captured tensor | Allowed layers | Values per token on Qwen4 |
+|---|---|---|---:|
+| `"post_layer"` (default) | residual stream after the block (`0..N-1`), raw embedding (`-2`), or final normalized state (`-1`) | `-2`, `-1`, `0..N-1` | `streams x hidden_size` (`-2`, `0..N-1`) or `hidden_size` (`-1`) |
+| `"attn_input"` | pre-attention RMSNorm input fed into the mixer | `0..N-1` (explicit) | `hidden_size` |
+| `"attn_output"` | attention / mixer output (after active overlays) | `0..N-1` (explicit) | `hidden_size` |
+| `"mlp_input"` | pre-MLP RMSNorm input fed into the FFN / MoE | `0..N-1` (explicit) | `hidden_size` |
+| `"mlp_output"` | FFN / MoE output (after active overlays) | `0..N-1` (explicit) | `hidden_size` |
+
+Block tap points (`attn_input`, `attn_output`, `mlp_input`, `mlp_output`) require explicit
+non-negative block indices (`0..N-1`) and are currently supported on Qwen4Exp models.
+
+| Layer | Hidden state (`tap_point: "post_layer"`) |
 |---|---|
 | `0` to `N-1` | the residual stream after that block |
 | `-1` | the output of the final normalization |
@@ -543,7 +557,8 @@ The response is `application/octet-stream` in three parts:
 | `seq_len` | prompt tokens, after the chat template and image expansion |
 | `num_layers`, `layers` | how many layers, and which, in payload order |
 | `layer` | the block index when one non-negative `layer` was asked for, else `null` |
-| `hidden_size` | values per token per layer; on Qwen4 see the table above |
+| `tap_point` | the resolved tap point (`"post_layer"`, `"attn_input"`, `"attn_output"`, `"mlp_input"`, or `"mlp_output"`) |
+| `hidden_size` | values per token per layer; on Qwen4 see the tables above |
 | `dtype` | `"bf16"` |
 | `token_ids` | the prompt's token ids |
 | `token_types` | per token: `0` for text, `1` for an image position |
@@ -2262,14 +2277,21 @@ is not activated as a second application.
 
 ## Runtime overlays
 
-Qwen4Exp serving supports hot-loaded `.ninfer-overlay` v1 artifacts (`subspace_v1` output
-subspace projections with optional MPOA row-norm scales and selective `routed_expert_mask`, and
-`ple_engram_v1` per-request L2-resident NF4 PLE row overrides; `lora_v1` currently returns HTTP
-501 `unsupported`). Overlays validate `base_artifact_id` against the active `.ninfer` v3
-artifact, run without modifying base weights, isolate prefix-cache domains by a deterministic
-128-bit SHA-256 + quantized-scale signature (`{0, 0}` for Stock), and keep Stock and
-`ple_engram_v1` on the untouched Stock CUDA Graph while capturing a lazy dedicated graph suite
-for `subspace_v1` topologies.
+Qwen4Exp serving supports hot-loaded `.ninfer-overlay` v1 artifacts:
+
+- `subspace_v1`: output subspace projections with optional MPOA row-norm scales and selective
+  `routed_expert_mask`;
+- `ple_engram_v1`: per-request L2-resident NF4 PLE row overrides;
+- `lora_v1` (dense residual targets): per-layer `attn_in_out` and `mlp_in_out` low-rank residual
+  adapters (rank `1..256`, `BF16`/`F32` `lora_A`/`lora_B`, optional `lora_bias`, `activation`
+  `none`/`relu`/`silu`, and `norm_input`). Per-projection and sparse-expert `lora_v1` targets
+  currently return HTTP 501 `unsupported`.
+
+Overlays validate `base_artifact_id` against the active `.ninfer` v3 artifact (when non-empty), run
+without modifying base weights, compose per request across `subspace_v1`, `lora_v1`, and
+`ple_engram_v1`, isolate prefix-cache domains by a deterministic 128-bit SHA-256 + quantized-scale
+signature (`{0, 0}` for Stock), and keep Stock and `ple_engram_v1` on the untouched Stock CUDA Graph
+while capturing a lazy dedicated `overlay_graphs` suite for `subspace_v1` / `lora_v1` topologies.
 
 Configure startup overlays with repeatable `--overlay ID=PATH|PATH`, `--overlay-dir DIR`, and
 `--default-overlay SPEC`, or hot-manage them from loopback clients via `GET /admin/overlays`,

@@ -16,7 +16,9 @@
 
 // POST /v1/hidden_states: run one prefill pass on the resident model and return every prompt
 // token's BF16 hidden row for 1..8 requested layers (`layer` or `layers`: -2 = post-prefix raw
-// embedding, 0..N-1 = post-layer residual, -1 = final RMSNorm). Response is application/octet-stream:
+// embedding, 0..N-1 = block tap, -1 = final RMSNorm) and optional `tap_point`
+// ("post_layer" [default], "attn_input", "attn_output", "mlp_input", "mlp_output").
+// Response is application/octet-stream:
 //   [8-byte LE uint64 header_len][UTF-8 JSON metadata][seq_len * num_layers * hidden_size * 2 bytes LE BF16]
 
 namespace ninfer::serve {
@@ -41,7 +43,8 @@ void HttpServer::handle_hidden_states(const httplib::Request& req, httplib::Resp
     OpenAIChatRequest request;
     std::string requested_model;
     std::vector<std::int32_t> tap_layers;
-    bool explicit_layers = false;
+    ninfer::HiddenStateTapPoint tap_point = ninfer::HiddenStateTapPoint::PostLayer;
+    bool explicit_layers                  = false;
     try {
         const Json body = parse_json_body(req);
         if (!body.is_object()) { hidden_bad_request("request body must be an object", ""); }
@@ -49,28 +52,63 @@ void HttpServer::handle_hidden_states(const httplib::Request& req, httplib::Resp
             body.at("messages").empty()) {
             hidden_bad_request("messages must be a nonempty array", "messages");
         }
+        if (body.contains("tap_point") && !body.at("tap_point").is_null()) {
+            if (!body.at("tap_point").is_string()) {
+                hidden_bad_request(
+                    "tap_point must be one of post_layer, attn_input, attn_output, mlp_input, "
+                    "mlp_output",
+                    "tap_point");
+            }
+            const auto& tp = body.at("tap_point").get_ref<const std::string&>();
+            if (tp == "post_layer") {
+                tap_point = ninfer::HiddenStateTapPoint::PostLayer;
+            } else if (tp == "attn_input") {
+                tap_point = ninfer::HiddenStateTapPoint::AttnInput;
+            } else if (tp == "attn_output") {
+                tap_point = ninfer::HiddenStateTapPoint::AttnOutput;
+            } else if (tp == "mlp_input") {
+                tap_point = ninfer::HiddenStateTapPoint::MlpInput;
+            } else if (tp == "mlp_output") {
+                tap_point = ninfer::HiddenStateTapPoint::MlpOutput;
+            } else {
+                hidden_bad_request(
+                    "invalid tap_point '" + tp +
+                        "'; expected one of post_layer, attn_input, attn_output, mlp_input, "
+                        "mlp_output",
+                    "tap_point");
+            }
+        }
         const bool has_layer  = body.contains("layer") && !body.at("layer").is_null();
         const bool has_layers = body.contains("layers") && !body.at("layers").is_null();
         if (has_layer && has_layers) {
             hidden_bad_request("specify either layer or layers, not both", "layers");
         }
-        auto parse_layer_id = [](const Json& val, const char* param) -> std::int32_t {
+        auto parse_layer_id = [tap_point](const Json& val, const char* param) -> std::int32_t {
             if (!val.is_number_integer()) {
                 hidden_bad_request("layer index must be an integer (-2=embedding, -1=final, >=0=block)", param);
             }
+            std::int32_t result = 0;
             if (val.is_number_unsigned()) {
                 const auto uval = val.get<std::uint64_t>();
                 if (uval > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
                     hidden_bad_request("layer index exceeds int32 range", param);
                 }
-                return static_cast<std::int32_t>(uval);
+                result = static_cast<std::int32_t>(uval);
+            } else {
+                const auto parsed = val.get<std::int64_t>();
+                if (parsed < ninfer::kHiddenStateTapEmbedding ||
+                    parsed > std::numeric_limits<std::int32_t>::max()) {
+                    hidden_bad_request("layer index must be >= -2 and <= INT32_MAX", param);
+                }
+                result = static_cast<std::int32_t>(parsed);
             }
-            const auto parsed = val.get<std::int64_t>();
-            if (parsed < ninfer::kHiddenStateTapEmbedding ||
-                parsed > std::numeric_limits<std::int32_t>::max()) {
-                hidden_bad_request("layer index must be >= -2 and <= INT32_MAX", param);
+            if (tap_point != ninfer::HiddenStateTapPoint::PostLayer && result < 0) {
+                hidden_bad_request(
+                    std::string("tap_point '") + ninfer::hidden_state_tap_point_name(tap_point) +
+                        "' requires non-negative block layer indices (0..N-1)",
+                    param);
             }
-            return static_cast<std::int32_t>(parsed);
+            return result;
         };
         if (has_layers) {
             const Json& arr = body.at("layers");
@@ -87,6 +125,12 @@ void HttpServer::handle_hidden_states(const httplib::Request& req, httplib::Resp
         } else if (has_layer) {
             tap_layers.push_back(parse_layer_id(body.at("layer"), "layer"));
         } else {
+            if (tap_point != ninfer::HiddenStateTapPoint::PostLayer) {
+                hidden_bad_request(
+                    std::string("tap_point '") + ninfer::hidden_state_tap_point_name(tap_point) +
+                        "' requires explicit layer or layers (0..N-1)",
+                    "layers");
+            }
             tap_layers.push_back(ninfer::kHiddenStateTapFinalNorm);
         }
 
@@ -127,6 +171,7 @@ void HttpServer::handle_hidden_states(const httplib::Request& req, httplib::Resp
         apply_request_overlays(request.generation, resolved_model.explicit_overlays);
         request.generation.capture_prompt_hidden_states = true;
         request.generation.hidden_states_layers         = tap_layers;
+        request.generation.hidden_states_tap_point      = tap_point;
         request.generation.max_tokens                   = 1;
         request.generation.prompt_cache_read_only       = true;
     } catch (const ApiException& exception) {
@@ -247,6 +292,7 @@ void HttpServer::handle_hidden_states(const httplib::Request& req, httplib::Resp
         {"num_layers", num_layers},
         {"hidden_size", hidden_size},
         {"dtype", "bf16"},
+        {"tap_point", ninfer::hidden_state_tap_point_name(tap_point)},
         {"layer", std::move(legacy_layer)},
         {"layers", std::move(layers_json)},
         {"token_types", std::move(token_types)},

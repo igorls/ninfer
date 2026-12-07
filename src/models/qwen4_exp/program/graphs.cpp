@@ -119,7 +119,7 @@ ProposalCapture bind_proposal(RankProgramImpl& p, ops::ContextBucketRange bucket
 
 execution::TextRun main_run(RankProgramImpl& p, execution::BatchView batch, CudaExecutionView cuda,
                             moe::Schedule* experts = nullptr,
-                            const SubspaceLayerPlan* subspace_plan = nullptr) {
+                            const OverlayGraphPlan* overlay_plan = nullptr) {
     auto& r            = p.resources;
     const auto records = r.main_records(batch.tokens, batch.batch);
     Tensor dflash2_features;
@@ -129,10 +129,15 @@ execution::TextRun main_run(RankProgramImpl& p, execution::BatchView batch, Cuda
                      {dimension(p.parameters.dflash2_drafter->config().feature_width()),
                       batch.tokens * batch.batch});
     }
-    const bool with_subspace = subspace_plan && subspace_plan->any_loaded;
+    const bool with_subspace = overlay_plan && overlay_plan->subspace.any_loaded;
+    const bool with_lora     = overlay_plan && overlay_plan->lora.any_loaded;
     const auto* subspace_slots =
         with_subspace && p.parameters.model.overlays()
             ? p.parameters.model.overlays()->subspace_device_slots()
+            : nullptr;
+    const auto* lora_slots =
+        with_lora && p.parameters.model.overlays()
+            ? p.parameters.model.overlays()->lora_device_slots()
             : nullptr;
     const Tensor overlay_masks =
         with_subspace ? r.tensor(r.buffers().overlay_expert_masks) : Tensor{};
@@ -147,12 +152,16 @@ execution::TextRun main_run(RankProgramImpl& p, execution::BatchView batch, Cuda
                                              p.parallel ? &*p.parallel : nullptr,
                                              p.parallel && !p.host_ple ? &p.ple_ready : nullptr,
                                              {},
+                                             HiddenStateTapPoint::PostLayer,
                                              dflash2_features,
                                              subspace_slots,
                                              overlay_masks,
                                              with_subspace,
-                                             with_subspace ? *subspace_plan
-                                                           : SubspaceLayerPlan{}};
+                                             with_subspace ? overlay_plan->subspace
+                                                           : SubspaceLayerPlan{},
+                                             lora_slots,
+                                             with_lora,
+                                             with_lora ? overlay_plan->lora : LoraLayerPlan{}};
     execution::StateUpdate update = execution::StepUpdate{};
     if (batch.tokens > 1) update.emplace<execution::VerifyRecords>(r.replay(batch.tokens).records);
     return execution::TextRun(p.parameters, execution, batch, update, cuda);
@@ -215,15 +224,15 @@ void forward_resident(RankProgramImpl& p, execution::TextRun& run, execution::Ba
 
 ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange buckets,
                                     execution::BatchView batch,
-                                    const SubspaceLayerPlan* subspace_plan = nullptr) {
+                                    const OverlayGraphPlan* overlay_plan = nullptr) {
     ResidentTargetCapture capture;
     // Do not mutate captured kernel nodes via cudaGraphExecUpdate at replay time: on Windows WDDM
     // CUDA 13.3 updating graphs that contain switchable sections / conditional nodes breaks
     // batch<=2 replay (egress stops updating). Stream-level L2 persistence is still applied in
     // prepare_main() via apply_gdn_l2_persistence().
     auto gdn_policy = std::make_shared<SectionRecorder>();
-    const std::optional<SubspaceLayerPlan> plan =
-        subspace_plan ? std::optional<SubspaceLayerPlan>{*subspace_plan} : std::nullopt;
+    const std::optional<OverlayGraphPlan> plan =
+        overlay_plan ? std::optional<OverlayGraphPlan>{*overlay_plan} : std::nullopt;
     std::vector<execution::QsaReadout> expected;
     {
         // The fused proposal and target reuse workspace. Bind the target without holding its
@@ -344,14 +353,14 @@ void warmup_readouts(RankProgramImpl& p, GraphInputs& inputs, ops::ContextBucket
 }
 
 void warmup_target(RankProgramImpl& p, execution::BatchView batch,
-                   const SubspaceLayerPlan* subspace_plan = nullptr) {
+                   const OverlayGraphPlan* overlay_plan = nullptr) {
     const bool verify = batch.tokens > 1;
     if (!verify) p.install_decode(batch.batch);
     if (!p.host_ple) {
         p.gpu_timer.begin_target();
         p.prepare_device_ple(batch, verify);
     }
-    auto run = main_run(p, batch, p.cuda, p.resources.experts.get(), subspace_plan);
+    auto run = main_run(p, batch, p.cuda, p.resources.experts.get(), overlay_plan);
     const auto output = main_outputs(p, batch);
     const auto head   = bind_head(p, batch, output.sample);
     const auto ple    = [&] {
@@ -379,7 +388,7 @@ void warmup_target(RankProgramImpl& p, execution::BatchView batch,
 GraphPreparationSample prepare_graph_suite(RankProgramImpl& p,
                                            std::unique_ptr<models::DecodeGraphSuite>& suite,
                                            GraphPreparationMode mode,
-                                           const SubspaceLayerPlan* subspace_plan) {
+                                           const OverlayGraphPlan* overlay_plan) {
     nvtx::ScopedRange range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
     p.apply_gdn_l2_persistence(std::nullopt);
     GraphPreparation observation(p.device, mode);
@@ -392,9 +401,10 @@ GraphPreparationSample prepare_graph_suite(RankProgramImpl& p,
                                             : SpeculativeBackend::None)
             : SpeculativeBackend::None;
 
-    // Warm up subspace/Split3 kernels across active MoE token regimes before CUDA Graph capture
-    // so lazy module loading / TMA descriptors are initialized outside stream capture.
-    if (subspace_plan && subspace_plan->any_loaded && observation.capturing()) {
+    // Warm up overlay kernels (subspace/Split3 and lora_residual_add) across active MoE token
+    // regimes before CUDA Graph capture so lazy module loading / TMA descriptors are initialized
+    // outside stream capture.
+    if (overlay_plan && overlay_plan->any_loaded() && observation.capturing()) {
         const auto warmup_shape = [&](std::uint32_t rows, std::uint32_t width,
                                       std::uint32_t depth) {
             p.resources.select_batch(rows);
@@ -409,7 +419,7 @@ GraphPreparationSample prepare_graph_suite(RankProgramImpl& p,
                 p.graph_inputs->stage();
                 b.active_tokens = active;
             }
-            warmup_target(p, b, subspace_plan);
+            warmup_target(p, b, overlay_plan);
         };
         const auto& shapes = p.resources.plan.batches->graph_shapes();
         if (!shapes.empty()) {
@@ -492,7 +502,7 @@ GraphPreparationSample prepare_graph_suite(RankProgramImpl& p,
         prepare_verify_ids(p, main.batch, main.tokens);
     };
     bindings.warmup_target = [&](const speculative::RoundRoute&) {
-        warmup_target(p, main, subspace_plan);
+        warmup_target(p, main, overlay_plan);
     };
     bindings.proposal = [&](const speculative::RoundRoute& route) {
         return bind_proposal(p, buckets, route);
@@ -507,7 +517,7 @@ GraphPreparationSample prepare_graph_suite(RankProgramImpl& p,
     };
     bindings.target = [&](const speculative::RoundRoute& route) -> TargetCapture {
         if (p.resources.experts) return bind_offloaded(p, buckets, main);
-        auto capture = bind_resident(p, buckets, main, subspace_plan);
+        auto capture = bind_resident(p, buckets, main, overlay_plan);
         if (!p.host_ple && !p.parallel) {
             capture.decision = [&, route] { bindings.decision(route); };
             if (speculative == SpeculativeBackend::Mtp) {
@@ -561,48 +571,48 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     return result;
 }
 
-bool RankProgramImpl::needs_subspace_graph_refresh() const {
+bool RankProgramImpl::needs_overlay_graph_refresh() const {
     if (!shape.cuda_graph || !graphs || resources.experts || !parameters.model.overlays())
         return false;
-    const auto required = parameters.model.overlays()->subspace_layer_plan();
-    if (!required.any_loaded) return false;
-    return !subspace_graphs || !subspace_graph_plan || !subspace_graph_plan->covers(required);
+    const auto required = parameters.model.overlays()->overlay_graph_plan();
+    if (!required.any_loaded()) return false;
+    return !overlay_graphs || !overlay_graph_plan || !overlay_graph_plan->covers(required);
 }
 
-void RankProgramImpl::prepare_subspace_graphs() {
-    if (!needs_subspace_graph_refresh()) return;
-    const auto required = parameters.model.overlays()->subspace_layer_plan();
+void RankProgramImpl::prepare_overlay_graphs() {
+    if (!needs_overlay_graph_refresh()) return;
+    const auto required = parameters.model.overlays()->overlay_graph_plan();
     resources.synchronize();
-    subspace_graphs.reset();
-    subspace_graph_plan.reset();
+    overlay_graphs.reset();
+    overlay_graph_plan.reset();
     try {
-        (void)prepare_graph_suite(*this, subspace_graphs, GraphPreparationMode::Capture, &required);
-        subspace_graph_plan = required;
+        (void)prepare_graph_suite(*this, overlay_graphs, GraphPreparationMode::Capture, &required);
+        overlay_graph_plan = required;
     } catch (...) {
         resources.synchronize();
-        subspace_graphs.reset();
-        subspace_graph_plan.reset();
+        overlay_graphs.reset();
+        overlay_graph_plan.reset();
         graph_inputs.reset();
         initialize_shortlist();
         throw;
     }
 }
 
-void RankProgramImpl::release_subspace_graphs_if_unused() {
-    if (!subspace_graphs) return;
+void RankProgramImpl::release_overlay_graphs_if_unused() {
+    if (!overlay_graphs) return;
     const auto required = parameters.model.overlays()
-                              ? parameters.model.overlays()->subspace_layer_plan()
-                              : SubspaceLayerPlan{};
-    if (required.any_loaded) return;
+                              ? parameters.model.overlays()->overlay_graph_plan()
+                              : OverlayGraphPlan{};
+    if (required.any_loaded()) return;
     resources.synchronize();
-    subspace_graphs.reset();
-    subspace_graph_plan.reset();
+    overlay_graphs.reset();
+    overlay_graph_plan.reset();
 }
 
 void RankProgramImpl::release_graphs() {
     resources.synchronize();
-    subspace_graphs.reset();
-    subspace_graph_plan.reset();
+    overlay_graphs.reset();
+    overlay_graph_plan.reset();
     graphs.reset();
     graph_inputs.reset();
 }

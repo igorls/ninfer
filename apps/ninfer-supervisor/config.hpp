@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <filesystem>
@@ -205,6 +206,9 @@ inline OverlayFileEntry inspect_overlay_file(const std::filesystem::path& path,
                 out.default_scale = meta.at("default_scale").get<float>();
             }
         }
+        std::set<std::string> lora_layers;
+        bool lora_has_supported_target   = false;
+        bool lora_has_unsupported_target = false;
         for (auto it = hdr.begin(); it != hdr.end(); ++it) {
             const std::string& key = it.key();
             if (key == "__metadata__" || !it.value().is_object()) continue;
@@ -220,26 +224,54 @@ inline OverlayFileEntry inspect_overlay_file(const std::filesystem::path& path,
                 out.has_row_norm_scales = true;
             } else if (key.ends_with(".routed_expert_mask")) {
                 out.has_routed_expert_mask = true;
-            } else if (key == "layers.1.ple.global_rows") {
+            } else if (key == "ple.global_rows" || key == "layers.1.ple.global_rows") {
                 if (it.value().contains("shape") && it.value().at("shape").is_array() &&
                     !it.value().at("shape").empty()) {
                     out.row_count = it.value().at("shape")[0].get<std::uint32_t>();
                 }
+            } else if (out.kind == "lora_v1") {
+                if (key.ends_with(".attn_in_out.lora_A") || key.ends_with(".mlp_in_out.lora_A")) {
+                    lora_has_supported_target = true;
+                    const auto dot            = key.find('.', 7);
+                    if (key.starts_with("layers.") && dot != std::string::npos) {
+                        lora_layers.insert(key.substr(0, dot));
+                    }
+                    if (it.value().contains("shape") && it.value().at("shape").is_array() &&
+                        it.value().at("shape").size() == 2) {
+                        const auto rank = it.value().at("shape")[0].get<std::uint32_t>();
+                        if (rank > out.max_rank) out.max_rank = rank;
+                    }
+                } else if (key.ends_with(".attn_in_out.lora_B") ||
+                           key.ends_with(".attn_in_out.lora_bias") ||
+                           key.ends_with(".mlp_in_out.lora_B") ||
+                           key.ends_with(".mlp_in_out.lora_bias")) {
+                    lora_has_supported_target = true;
+                } else {
+                    lora_has_unsupported_target = true;
+                }
             }
+        }
+        if (out.kind == "lora_v1") {
+            out.layer_count = static_cast<std::uint32_t>(lora_layers.size());
         }
         auto lower = [](std::string s) {
             for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             return s;
         };
-        out.supported = (out.kind == "subspace_v1" || out.kind == "ple_engram_v1");
+        const bool lora_phase3a_ok =
+            (out.kind == "lora_v1") && lora_has_supported_target && !lora_has_unsupported_target;
+        out.supported =
+            (out.kind == "subspace_v1" || out.kind == "ple_engram_v1" || lora_phase3a_ok);
         if (!active_artifact_id.empty() && !out.base_artifact_id.empty() &&
             lower(out.base_artifact_id) != lower(active_artifact_id)) {
             out.compatible = false;
             out.reason     = "built for a different base artifact";
         } else if (!out.supported) {
             out.compatible = true;
-            out.reason     = out.kind == "lora_v1" ? "lora_v1 runtime support arrives in Phase 3"
-                                                   : "unsupported overlay kind '" + out.kind + "'";
+            out.reason     = out.kind == "lora_v1"
+                                 ? "lora_v1 per-projection/expert targets are not supported "
+                                   "(Phase 3a supports attn_in_out / mlp_in_out)"
+                                 : "unsupported overlay kind '" + out.kind + "'";
         } else {
             out.compatible = true;
         }

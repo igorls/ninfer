@@ -563,10 +563,11 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         throw std::invalid_argument("live generation observations require a Streaming consumer");
     }
 
-    const bool capture_features      = options.execution.capture_reasoning_features;
-    const bool capture_prompt_hidden = options.execution.capture_prompt_hidden_states;
-    const auto hidden_states_layers  = options.execution.hidden_states_layers;
-    const auto requested_overlays    = options.execution.overlays;
+    const bool capture_features         = options.execution.capture_reasoning_features;
+    const bool capture_prompt_hidden    = options.execution.capture_prompt_hidden_states;
+    const auto hidden_states_layers     = options.execution.hidden_states_layers;
+    const auto hidden_states_tap_point  = options.execution.hidden_states_tap_point;
+    const auto requested_overlays       = options.execution.overlays;
     if (capture_features) {
         const PromptSummary& summary = prompt.impl_->summary;
         if (summary.has_media || !summary.reasoning_frontier || *summary.reasoning_frontier == 0 ||
@@ -600,14 +601,30 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             throw std::invalid_argument(
                 "hidden_states_layers exceeds kMaximumHiddenStateTapLayers");
         }
-        for (const std::int32_t layer : hidden_states_layers) {
-            const bool valid =
-                layer == kHiddenStateTapFinalNorm || layer == kHiddenStateTapEmbedding ||
-                (layer >= 0 && static_cast<std::uint32_t>(layer) < model_layers);
-            if (!valid) {
+        if (hidden_states_tap_point != HiddenStateTapPoint::PostLayer) {
+            if (hidden_states_layers.empty()) {
                 throw std::invalid_argument(
-                    "hidden_states_layers entry " + std::to_string(layer) +
-                    " is outside the model layer range [0, " + std::to_string(model_layers) + ")");
+                    "block-level hidden_states_tap_point requires explicit layer indices [0, " +
+                    std::to_string(model_layers) + ")");
+            }
+            for (const std::int32_t layer : hidden_states_layers) {
+                if (layer < 0 || static_cast<std::uint32_t>(layer) >= model_layers) {
+                    throw std::invalid_argument(
+                        "block-level hidden_states_tap_point entry " + std::to_string(layer) +
+                        " must be in [0, " + std::to_string(model_layers) + ")");
+                }
+            }
+        } else {
+            for (const std::int32_t layer : hidden_states_layers) {
+                const bool valid =
+                    layer == kHiddenStateTapFinalNorm || layer == kHiddenStateTapEmbedding ||
+                    (layer >= 0 && static_cast<std::uint32_t>(layer) < model_layers);
+                if (!valid) {
+                    throw std::invalid_argument(
+                        "hidden_states_layers entry " + std::to_string(layer) +
+                        " is outside the model layer range [0, " + std::to_string(model_layers) +
+                        ")");
+                }
             }
         }
         // A model whose taps differ in width states which ones one frame can carry.
@@ -615,16 +632,30 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             [&](const auto& instance) {
                 if constexpr (requires {
                                   instance->session->validate_prompt_hidden_layers(
-                                      hidden_states_layers);
-                              })
-                    instance->session->validate_prompt_hidden_layers(hidden_states_layers);
+                                      hidden_states_layers, hidden_states_tap_point);
+                              }) {
+                    instance->session->validate_prompt_hidden_layers(hidden_states_layers,
+                                                                     hidden_states_tap_point);
+                } else {
+                    if (hidden_states_tap_point != HiddenStateTapPoint::PostLayer) {
+                        throw std::invalid_argument(
+                            "hidden_states tap_point is not supported by this model architecture");
+                    }
+                    if constexpr (requires {
+                                      instance->session->validate_prompt_hidden_layers(
+                                          hidden_states_layers);
+                                  }) {
+                        instance->session->validate_prompt_hidden_layers(hidden_states_layers);
+                    }
+                }
             },
             impl_->active);
         options.execution.allow_prefix_reuse       = false;
         options.execution.allow_prefix_publication = false;
-    } else if (!hidden_states_layers.empty()) {
+    } else if (!hidden_states_layers.empty() ||
+               hidden_states_tap_point != HiddenStateTapPoint::PostLayer) {
         throw std::invalid_argument(
-            "hidden_states_layers requires capture_prompt_hidden_states");
+            "hidden_states_layers and hidden_states_tap_point require capture_prompt_hidden_states");
     }
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
         prompt.impl_->sampling, std::move(options));
@@ -635,6 +666,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     if (capture_prompt_hidden) {
         resolved_options.execution.capture_prompt_hidden_states = true;
         resolved_options.execution.hidden_states_layers         = hidden_states_layers;
+        resolved_options.execution.hidden_states_tap_point      = hidden_states_tap_point;
     }
     if (!requested_overlays.empty()) {
         auto resolved_ov = std::visit(

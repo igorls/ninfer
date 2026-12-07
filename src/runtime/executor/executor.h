@@ -72,11 +72,11 @@ public:
                            "runtime overlays are not supported by this executor");
     }
 
-    [[nodiscard]] virtual bool needs_subspace_graph_refresh() const { return false; }
+    [[nodiscard]] virtual bool needs_overlay_graph_refresh() const { return false; }
 
-    virtual void prepare_subspace_graphs() {}
+    virtual void prepare_overlay_graphs() {}
 
-    virtual void release_subspace_graphs_if_unused() {}
+    virtual void release_overlay_graphs_if_unused() {}
 
     [[nodiscard]] virtual std::vector<OverlaySlotInfo> list_overlays() const { return {}; }
 

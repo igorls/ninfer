@@ -34,13 +34,13 @@ TextRun::TextRun(const Parameters& p, TextExecution execution, BatchView batch, 
     partition_.clear_padding(roots_.exchange_output, 1, cuda_);
 }
 
-void TextRun::tap_residual(std::int32_t layer) {
+void TextRun::tap_tensor(HiddenStateTapPoint point, std::int32_t layer, const Tensor& tensor) {
+    if (execution_.hidden_taps.empty() || execution_.hidden_tap_point != point) return;
     for (const auto& tap : execution_.hidden_taps) {
         if (tap.layer != layer) continue;
-        // The next block overwrites the stream and the destination is pageable request
+        // The next block/hook overwrites the buffer and the destination is pageable request
         // storage, so this readout waits for its copy.
-        copy_bytes(tap.destination,
-                   {roots_.residual.data, roots_.residual.bytes(), cuda_.device()}, cuda_);
+        copy_bytes(tap.destination, {tensor.data, tensor.bytes(), cuda_.device()}, cuda_);
     }
 }
 
@@ -99,7 +99,7 @@ void TextRun::stem(std::optional<models::vision::EmbeddingView> visual) {
     ops::hc_expand_norm(roots_.input, p.layers.front().attention_hc.norm,
                         parameters_.profile->config.text.norm_epsilon, roots_.residual,
                         roots_.normalized, cuda_);
-    tap_residual(kHiddenStateTapEmbedding);
+    tap_tensor(HiddenStateTapPoint::PostLayer, kHiddenStateTapEmbedding, roots_.residual);
     if (execution_.any_subspace_overlay && execution_.subspace_slots && batch_.row_overlays.data &&
         execution_.overlay_expert_masks.data &&
         (!execution_.subspace_plan.any_loaded || execution_.subspace_plan.any_split3)) {
@@ -123,6 +123,7 @@ bool TextRun::advance_layer(std::uint32_t i) {
     } else {
         if (execution_.experts && !execution_.experts->try_before_layer(p.moe.bank)) return false;
         mixer(i);
+        tap_tensor(HiddenStateTapPoint::MlpInput, static_cast<std::int32_t>(i), roots_.input);
         if (execution_.experts) {
             auto selected = execution_.route_trace
                 ? execution_.route_trace->slice(i, batch_.tokens * batch_.batch) : Tensor{};
@@ -173,6 +174,7 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
         mix(p.attention_hc);
     else
         attention_mixed_ = false;
+    tap_tensor(HiddenStateTapPoint::AttnInput, static_cast<std::int32_t>(i), roots_.input);
     if (execution_.dflash2_features.data && parameters_.dflash2_drafter) {
         parameters_.dflash2_drafter->capture_feature(i, roots_.input, execution_.dflash2_features,
                                                      cuda_);
@@ -202,6 +204,24 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
                               execution_.subspace_slots, row_bindings, tokens_per_row,
                               token_to_row, cuda_);
     }
+    const bool layer_lora_attn =
+        !execution_.lora_plan.any_loaded ||
+        (i < ops::kMaxSubspaceLayers && execution_.lora_plan.has_attn[i]);
+    if (execution_.any_lora_overlay && layer_lora_attn && execution_.lora_slots &&
+        batch_.row_overlays.data) {
+        const auto* row_bindings =
+            static_cast<const ops::RowOverlayBinding*>(batch_.row_overlays.data);
+        const auto* packed = std::get_if<PackedPrefillState>(&update_);
+        const std::int32_t* token_to_row =
+            packed ? static_cast<const std::int32_t*>(packed->ragged.token_to_seq.data) : nullptr;
+        const std::int32_t tokens_per_row = packed ? 1 : batch_.tokens;
+        const Tensor lora_input =
+            partitioned_ ? partition_.local(roots_.exchange_input, 1) : roots_.input;
+        ops::lora_residual_add(lora_input, output, ops::LoraTarget::AttnInOut, i,
+                               execution_.lora_slots, row_bindings, tokens_per_row, token_to_row,
+                               cuda_);
+    }
+    tap_tensor(HiddenStateTapPoint::AttnOutput, static_cast<std::int32_t>(i), output);
     combine_and_mix(output, p.moe_hc);
 }
 
@@ -272,6 +292,23 @@ void TextRun::combine(std::uint32_t i) {
             static_cast<const ops::RowOverlayBinding*>(batch_.row_overlays.data), tokens_per_row,
             token_to_row, cuda_);
     }
+    const bool layer_lora_mlp =
+        !execution_.lora_plan.any_loaded ||
+        (i < ops::kMaxSubspaceLayers && execution_.lora_plan.has_mlp[i]);
+    if (execution_.any_lora_overlay && layer_lora_mlp && execution_.lora_slots &&
+        batch_.row_overlays.data) {
+        const auto* packed = std::get_if<PackedPrefillState>(&update_);
+        const std::int32_t* token_to_row =
+            packed ? static_cast<const std::int32_t*>(packed->ragged.token_to_seq.data) : nullptr;
+        const std::int32_t tokens_per_row = packed ? 1 : batch_.tokens;
+        const Tensor lora_input =
+            partitioned_ ? partition_.local(roots_.exchange_input, 1) : roots_.input;
+        ops::lora_residual_add(
+            lora_input, output, ops::LoraTarget::MlpInOut, i, execution_.lora_slots,
+            static_cast<const ops::RowOverlayBinding*>(batch_.row_overlays.data), tokens_per_row,
+            token_to_row, cuda_);
+    }
+    tap_tensor(HiddenStateTapPoint::MlpOutput, static_cast<std::int32_t>(i), output);
     if (i + 1 == config.ple.layer) {
         ops::hc_combine(roots_.residual, output, roots_.injection, roots_.residual, cuda_);
         attention_mixed_ = false;
@@ -297,7 +334,7 @@ void TextRun::combine(std::uint32_t i) {
         attention_mixed_ = false;
     }
     // The PLE layer adds its embedding when it starts, so this is the block's own output.
-    tap_residual(static_cast<std::int32_t>(i));
+    tap_tensor(HiddenStateTapPoint::PostLayer, static_cast<std::int32_t>(i), roots_.residual);
 }
 
 void TextRun::consume_ple(const Tensor& embedding) {

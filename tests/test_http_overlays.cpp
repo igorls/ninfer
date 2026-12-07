@@ -398,14 +398,97 @@ int test_overlay_signature_and_parser() {
         }
     }
     {
+        // Phase 3a dense residual lora_v1 round-trip: BF16 attn_in_out + F32 mlp_in_out with bias,
+        // spec_json activation="relu" and norm_input=true, and lora_B [H, r] -> [r, H] transpose.
+        auto f32_to_bf16_u16 = [](float v) -> std::uint16_t {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &v, 4);
+            return static_cast<std::uint16_t>(bits >> 16U);
+        };
+        std::vector<std::uint16_t> a_attn_bf16(2 * 8);
+        std::vector<std::uint16_t> b_attn_bf16(8 * 2);
+        for (int k = 0; k < 2; ++k) {
+            for (int i = 0; i < 8; ++i) {
+                a_attn_bf16[k * 8 + i] = f32_to_bf16_u16(static_cast<float>((k + 1) * 2 + i));
+                b_attn_bf16[i * 2 + k] = f32_to_bf16_u16(static_cast<float>(50 * (k + 1) + i));
+            }
+        }
+        std::vector<float> a_mlp_f32(3 * 8);
+        std::vector<float> b_mlp_f32(8 * 3);
+        std::vector<float> bias_mlp = {-0.5F, 0.25F, 1.5F};
+        for (int k = 0; k < 3; ++k) {
+            for (int i = 0; i < 8; ++i) {
+                a_mlp_f32[k * 8 + i] = static_cast<float>(k + 0.125F * i);
+                b_mlp_f32[i * 3 + k] = static_cast<float>(100 * k + i);
+            }
+        }
+        std::vector<std::uint8_t> blob;
+        const auto append = [&](const void* ptr,
+                                std::size_t bytes) -> std::pair<std::size_t, std::size_t> {
+            const std::size_t off = blob.size();
+            blob.resize(off + bytes);
+            std::memcpy(blob.data() + off, ptr, bytes);
+            return {off, off + bytes};
+        };
+        const auto [aa0, aa1] = append(a_attn_bf16.data(), a_attn_bf16.size() * 2);
+        const auto [ba0, ba1] = append(b_attn_bf16.data(), b_attn_bf16.size() * 2);
+        const auto [am0, am1] = append(a_mlp_f32.data(), a_mlp_f32.size() * 4);
+        const auto [bm0, bm1] = append(b_mlp_f32.data(), b_mlp_f32.size() * 4);
+        const auto [bi0, bi1] = append(bias_mlp.data(), bias_mlp.size() * 4);
+
         nlohmann::json hdr = {
             {"__metadata__",
              {{"format", "ninfer_overlay_v1"},
               {"kind", "lora_v1"},
               {"architecture", "qwen4_moe"},
-              {"base_artifact_id", "0123456789abcdef0123456789abcdef"}}},
+              {"base_artifact_id", "0123456789abcdef0123456789abcdef"},
+              {"default_scale", "0.75"},
+              {"spec_json", R"({"activation":"relu","norm_input":true})"},
+              {"name", "test-phase3a-lora"}}},
+            {"layers.1.attn_in_out.lora_A",
+             {{"dtype", "BF16"}, {"shape", {2, 8}}, {"data_offsets", {aa0, aa1}}}},
+            {"layers.1.attn_in_out.lora_B",
+             {{"dtype", "BF16"}, {"shape", {8, 2}}, {"data_offsets", {ba0, ba1}}}},
+            {"layers.1.mlp_in_out.lora_A",
+             {{"dtype", "F32"}, {"shape", {3, 8}}, {"data_offsets", {am0, am1}}}},
+            {"layers.1.mlp_in_out.lora_B",
+             {{"dtype", "F32"}, {"shape", {8, 3}}, {"data_offsets", {bm0, bm1}}}},
+            {"layers.1.mlp_in_out.lora_bias",
+             {{"dtype", "F32"}, {"shape", {3}}, {"data_offsets", {bi0, bi1}}}},
         };
-        write_st(lora_path, hdr, {});
+        write_st(lora_path, hdr, blob);
+        const auto parsed = parse_overlay_file(lora_path.string(), 8, 2, 4,
+                                               "0123456789abcdef0123456789abcdef");
+        if (parsed.kind != ninfer::OverlayKind::LoraV1 || parsed.lora_layers.size() != 1 ||
+            parsed.lora_layers[0].layer != 1 || parsed.max_rank != 3 ||
+            std::fabs(parsed.default_scale - 0.75F) > 1e-6F ||
+            !parsed.lora_layers[0].attn_in_out || !parsed.lora_layers[0].mlp_in_out ||
+            parsed.lora_layers[0].attn_in_out->rank != 2 ||
+            parsed.lora_layers[0].attn_in_out->activation != ninfer::ops::LoraActivation::Relu ||
+            !parsed.lora_layers[0].attn_in_out->norm_input ||
+            parsed.lora_layers[0].attn_in_out->b_cols[1 * 8 + 5] != 105.0F ||
+            parsed.lora_layers[0].mlp_in_out->rank != 3 ||
+            parsed.lora_layers[0].mlp_in_out->bias.size() != 3 ||
+            parsed.lora_layers[0].mlp_in_out->bias[2] != 1.5F ||
+            parsed.lora_layers[0].mlp_in_out->b_cols[2 * 8 + 6] != 206.0F) {
+            std::cerr << "FAIL: synthetic Phase 3a lora_v1 parse/transpose mismatch\n";
+            ++failures;
+        }
+
+        // Legacy per-projection lora_v1 (e.g. attn_out.row_norm_scale) must still return 501 Unsupported.
+        std::vector<float> dummy_row(8, 1.0F);
+        std::vector<std::uint8_t> legacy_blob(8 * 4);
+        std::memcpy(legacy_blob.data(), dummy_row.data(), legacy_blob.size());
+        nlohmann::json legacy_hdr = {
+            {"__metadata__",
+             {{"format", "ninfer_overlay_v1"},
+              {"kind", "lora_v1"},
+              {"architecture", "qwen4_moe"},
+              {"base_artifact_id", "0123456789abcdef0123456789abcdef"}}},
+            {"layers.0.attn_out.row_norm_scale",
+             {{"dtype", "F32"}, {"shape", {8}}, {"data_offsets", {0, 32}}}},
+        };
+        write_st(lora_path, legacy_hdr, legacy_blob);
         bool rejected_unsupported = false;
         try {
             (void)parse_overlay_file(lora_path.string(), 8, 2, 4,
@@ -414,7 +497,23 @@ int test_overlay_signature_and_parser() {
             rejected_unsupported = (ex.kind() == ninfer::OverlayErrorKind::Unsupported);
         }
         if (!rejected_unsupported) {
-            std::cerr << "FAIL: lora_v1 should throw Unsupported\n";
+            std::cerr << "FAIL: legacy per-projection lora_v1 should throw Unsupported\n";
+            ++failures;
+        }
+
+        // Invalid spec_json activation must throw InvalidArgument.
+        nlohmann::json bad_act_hdr = hdr;
+        bad_act_hdr["__metadata__"]["spec_json"] = R"({"activation":"gelu"})";
+        write_st(lora_path, bad_act_hdr, blob);
+        bool rejected_bad_act = false;
+        try {
+            (void)parse_overlay_file(lora_path.string(), 8, 2, 4,
+                                     "0123456789abcdef0123456789abcdef");
+        } catch (const ninfer::OverlayError& ex) {
+            rejected_bad_act = (ex.kind() == ninfer::OverlayErrorKind::InvalidArgument);
+        }
+        if (!rejected_bad_act) {
+            std::cerr << "FAIL: invalid lora_v1 activation should throw InvalidArgument\n";
             ++failures;
         }
     }

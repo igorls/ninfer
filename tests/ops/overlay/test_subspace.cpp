@@ -342,10 +342,295 @@ int test_mixed_batch_dense_and_ragged() {
     return failures;
 }
 
+// Independent FP64 oracle for one column of lora_residual_add:
+//   x = fp64(input_col)
+//   if norm_input: x /= sqrt(dot(x, x) + 1e-6)
+//   z[k] = act(dot(A[k, :], x) + (bias ? bias[k] : 0))
+//   out = fp64(output_col) + scale * sum_k z[k] * B_col[k, :]
+std::vector<double> lora_column_fp64(const float* in_col, const float* out_col, int hidden,
+                                     int rank, const float* a_rows, const float* b_cols,
+                                     const float* bias, ops::LoraActivation act, bool norm_input,
+                                     float scale) {
+    std::vector<double> out(hidden);
+    for (int i = 0; i < hidden; ++i) out[i] = static_cast<double>(out_col[i]);
+    if (rank <= 0 || scale == 0.0F || !a_rows || !b_cols) return out;
+
+    std::vector<double> x(hidden);
+    double norm2 = 0.0;
+    for (int i = 0; i < hidden; ++i) {
+        x[i] = static_cast<double>(in_col[i]);
+        norm2 += x[i] * x[i];
+    }
+    if (norm_input) {
+        const double inv = 1.0 / std::sqrt(norm2 + 1.0e-6);
+        for (int i = 0; i < hidden; ++i) x[i] *= inv;
+    }
+
+    std::vector<double> z(rank, 0.0);
+    for (int k = 0; k < rank; ++k) {
+        const float* ak = a_rows + static_cast<std::size_t>(k) * hidden;
+        double dot      = bias ? static_cast<double>(bias[k]) : 0.0;
+        for (int i = 0; i < hidden; ++i) dot += static_cast<double>(ak[i]) * x[i];
+        if (act == ops::LoraActivation::Relu) {
+            z[k] = dot > 0.0 ? dot : 0.0;
+        } else if (act == ops::LoraActivation::Silu) {
+            z[k] = dot / (1.0 + std::exp(-dot));
+        } else {
+            z[k] = dot;
+        }
+    }
+
+    for (int i = 0; i < hidden; ++i) {
+        double delta = 0.0;
+        for (int k = 0; k < rank; ++k) {
+            delta += z[k] * static_cast<double>(b_cols[static_cast<std::size_t>(k) * hidden + i]);
+        }
+        out[i] += static_cast<double>(scale) * delta;
+    }
+    return out;
+}
+
+int test_lora_residual_add_for_hidden(int H) {
+    int failures          = 0;
+    auto& env             = cuda_environment();
+    const auto exec       = env.default_execution;
+    constexpr int B       = 5;
+    constexpr int T       = 2;
+    constexpr int M       = B * T;
+    constexpr int Layer   = 15;
+    constexpr int R_attn0 = 4;
+    constexpr int R_mlp0  = 64;
+    constexpr int R_attn1 = 1;
+    constexpr int R_mlp1  = 256; // exercises kMaxLoraRank
+    constexpr int R_dead2 = 16;
+
+    const auto make_mat = [](int rows, int cols, std::uint32_t seed, float lo, float hi) {
+        std::vector<float> v(static_cast<std::size_t>(rows) * cols);
+        fill_uniform(v, seed, lo, hi);
+        return v;
+    };
+    const float inv_s = 1.0F / std::sqrt(static_cast<float>(H));
+    const auto a_attn0 = make_mat(R_attn0, H, 1001 + H, -inv_s, inv_s);
+    const auto b_attn0 = make_mat(R_attn0, H, 1002 + H, -0.25F, 0.25F);
+    const auto a_mlp0  = make_mat(R_mlp0, H, 1003 + H, -0.5F, 0.5F);
+    const auto b_mlp0  = make_mat(R_mlp0, H, 1004 + H, -0.15F, 0.15F);
+    std::vector<float> bias_mlp0(R_mlp0);
+    fill_uniform(bias_mlp0, 1005 + H, -0.35F, 0.25F); // mixed positive/negative for sparse ReLU
+
+    const auto a_attn1 = make_mat(R_attn1, H, 1006 + H, -0.6F, 0.6F);
+    const auto b_attn1 = make_mat(R_attn1, H, 1007 + H, -0.4F, 0.4F);
+    std::vector<float> bias_attn1(R_attn1, 0.125F);
+    const auto a_mlp1 = make_mat(R_mlp1, H, 1008 + H, -inv_s * 0.5F, inv_s * 0.5F);
+    const auto b_mlp1 = make_mat(R_mlp1, H, 1009 + H, -0.05F, 0.05F);
+
+    const auto a_dead2 = make_mat(R_dead2, H, 1010 + H, -0.2F, 0.2F);
+    const auto b_dead2 = make_mat(R_dead2, H, 1011 + H, -0.5F, 0.5F);
+    std::vector<float> bias_dead2(R_dead2, -100.0F); // forces all ReLU outputs to exact 0
+
+    GuardedDeviceBuffer dev_aa0(a_attn0.size() * sizeof(float));
+    GuardedDeviceBuffer dev_ba0(b_attn0.size() * sizeof(float));
+    GuardedDeviceBuffer dev_am0(a_mlp0.size() * sizeof(float));
+    GuardedDeviceBuffer dev_bm0(b_mlp0.size() * sizeof(float));
+    GuardedDeviceBuffer dev_biasm0(bias_mlp0.size() * sizeof(float));
+    GuardedDeviceBuffer dev_aa1(a_attn1.size() * sizeof(float));
+    GuardedDeviceBuffer dev_ba1(b_attn1.size() * sizeof(float));
+    GuardedDeviceBuffer dev_biasa1(bias_attn1.size() * sizeof(float));
+    GuardedDeviceBuffer dev_am1(a_mlp1.size() * sizeof(float));
+    GuardedDeviceBuffer dev_bm1(b_mlp1.size() * sizeof(float));
+    GuardedDeviceBuffer dev_ad2(a_dead2.size() * sizeof(float));
+    GuardedDeviceBuffer dev_bd2(b_dead2.size() * sizeof(float));
+    GuardedDeviceBuffer dev_biasd2(bias_dead2.size() * sizeof(float));
+
+    dev_aa0.copy_from_host(a_attn0.data(), dev_aa0.bytes());
+    dev_ba0.copy_from_host(b_attn0.data(), dev_ba0.bytes());
+    dev_am0.copy_from_host(a_mlp0.data(), dev_am0.bytes());
+    dev_bm0.copy_from_host(b_mlp0.data(), dev_bm0.bytes());
+    dev_biasm0.copy_from_host(bias_mlp0.data(), dev_biasm0.bytes());
+    dev_aa1.copy_from_host(a_attn1.data(), dev_aa1.bytes());
+    dev_ba1.copy_from_host(b_attn1.data(), dev_ba1.bytes());
+    dev_biasa1.copy_from_host(bias_attn1.data(), dev_biasa1.bytes());
+    dev_am1.copy_from_host(a_mlp1.data(), dev_am1.bytes());
+    dev_bm1.copy_from_host(b_mlp1.data(), dev_bm1.bytes());
+    dev_ad2.copy_from_host(a_dead2.data(), dev_ad2.bytes());
+    dev_bd2.copy_from_host(b_dead2.data(), dev_bd2.bytes());
+    dev_biasd2.copy_from_host(bias_dead2.data(), dev_biasd2.bytes());
+
+    std::vector<ops::LoraOverlayDeviceSlot> slots(ops::kMaxOverlaySlots);
+    slots[0].active      = 1;
+    slots[0].hidden_size = static_cast<std::uint32_t>(H);
+    slots[0].num_layers  = 40;
+    slots[0].layers[Layer].attn_in_out = {
+        static_cast<const float*>(dev_aa0.data()),
+        static_cast<const float*>(dev_ba0.data()),
+        nullptr,
+        R_attn0,
+        static_cast<std::uint8_t>(ops::LoraActivation::None),
+        0,
+    };
+    slots[0].layers[Layer].mlp_in_out = {
+        static_cast<const float*>(dev_am0.data()),
+        static_cast<const float*>(dev_bm0.data()),
+        static_cast<const float*>(dev_biasm0.data()),
+        R_mlp0,
+        static_cast<std::uint8_t>(ops::LoraActivation::Relu),
+        1,
+    };
+
+    slots[1].active      = 1;
+    slots[1].hidden_size = static_cast<std::uint32_t>(H);
+    slots[1].num_layers  = 40;
+    slots[1].layers[Layer].attn_in_out = {
+        static_cast<const float*>(dev_aa1.data()),
+        static_cast<const float*>(dev_ba1.data()),
+        static_cast<const float*>(dev_biasa1.data()),
+        R_attn1,
+        static_cast<std::uint8_t>(ops::LoraActivation::Silu),
+        1,
+    };
+    slots[1].layers[Layer].mlp_in_out = {
+        static_cast<const float*>(dev_am1.data()),
+        static_cast<const float*>(dev_bm1.data()),
+        nullptr,
+        R_mlp1,
+        static_cast<std::uint8_t>(ops::LoraActivation::None),
+        0,
+    };
+
+    slots[2].active      = 1;
+    slots[2].hidden_size = static_cast<std::uint32_t>(H);
+    slots[2].num_layers  = 40;
+    slots[2].layers[Layer].mlp_in_out = {
+        static_cast<const float*>(dev_ad2.data()),
+        static_cast<const float*>(dev_bd2.data()),
+        static_cast<const float*>(dev_biasd2.data()),
+        R_dead2,
+        static_cast<std::uint8_t>(ops::LoraActivation::Relu),
+        1,
+    };
+
+    std::vector<ops::RowOverlayBinding> bindings(B);
+    bindings[0] = {}; // Stock
+    bindings[1] = {-1, 0.0F, 0, 1.0F, -1, 0.0F, 0, 0};
+    bindings[2] = {-1, 0.0F, 1, 0.75F, -1, 0.0F, 0, 0};
+    bindings[3] = {-1, 0.0F, 0, 0.0F, -1, 0.0F, 0, 0}; // scale == 0 => bit-exact Stock
+    bindings[4] = {-1, 0.0F, 2, 1.0F, -1, 0.0F, 0, 0}; // dead-ReLU => bit-exact Stock
+
+    GuardedDeviceBuffer dev_slots(slots.size() * sizeof(ops::LoraOverlayDeviceSlot));
+    GuardedDeviceBuffer dev_bindings(bindings.size() * sizeof(ops::RowOverlayBinding));
+    dev_slots.copy_from_host(slots.data(), dev_slots.bytes());
+    dev_bindings.copy_from_host(bindings.data(), dev_bindings.bytes());
+    const auto* d_sl = static_cast<const ops::LoraOverlayDeviceSlot*>(dev_slots.data());
+    const auto* d_bd = static_cast<const ops::RowOverlayBinding*>(dev_bindings.data());
+
+    std::vector<float> x_raw(std::size_t(H) * M), y_raw(std::size_t(H) * M);
+    fill_uniform(x_raw, 2001 + H, -2.5F, 2.5F);
+    fill_uniform(y_raw, 2002 + H, -1.5F, 1.5F);
+    const auto x_bits = encode_bf16(x_raw);
+    const auto y_bits = encode_bf16(y_raw);
+    std::vector<float> x_f(x_bits.size()), y_f(y_bits.size());
+    for (std::size_t i = 0; i < x_bits.size(); ++i) {
+        x_f[i] = bf16_to_f32(x_bits[i]);
+        y_f[i] = bf16_to_f32(y_bits[i]);
+    }
+
+    GuardedDeviceBuffer dev_x(x_bits.size() * 2);
+    GuardedDeviceBuffer dev_y(y_bits.size() * 2);
+    dev_x.copy_from_host(x_bits.data(), dev_x.bytes());
+    const Tensor t_x(dev_x.span(), DType::BF16, {H, M});
+    Tensor t_y(dev_y.span(), DType::BF16, {H, M});
+
+    const std::string tag = "lora_residual_add H=" + std::to_string(H);
+
+    // 1. Uniform [T, B] AttnInOut
+    dev_y.copy_from_host(y_bits.data(), dev_y.bytes());
+    ops::lora_residual_add(t_x, t_y, ops::LoraTarget::AttnInOut, Layer, d_sl, d_bd, T, nullptr,
+                           exec);
+    cuda_synchronize();
+    auto got_bits = from_device<std::uint16_t>(dev_y.data(), y_bits.size());
+    auto got_f    = from_device_bf16(dev_y.data(), y_bits.size());
+    for (int col = 0; col < M; ++col) {
+        const int row         = col / T;
+        const std::size_t off = std::size_t(col) * H;
+        if (row == 0 || row == 3 || row == 4) {
+            std::vector<std::uint16_t> g(got_bits.begin() + off, got_bits.begin() + off + H);
+            std::vector<std::uint16_t> e(y_bits.begin() + off, y_bits.begin() + off + H);
+            failures += verify_exact((tag + " AttnInOut bit-exact untouched").c_str(), g, e);
+        } else {
+            const auto exp =
+                (row == 1)
+                    ? lora_column_fp64(x_f.data() + off, y_f.data() + off, H, R_attn0,
+                                       a_attn0.data(), b_attn0.data(), nullptr,
+                                       ops::LoraActivation::None, false, 1.0F)
+                    : lora_column_fp64(x_f.data() + off, y_f.data() + off, H, R_attn1,
+                                       a_attn1.data(), b_attn1.data(), bias_attn1.data(),
+                                       ops::LoraActivation::Silu, true, 0.75F);
+            std::vector<double> got_col(got_f.begin() + off, got_f.begin() + off + H);
+            failures += verify_pointwise(tag + " AttnInOut", got_col, exp,
+                                         PointwiseCriterion{2.0e-2, 1.0e-2});
+        }
+    }
+
+    // 2. Ragged token_to_row MlpInOut (exercises ReLU+norm+bias, rank=256, and dead-ReLU exact 0)
+    const std::vector<std::int32_t> tok2row{4, 1, 2, 0, 1, 3, 2, 4, 0, 1};
+    GuardedDeviceBuffer dev_tr(tok2row.size() * sizeof(std::int32_t));
+    dev_tr.copy_from_host(tok2row.data(), dev_tr.bytes());
+    const auto* d_tr = static_cast<const std::int32_t*>(dev_tr.data());
+
+    dev_y.copy_from_host(y_bits.data(), dev_y.bytes());
+    ops::lora_residual_add(t_x, t_y, ops::LoraTarget::MlpInOut, Layer, d_sl, d_bd, 0, d_tr, exec);
+    cuda_synchronize();
+    got_bits = from_device<std::uint16_t>(dev_y.data(), y_bits.size());
+    got_f    = from_device_bf16(dev_y.data(), y_bits.size());
+    for (int col = 0; col < M; ++col) {
+        const int row         = tok2row[col];
+        const std::size_t off = std::size_t(col) * H;
+        if (row == 0 || row == 3 || row == 4) {
+            std::vector<std::uint16_t> g(got_bits.begin() + off, got_bits.begin() + off + H);
+            std::vector<std::uint16_t> e(y_bits.begin() + off, y_bits.begin() + off + H);
+            failures += verify_exact((tag + " MlpInOut bit-exact untouched/dead-ReLU").c_str(), g, e);
+        } else {
+            const auto exp =
+                (row == 1)
+                    ? lora_column_fp64(x_f.data() + off, y_f.data() + off, H, R_mlp0, a_mlp0.data(),
+                                       b_mlp0.data(), bias_mlp0.data(), ops::LoraActivation::Relu,
+                                       true, 1.0F)
+                    : lora_column_fp64(x_f.data() + off, y_f.data() + off, H, R_mlp1, a_mlp1.data(),
+                                       b_mlp1.data(), nullptr, ops::LoraActivation::None, false,
+                                       0.75F);
+            std::vector<double> got_col(got_f.begin() + off, got_f.begin() + off + H);
+            failures += verify_pointwise(tag + " MlpInOut ragged", got_col, exp,
+                                         PointwiseCriterion{2.5e-2, 1.0e-2});
+        }
+    }
+
+    // 3. Untouched layer must leave output bit-exact and input completely unmodified.
+    dev_y.copy_from_host(y_bits.data(), dev_y.bytes());
+    ops::lora_residual_add(t_x, t_y, ops::LoraTarget::MlpInOut, Layer + 1, d_sl, d_bd, T, nullptr,
+                           exec);
+    cuda_synchronize();
+    const auto got_untouched = from_device<std::uint16_t>(dev_y.data(), y_bits.size());
+    const auto got_x_after   = from_device<std::uint16_t>(dev_x.data(), x_bits.size());
+    failures += verify_exact((tag + " untouched layer bit-exact").c_str(), got_untouched, y_bits);
+    failures += verify_exact((tag + " input immutable").c_str(), got_x_after, x_bits);
+
+    failures += dev_aa0.verify_guards("aa0") + dev_ba0.verify_guards("ba0") +
+                dev_am0.verify_guards("am0") + dev_bm0.verify_guards("bm0") +
+                dev_biasm0.verify_guards("biasm0") + dev_aa1.verify_guards("aa1") +
+                dev_ba1.verify_guards("ba1") + dev_biasa1.verify_guards("biasa1") +
+                dev_am1.verify_guards("am1") + dev_bm1.verify_guards("bm1") +
+                dev_ad2.verify_guards("ad2") + dev_bd2.verify_guards("bd2") +
+                dev_biasd2.verify_guards("biasd2") + dev_slots.verify_guards("lora_slots") +
+                dev_bindings.verify_guards("lora_bindings") + dev_x.verify_guards("lora_x") +
+                dev_y.verify_guards("lora_y") + dev_tr.verify_guards("lora_tr");
+    return failures;
+}
+
 } // namespace
 
 int main() {
-    const int failures = test_mixed_batch_dense_and_ragged();
+    int failures = test_mixed_batch_dense_and_ragged();
+    failures += test_lora_residual_add_for_hidden(2048); // fast register-cached path
+    failures += test_lora_residual_add_for_hidden(256);  // general H % 8 == 0 path
     if (failures != 0) {
         std::cerr << "ninfer_subspace_overlay_test FAILED (" << failures << " failures)\n";
         return 1;

@@ -49,6 +49,7 @@ struct RequestPlan {
     std::optional<std::uint32_t> reasoning_feature_position;
     // Requested hidden taps in output order; empty requests no capture.
     std::vector<std::int32_t> hidden_layers;
+    HiddenStateTapPoint hidden_tap_point = HiddenStateTapPoint::PostLayer;
     ops::RowOverlayBinding overlay_binding{};
     std::array<std::uint64_t, 2> overlay_signature{0, 0};
     std::shared_ptr<void> overlay_lease;

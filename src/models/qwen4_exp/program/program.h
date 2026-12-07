@@ -30,9 +30,9 @@ public:
     [[nodiscard]] SessionPlan session_plan() const;
     GraphPreparationSample prepare_execution(GraphPreparationMode = GraphPreparationMode::Complete);
     void release_execution();
-    [[nodiscard]] bool needs_subspace_graph_refresh() const;
-    void prepare_subspace_graphs();
-    void release_subspace_graphs_if_unused();
+    [[nodiscard]] bool needs_overlay_graph_refresh() const;
+    void prepare_overlay_graphs();
+    void release_overlay_graphs_if_unused();
     void validate_work(const Work&, runtime::FrameKind) const;
     void start(runtime::ExecutionRequest<ExecutionTypes>&&);
     void validate_decision(runtime::ExecutionTicket, const runtime::DecisionInput&) const;

@@ -64,10 +64,13 @@ void RankProgramImpl::bind_hidden_taps() {
     if (!forward || !forward->readout || forward->readout->hidden_layers.empty()) return;
     if (forward->kind != ForwardKind::Prefill || f.packed || f.rows.size() != 1)
         throw std::logic_error("Qwen4Exp hidden taps require one unpacked prefill window");
-    const auto& layers = forward->readout->hidden_layers;
-    const auto& text   = parameters.profile->config.text;
-    const bool final   = final_hidden_tap(layers);
-    const auto window  = std::size_t(f.tokens) * (final ? text.hidden : text.residual_width());
+    const auto& layers   = forward->readout->hidden_layers;
+    const auto tap_point = forward->readout->hidden_tap_point;
+    const auto& text     = parameters.profile->config.text;
+    const bool final     = (tap_point == HiddenStateTapPoint::PostLayer) && final_hidden_tap(layers);
+    const std::size_t width =
+        (tap_point == HiddenStateTapPoint::PostLayer && !final) ? text.residual_width() : text.hidden;
+    const auto window = std::size_t(f.tokens) * width;
     f.hidden_capture.resize(layers.size() * window);
     if (final) return;
     for (std::size_t k = 0; k < layers.size(); ++k)
@@ -94,7 +97,8 @@ void RankProgramImpl::enqueue_prompt_readout() {
                 .view({hidden}), cuda);
         f.feature_pending = true;
     }
-    if (final_hidden_tap(requested.hidden_layers)) {
+    if (requested.hidden_tap_point == HiddenStateTapPoint::PostLayer &&
+        final_hidden_tap(requested.hidden_layers)) {
         // Residual taps were read as each block finished; the normalized output exists now.
         const auto rows = f.sample.slice(1, 0, static_cast<int>(f.tokens));
         copy_bytes({f.hidden_capture.data(), rows.bytes(), Device::cpu()},

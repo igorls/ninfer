@@ -445,11 +445,11 @@ public:
         OverlaySlotInfo result{};
         auto pending = run_at_quiescence([this, id, &path, &result] {
             result = instance_.executor->load_overlay(id, path);
-            if (instance_.executor->needs_subspace_graph_refresh()) {
+            if (instance_.executor->needs_overlay_graph_refresh()) {
                 resources_.release_all(*instance_.session);
                 publish_runtime_stats();
                 try {
-                    instance_.executor->prepare_subspace_graphs();
+                    instance_.executor->prepare_overlay_graphs();
                 } catch (...) {
                     try {
                         instance_.executor->unload_overlay(id);
@@ -465,7 +465,7 @@ public:
     void unload_overlay(std::string_view id) {
         auto pending = run_at_quiescence([this, id] {
             instance_.executor->unload_overlay(id);
-            instance_.executor->release_subspace_graphs_if_unused();
+            instance_.executor->release_overlay_graphs_if_unused();
         });
         (void)pending.get();
     }

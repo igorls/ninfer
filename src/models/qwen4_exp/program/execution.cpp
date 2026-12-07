@@ -452,12 +452,24 @@ void RankProgramImpl::prepare_main() {
     const bool any_subspace = std::ranges::any_of(f.rows, [](const WorkRow& r) {
         return r.overlay.subspace_slot >= 0 && r.overlay.subspace_scale != 0.0F;
     });
+    const bool any_lora = std::ranges::any_of(f.rows, [](const WorkRow& r) {
+        return r.overlay.lora_slot >= 0 && r.overlay.lora_scale != 0.0F;
+    });
     const auto* subspace_slots =
         parameters.model.overlays() ? parameters.model.overlays()->subspace_device_slots() : nullptr;
+    const auto* lora_slots =
+        parameters.model.overlays() ? parameters.model.overlays()->lora_device_slots() : nullptr;
     const SubspaceLayerPlan subspace_plan =
         any_subspace && parameters.model.overlays()
             ? parameters.model.overlays()->subspace_layer_plan()
             : SubspaceLayerPlan{};
+    const LoraLayerPlan lora_plan =
+        any_lora && parameters.model.overlays()
+            ? parameters.model.overlays()->lora_layer_plan()
+            : LoraLayerPlan{};
+    const HiddenStateTapPoint tap_point =
+        (forward && forward->readout) ? forward->readout->hidden_tap_point
+                                      : HiddenStateTapPoint::PostLayer;
     const Tensor overlay_masks = device_tensor(layout.overlay_expert_masks);
     const execution::TextExecution execution{resources.workspace,
                                              *resources.states,
@@ -470,11 +482,15 @@ void RankProgramImpl::prepare_main() {
                                              parallel ? &*parallel : nullptr,
                                              parallel && !host_ple ? &ple_ready : nullptr,
                                              f.hidden_taps,
+                                             tap_point,
                                              dflash2_features,
                                              subspace_slots,
                                              overlay_masks,
                                              any_subspace,
-                                             subspace_plan};
+                                             subspace_plan,
+                                             lora_slots,
+                                             any_lora,
+                                             lora_plan};
     execution::StateUpdate update = execution::StepUpdate{};
     if (f.verify)
         update.emplace<execution::VerifyRecords>(resources.replay(t).records);

@@ -311,31 +311,31 @@ public:
         }
     }
 
-    [[nodiscard]] bool needs_subspace_graph_refresh() const override {
-        if constexpr (requires { worker_->program().needs_subspace_graph_refresh(); }) {
-            return worker_->program().needs_subspace_graph_refresh();
+    [[nodiscard]] bool needs_overlay_graph_refresh() const override {
+        if constexpr (requires { worker_->program().needs_overlay_graph_refresh(); }) {
+            return worker_->program().needs_overlay_graph_refresh();
         } else {
             return false;
         }
     }
 
-    void prepare_subspace_graphs() override {
+    void prepare_overlay_graphs() override {
         require_available();
         if (pool_.busy()) {
-            throw std::logic_error("preparing subspace CUDA graphs requires an idle executor");
+            throw std::logic_error("preparing overlay CUDA graphs requires an idle executor");
         }
-        if constexpr (requires { worker_->program().prepare_subspace_graphs(); }) {
-            worker_->program().prepare_subspace_graphs();
+        if constexpr (requires { worker_->program().prepare_overlay_graphs(); }) {
+            worker_->program().prepare_overlay_graphs();
         }
     }
 
-    void release_subspace_graphs_if_unused() override {
+    void release_overlay_graphs_if_unused() override {
         require_available();
         if (pool_.busy()) {
-            throw std::logic_error("releasing subspace CUDA graphs requires an idle executor");
+            throw std::logic_error("releasing overlay CUDA graphs requires an idle executor");
         }
-        if constexpr (requires { worker_->program().release_subspace_graphs_if_unused(); }) {
-            worker_->program().release_subspace_graphs_if_unused();
+        if constexpr (requires { worker_->program().release_overlay_graphs_if_unused(); }) {
+            worker_->program().release_overlay_graphs_if_unused();
         }
     }
 

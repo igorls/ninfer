@@ -81,11 +81,15 @@ RequestBasePlan Session::plan_request(qwen::PreparedPrompt&& prompt,
     plan->allow_packed_prefill = options.allow_packed_prefill;
     plan->reasoning_feature_position = options.reasoning_feature_position;
     if (options.capture_prompt_hidden_states) {
-        plan->hidden_layers = options.hidden_states_layers;
-        if (plan->hidden_layers.empty()) plan->hidden_layers = {kHiddenStateTapFinalNorm};
-        validate_prompt_hidden_layers(plan->hidden_layers);
-    } else if (!options.hidden_states_layers.empty()) {
-        throw std::invalid_argument("hidden_states_layers requires capture_prompt_hidden_states");
+        plan->hidden_tap_point = options.hidden_states_tap_point;
+        plan->hidden_layers    = options.hidden_states_layers;
+        if (plan->hidden_layers.empty() && plan->hidden_tap_point == HiddenStateTapPoint::PostLayer)
+            plan->hidden_layers = {kHiddenStateTapFinalNorm};
+        validate_prompt_hidden_layers(plan->hidden_layers, plan->hidden_tap_point);
+    } else if (!options.hidden_states_layers.empty() ||
+               options.hidden_states_tap_point != HiddenStateTapPoint::PostLayer) {
+        throw std::invalid_argument(
+            "hidden_states_layers and hidden_states_tap_point require capture_prompt_hidden_states");
     }
     for (auto id : plan->logprobs.candidates)
         if (id < 0 || std::uint32_t(id) >= p.definition->resources().text.public_token_count)
