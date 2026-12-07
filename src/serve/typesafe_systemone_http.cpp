@@ -214,6 +214,8 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
     }
     const bool state_publish_worthy =
         should_publish_systemone_state(request, state_tokens, read_only);
+    const bool split_state_prefix =
+        should_split_systemone_state_prefix(request, read_only);
     const std::string protocol(endpoint);
     const ninfer::product::SystemOnePolicy& policy = request.policy;
 
@@ -258,7 +260,7 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
         SystemOneBranch first;
         first.question                         = q;
         first.messages                         = base;
-        first.messages.back().cache_breakpoint = state_here;
+        first.messages.back().cache_breakpoint = state_here && split_state_prefix;
         first.messages.push_back(SystemOneTurn{.role             = SystemOneTurn::Role::User,
                                                .content          = prompt,
                                                .cache_breakpoint = publish_question});
@@ -283,6 +285,11 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                 letter.candidates             = letter_ids(rotated);
                 letter.messages               = std::move(rotated.messages);
                 const bool publish_letter     = std::exchange(letter_unpublished, false);
+                if (publish_letter && !split_state_prefix && letter_count <= 1 &&
+                    !(policy.reasoning_budget != 0 && any_policy_question) &&
+                    !letter.messages.empty()) {
+                    letter.messages.back().prefix_breakpoint.reset();
+                }
                 letter.publish                = publish_letter;
                 letter.state_publisher        = publish_letter;
                 if (publish_letter) { letter_state_published = true; }
@@ -296,6 +303,10 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
             framed.candidates              = letter_ids(rendered);
             framed.messages                = std::move(rendered.messages);
             const bool publish_framed      = std::exchange(framed_unpublished, false);
+            if (publish_framed && !split_state_prefix && framed_count <= 1 &&
+                !framed.messages.empty()) {
+                framed.messages.back().prefix_breakpoint.reset();
+            }
             framed.publish                 = publish_framed;
             framed.state_publisher         = publish_framed;
             branches.push_back(std::move(framed));
@@ -418,6 +429,30 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
         }
         return outcome;
     };
+    const auto prepare_prompt_with_control = [&](const GenerationRequest& gen_req,
+                                                 const std::atomic<bool>* aborted) {
+        try {
+            return service_->prepare_prompt(gen_req, cancelled_check(aborted));
+        } catch (const ApiException& exception) {
+            record_parent_rejection_once(gen_req, exception.error(), false);
+            throw;
+        }
+    };
+    const auto submit_prompt_with_control = [&](const GenerationRequest& gen_req,
+                                                ninfer::PreparedPrompt prompt, bool is_extra_worker,
+                                                const std::atomic<bool>* aborted) {
+        const auto is_cancelled = cancelled_check(aborted);
+        try {
+            return service_->submit_prepared_prompt(
+                gen_req, std::move(prompt), GenerationConsumerMode::Aggregate,
+                ninfer::GenerationObservationOptions{.constraint_timings = true,
+                                                     .route_tag          = parent_req_id},
+                is_cancelled);
+        } catch (const ApiException& exception) {
+            record_parent_rejection_once(gen_req, exception.error(), is_extra_worker);
+            throw;
+        }
+    };
     const auto run_generation_with_control = [&](const GenerationRequest& gen_req,
                                                  bool is_extra_worker,
                                                  const std::atomic<bool>* aborted) {
@@ -438,25 +473,20 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
     const auto run_prompt_with_control = [&](const GenerationRequest& gen_req,
                                              ninfer::PreparedPrompt prompt, bool is_extra_worker,
                                              const std::atomic<bool>* aborted) {
-        const auto is_cancelled = cancelled_check(aborted);
-        PreparedRequest prepared;
-        try {
-            prepared = service_->submit_prepared_prompt(
-                gen_req, std::move(prompt), GenerationConsumerMode::Aggregate,
-                ninfer::GenerationObservationOptions{.constraint_timings = true,
-                                                     .route_tag          = parent_req_id},
-                is_cancelled);
-        } catch (const ApiException& exception) {
-            record_parent_rejection_once(gen_req, exception.error(), is_extra_worker);
-            throw;
-        }
-        return run_prepared(gen_req, std::move(prepared), is_cancelled);
+        PreparedRequest prepared =
+            submit_prompt_with_control(gen_req, std::move(prompt), is_extra_worker, aborted);
+        return run_prepared(gen_req, std::move(prepared), cancelled_check(aborted));
+    };
+
+    struct PreparedBranchSlot {
+        GenerationRequest gen_req;
+        ninfer::PreparedPrompt prompt;
+        std::optional<PreparedRequest> prepared;
     };
 
     std::vector<SystemOneAnswer> answers(request.questions.size());
     try {
-        const auto execute_branch = [&](SystemOneBranch& branch, bool is_extra_worker,
-                                        const std::atomic<bool>* aborted) {
+        const auto build_branch_request = [&](const SystemOneBranch& branch) {
             SystemOneBranchOptions opts;
             opts.max_tokens           = 1;
             opts.logprobs             = true;
@@ -467,9 +497,7 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
             if (branch.letter) {
                 opts.continuation = ninfer::PromptContinuationMode::ContinueFinalAssistant;
             }
-            const GenerationRequest gen_req =
-                build_systemone_generation_request(branch.messages, request.images, opts);
-            branch.outcome = run_generation_with_control(gen_req, is_extra_worker, aborted);
+            return build_systemone_generation_request(branch.messages, request.images, opts);
         };
         if (!branches.empty()) {
             // Wave 0 publishes up to three disjoint prompt-family state prefixes (Native, Letter,
@@ -490,11 +518,30 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
             }
             const auto run_branch_indices = [&](const std::vector<std::size_t>& indices) {
                 if (indices.empty()) { return; }
+                if (indices.size() == 1) {
+                    SystemOneBranch& branch = branches[indices[0]];
+                    branch.outcome =
+                        run_generation_with_control(build_branch_request(branch), false, nullptr);
+                    return;
+                }
+                std::vector<PreparedBranchSlot> slots(indices.size());
                 auto lease = service_->try_acquire_branch_fanout(indices.size() - 1);
                 run_branch_wave(
                     indices.size(), lease.width(),
+                    [&](std::size_t pos, const std::atomic<bool>& aborted) {
+                        slots[pos].gen_req = build_branch_request(branches[indices[pos]]);
+                        slots[pos].prompt =
+                            prepare_prompt_with_control(slots[pos].gen_req, &aborted);
+                    },
                     [&](std::size_t pos, bool is_extra, const std::atomic<bool>& aborted) {
-                        execute_branch(branches[indices[pos]], is_extra, &aborted);
+                        slots[pos].prepared = submit_prompt_with_control(
+                            slots[pos].gen_req, std::move(slots[pos].prompt), is_extra, &aborted);
+                    },
+                    [&](std::size_t pos, bool, const std::atomic<bool>& aborted) {
+                        PreparedRequest prepared = std::move(*slots[pos].prepared);
+                        slots[pos].prepared.reset();
+                        branches[indices[pos]].outcome = run_prepared(
+                            slots[pos].gen_req, std::move(prepared), cancelled_check(&aborted));
                     },
                     is_transient_overload);
             };
@@ -570,8 +617,7 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
         }
 
         if (!escalations.empty()) {
-            const auto run_escalation = [&](SystemOneEscalationTask& task, bool is_extra,
-                                            const std::atomic<bool>* aborted) {
+            const auto build_escalation_request = [&](const SystemOneEscalationTask& task) {
                 SystemOneBranchOptions opts;
                 opts.max_tokens           = policy.reasoning_budget + 256U;
                 opts.logprobs             = false;
@@ -579,9 +625,8 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                 opts.allow_packed_prefill = false;
                 opts.enable_thinking      = true;
                 opts.thinking_budget      = policy.reasoning_budget;
-                const GenerationRequest gen_req =
-                    build_systemone_generation_request(task.rendered.messages, request.images, opts);
-                task.outcome = run_generation_with_control(gen_req, is_extra, aborted);
+                return build_systemone_generation_request(task.rendered.messages, request.images,
+                                                          opts);
             };
             std::size_t esc_start = 0;
             // When no Letter branch already published "State:\n{state}\n\n" (e.g. Noul/Score
@@ -589,19 +634,41 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
             if (!letter_state_published && !read_only &&
                 (escalations.size() > 1 || state_publish_worthy)) {
                 escalations[0].publish = true;
-                run_escalation(escalations[0], false, nullptr);
+                escalations[0].outcome = run_generation_with_control(
+                    build_escalation_request(escalations[0]), false, nullptr);
                 letter_state_published = true;
                 esc_start              = 1;
             }
             if (esc_start < escalations.size()) {
                 const std::size_t count = escalations.size() - esc_start;
-                auto lease              = service_->try_acquire_branch_fanout(count - 1);
-                run_branch_wave(
-                    count, lease.width(),
-                    [&](std::size_t pos, bool is_extra, const std::atomic<bool>& aborted) {
-                        run_escalation(escalations[esc_start + pos], is_extra, &aborted);
-                    },
-                    is_transient_overload);
+                if (count == 1) {
+                    escalations[esc_start].outcome = run_generation_with_control(
+                        build_escalation_request(escalations[esc_start]), false, nullptr);
+                } else {
+                    std::vector<PreparedBranchSlot> slots(count);
+                    auto lease = service_->try_acquire_branch_fanout(count - 1);
+                    run_branch_wave(
+                        count, lease.width(),
+                        [&](std::size_t pos, const std::atomic<bool>& aborted) {
+                            slots[pos].gen_req =
+                                build_escalation_request(escalations[esc_start + pos]);
+                            slots[pos].prompt =
+                                prepare_prompt_with_control(slots[pos].gen_req, &aborted);
+                        },
+                        [&](std::size_t pos, bool is_extra, const std::atomic<bool>& aborted) {
+                            slots[pos].prepared =
+                                submit_prompt_with_control(slots[pos].gen_req,
+                                                           std::move(slots[pos].prompt), is_extra,
+                                                           &aborted);
+                        },
+                        [&](std::size_t pos, bool, const std::atomic<bool>& aborted) {
+                            PreparedRequest prepared = std::move(*slots[pos].prepared);
+                            slots[pos].prepared.reset();
+                            escalations[esc_start + pos].outcome = run_prepared(
+                                slots[pos].gen_req, std::move(prepared), cancelled_check(&aborted));
+                        },
+                        is_transient_overload);
+                }
             }
             for (SystemOneEscalationTask& task : escalations) {
                 const SystemOneQuestion& question = request.questions[task.question];
@@ -698,7 +765,8 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                 const SystemOneQuestion& question      = request.questions[q];
                 const SystemOneContent question_prompt = build_question_prompt(question);
                 SystemOneMessages messages             = base;
-                messages.back().cache_breakpoint       = std::exchange(state_unpublished, false);
+                messages.back().cache_breakpoint =
+                    std::exchange(state_unpublished, false) && split_state_prefix;
                 messages.push_back(
                     SystemOneTurn{.role = SystemOneTurn::Role::User, .content = question_prompt});
                 SystemOneMessages generation = messages;
@@ -783,10 +851,11 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                     const std::vector<SystemOneBoxRead> wave = planner.next_wave(reads_left);
                     if (wave.empty()) { break; }
                     std::vector<std::optional<GenerationOutcome>> wave_outcomes(wave.size());
+                    std::vector<PreparedBranchSlot> slots(wave.size());
                     auto lease = service_->try_acquire_branch_fanout(wave.size() - 1);
                     run_branch_wave(
                         wave.size(), lease.width(),
-                        [&](std::size_t idx, bool is_extra, const std::atomic<bool>& aborted) {
+                        [&](std::size_t idx, const std::atomic<bool>& aborted) {
                             if (can_append_box_tokens) {
                                 std::vector<ninfer::TokenId> suffix =
                                     edge_suffix_tokens[wave[idx].edge];
@@ -794,10 +863,8 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                                 for (const char ch : wave[idx].node) {
                                     suffix.push_back(digit_ids[static_cast<std::size_t>(ch - '0')]);
                                 }
-                                ninfer::PreparedPrompt node_prompt =
+                                slots[idx].prompt =
                                     service_->append_continuation_tokens(head_prompt, suffix, true);
-                                wave_outcomes[idx] = run_prompt_with_control(
-                                    tree_req_template, std::move(node_prompt), is_extra, &aborted);
                                 return;
                             }
                             SystemOneMessages read = base;
@@ -805,10 +872,24 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                                                          .content = question_prompt});
                             read.push_back(SystemOneTurn{.role    = SystemOneTurn::Role::Assistant,
                                                          .content = wave[idx].prefix + wave[idx].node});
-                            const GenerationRequest branch_req = build_systemone_generation_request(
-                                read, request.images, tree_opts);
+                            slots[idx].gen_req =
+                                build_systemone_generation_request(read, request.images, tree_opts);
+                            slots[idx].prompt =
+                                prepare_prompt_with_control(slots[idx].gen_req, &aborted);
+                        },
+                        [&](std::size_t idx, bool is_extra, const std::atomic<bool>& aborted) {
+                            const GenerationRequest& req_ref =
+                                can_append_box_tokens ? tree_req_template : slots[idx].gen_req;
+                            slots[idx].prepared = submit_prompt_with_control(
+                                req_ref, std::move(slots[idx].prompt), is_extra, &aborted);
+                        },
+                        [&](std::size_t idx, bool, const std::atomic<bool>& aborted) {
+                            const GenerationRequest& req_ref =
+                                can_append_box_tokens ? tree_req_template : slots[idx].gen_req;
+                            PreparedRequest prepared = std::move(*slots[idx].prepared);
+                            slots[idx].prepared.reset();
                             wave_outcomes[idx] =
-                                run_generation_with_control(branch_req, is_extra, &aborted);
+                                run_prepared(req_ref, std::move(prepared), cancelled_check(&aborted));
                         },
                         is_transient_overload);
                     std::vector<SystemOneDigits> wave_digits;

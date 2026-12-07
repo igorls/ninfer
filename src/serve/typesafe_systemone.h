@@ -31,7 +31,7 @@ using SystemOneJson = nlohmann::ordered_json;
 // the model sees the image there. A request with assets needs this header set to `true`.
 inline constexpr const char* kSystemOneImagesHeader         = "TypeSafe-Danger-Zone-Images";
 inline constexpr const char* kSystemOnePromptCacheKeyHeader = "X-Prompt-Cache-Key";
-constexpr std::size_t kSystemOnePublishStateMinTokens       = 128;
+constexpr std::size_t kSystemOnePublishStateMinTokens       = 1024;
 constexpr std::size_t kMaximumAssetReferenceBytes   = 1024;
 constexpr std::size_t kMaximumAssetReferencesBytes  = 65536; // all references together
 constexpr std::size_t kMaximumAssetImageBytes       = 16ULL << 20; // per image, after base64
@@ -198,6 +198,11 @@ struct SystemOneRequest {
 [[nodiscard]] bool should_publish_systemone_state(const SystemOneRequest& request,
                                                   std::size_t state_tokens,
                                                   bool read_only) noexcept;
+// Whether to place a mid-prompt cache breakpoint right after `state` (splitting prefill into
+// state + question passes). Only warranted when sibling questions, images, or an explicit cache
+// key can reuse the shared `state` prefix; unkeyed text-only 1Q stays a single unsplit forward.
+[[nodiscard]] bool should_split_systemone_state_prefix(const SystemOneRequest& request,
+                                                       bool read_only) noexcept;
 
 // Parses the JSON body text; malformed or empty bodies fail with Jev's 422 `json_invalid`/`missing`.
 [[nodiscard]] SystemOneJson parse_systemone_body(std::string_view text);

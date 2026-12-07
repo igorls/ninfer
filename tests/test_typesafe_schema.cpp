@@ -1225,8 +1225,11 @@ int main() {
                           "letter answers parse strictly");
     }
 
-    // 1Q state publish gating (read_only, tiny text vs >=128 tokens, images, cache key, multi-Q).
+    // 1Q state publish & mid-prompt prefix split gating (read_only, >=1024 tokens, images,
+    // cache key, multi-Q).
     {
+        failures += check(kSystemOnePublishStateMinTokens == 1024,
+                          "1Q unkeyed publish threshold is 1024 tokens");
         const Json single_q = Json{
             {"state", "short state"},
             {"model", "jev-latest"},
@@ -1234,12 +1237,17 @@ int main() {
         const SystemOneRequest req_1q = parse_systemone_request(single_q);
         failures += check(!should_publish_systemone_state(req_1q, 32, false),
                           "1Q short text state skips publish");
+        failures += check(!should_publish_systemone_state(req_1q, 512, false),
+                          "1Q 512-token unkeyed text state skips publish");
         failures += check(!should_publish_systemone_state(req_1q, kSystemOnePublishStateMinTokens - 1, false),
                           "1Q text below min token threshold skips publish");
         failures += check(should_publish_systemone_state(req_1q, kSystemOnePublishStateMinTokens, false),
                           "1Q text at min token threshold publishes state");
-        failures += check(!should_publish_systemone_state(req_1q, 512, true),
+        failures += check(!should_publish_systemone_state(req_1q, 2048, true),
                           "read_only never publishes state even when long");
+        failures += check(!should_split_systemone_state_prefix(req_1q, false) &&
+                              !should_split_systemone_state_prefix(req_1q, true),
+                          "unkeyed text-only 1Q never sets mid-prompt state cache_breakpoint");
 
         httplib::Request keyed_http;
         keyed_http.body = single_q.dump();
@@ -1249,8 +1257,10 @@ int main() {
             parse_systemone_request(parse_systemone_body(keyed_in.body), {}, keyed_in.transport);
         failures += check(keyed_req.prompt_cache_key == "tenant-a:doc-42" &&
                               should_publish_systemone_state(keyed_req, 8, false) &&
-                              !should_publish_systemone_state(keyed_req, 8, true),
-                          "1Q with X-Prompt-Cache-Key header publishes unless read_only");
+                              !should_publish_systemone_state(keyed_req, 8, true) &&
+                              should_split_systemone_state_prefix(keyed_req, false) &&
+                              !should_split_systemone_state_prefix(keyed_req, true),
+                          "1Q with X-Prompt-Cache-Key header publishes and splits unless read_only");
 
         const Json two_q = Json{
             {"state", "short"},
@@ -1259,8 +1269,10 @@ int main() {
                                {"q2", Json{{"type", "noul"}, {"instructions", "B?"}}}}}};
         const SystemOneRequest req_2q = parse_systemone_request(two_q);
         failures += check(should_publish_systemone_state(req_2q, 4, false) &&
-                              !should_publish_systemone_state(req_2q, 4, true),
-                          "multi-Q always publishes unless read_only");
+                              !should_publish_systemone_state(req_2q, 4, true) &&
+                              should_split_systemone_state_prefix(req_2q, false) &&
+                              !should_split_systemone_state_prefix(req_2q, true),
+                          "multi-Q always publishes and splits unless read_only");
 
         const std::string png_bytes(std::string("\x89PNG\r\n\x1a\n", 8) + std::string(4, '\0'));
         const SystemOneTransport images_on{.images_enabled = true};
@@ -1272,8 +1284,10 @@ int main() {
                  {"questions", Json{{"q1", Json{{"type", "noul"}, {"instructions", "Cat?"}}}}}},
             {}, images_on);
         failures += check(should_publish_systemone_state(req_img, 4, false) &&
-                              !should_publish_systemone_state(req_img, 4, true),
-                          "1Q with image publishes unless read_only");
+                              !should_publish_systemone_state(req_img, 4, true) &&
+                              should_split_systemone_state_prefix(req_img, false) &&
+                              !should_split_systemone_state_prefix(req_img, true),
+                          "1Q with image publishes and splits unless read_only");
     }
 
     // Box cross-edge BFS wave planner: determinism, exact equivalence to serial 4-edge tree,
@@ -1490,9 +1504,10 @@ int main() {
                           "text-only Framed breakpoint splits after state with zero byte change");
     }
 
-    // Non-blocking BranchFanoutLimiter & run_branch_wave: deadlock-freedom under 24 concurrent
-    // callers, saturated W=1 fallback, transient extra-worker 429 serial retry, and deterministic
-    // lowest-index error propagation with sibling abort.
+    // Non-blocking BranchFanoutLimiter & ordered run_branch_wave: deadlock-freedom under 24
+    // concurrent callers, saturated W=1 fallback, strict caller-thread ascending submission order
+    // before concurrent wait, transient extra-worker 429 ordered wave continuation, and
+    // deterministic lowest-index error propagation with clean cancellation drain.
     {
         BranchFanoutLimiter limiter(8, 24);
         failures += check(limiter.try_acquire_extra(7, 8).width() == 1 &&
@@ -1502,34 +1517,51 @@ int main() {
 
         std::atomic<std::size_t> peak_extra{0};
         std::atomic<std::size_t> completed_items{0};
+        std::atomic<bool> order_ok{true};
         std::vector<std::thread> callers;
         callers.reserve(24);
         auto never_429 = [](const std::exception_ptr&) { return false; };
         for (int c = 0; c < 24; ++c) {
             callers.emplace_back([&] {
+                const auto caller_tid = std::this_thread::get_id();
                 auto lease            = limiter.try_acquire_extra(7, 2);
                 const std::size_t cur = limiter.reserved_extra();
                 std::size_t prev      = peak_extra.load(std::memory_order_relaxed);
                 while (cur > prev && !peak_extra.compare_exchange_weak(prev, cur)) {}
                 std::vector<int> seen(10, 0);
+                std::vector<std::size_t> submit_order;
                 run_branch_wave(
                     seen.size(), lease.width(),
+                    [&](std::size_t idx, bool, const std::atomic<bool>&) {
+                        if (std::this_thread::get_id() != caller_tid) {
+                            order_ok.store(false, std::memory_order_relaxed);
+                        }
+                        submit_order.push_back(idx);
+                    },
                     [&](std::size_t idx, bool, const std::atomic<bool>&) {
                         seen[idx] += 1;
                         completed_items.fetch_add(1, std::memory_order_relaxed);
                     },
                     never_429);
-                for (int v : seen) {
-                    if (v != 1) { completed_items.store(0, std::memory_order_relaxed); }
+                if (submit_order.size() != seen.size()) {
+                    order_ok.store(false, std::memory_order_relaxed);
+                } else {
+                    for (std::size_t i = 0; i < seen.size(); ++i) {
+                        if (submit_order[i] != i || seen[i] != 1) {
+                            order_ok.store(false, std::memory_order_relaxed);
+                        }
+                    }
                 }
             });
         }
         for (auto& t : callers) { t.join(); }
         failures += check(completed_items.load() == 240 && peak_extra.load() <= 7 &&
-                              limiter.reserved_extra() == 0,
-                          "24-thread fan-out stress completes deadlock-free within bound");
+                              limiter.reserved_extra() == 0 && order_ok.load(),
+                          "24-thread ordered fan-out stress completes deadlock-free in index order");
 
-        // Transient extra-worker 429 defers to caller serial retry without failing parent.
+        // Prepare completes for the whole chunk before submit_one runs, and transient extra-worker
+        // 429 drains already-submitted items before continuing in strict index order while
+        // re-preparing only the index that threw 429 (not later already-prepared items).
         auto is_429 = [](const std::exception_ptr& err) {
             try {
                 if (err) { std::rethrow_exception(err); }
@@ -1538,35 +1570,70 @@ int main() {
             }
             return false;
         };
-        std::vector<int> executed(8, 0);
+        const auto caller_tid = std::this_thread::get_id();
+        std::vector<int> prep_count(8, 0);
+        std::vector<int> waited(8, 0);
+        std::vector<std::size_t> submitted_seq;
+        bool submit_on_caller = true;
+        bool prep_before_sub  = true;
         run_branch_wave(
-            executed.size(), 4,
+            8, 4,
+            [&](std::size_t idx, const std::atomic<bool>&) { prep_count[idx] += 1; },
             [&](std::size_t idx, bool is_extra, const std::atomic<bool>&) {
+                if (std::this_thread::get_id() != caller_tid) { submit_on_caller = false; }
+                if (prep_count[idx] == 0) { prep_before_sub = false; }
                 if (is_extra && (idx == 2 || idx == 5)) {
                     throw ApiException(ApiError{.status = 429, .message = "busy"});
                 }
-                executed[idx] += 1;
+                submitted_seq.push_back(idx);
             },
+            [&](std::size_t idx, bool, const std::atomic<bool>&) { waited[idx] += 1; },
             is_429);
-        bool all_once = true;
-        for (int v : executed) { all_once = all_once && v == 1; }
-        failures += check(all_once, "transient extra-worker 429 retries serially on caller");
+        const std::vector<std::size_t> expected_seq{0, 1, 2, 3, 4, 5, 6, 7};
+        bool all_waited_once = true;
+        for (int v : waited) { all_waited_once = all_waited_once && v == 1; }
+        failures += check(submit_on_caller && prep_before_sub && all_waited_once &&
+                              submitted_seq == expected_seq && prep_count[2] == 2 &&
+                              prep_count[3] == 1 && prep_count[5] == 2 && prep_count[6] == 1,
+                          "ordered wave retries extra-worker 429 in order and preserves prepared peers");
 
-        // Deterministic lowest-index error propagation and sibling abort flag.
-        bool saw_abort = false;
+        // Non-429 submit error cancels and drains already-submitted items without overwriting the
+        // submit error.
+        std::vector<int> drained(4, 0);
+        std::atomic<bool> drained_with_abort{true};
+        std::string submit_caught;
+        try {
+            run_branch_wave(
+                4, 4,
+                [&](std::size_t idx, bool, const std::atomic<bool>&) {
+                    if (idx == 2) { throw std::runtime_error("submit-err-2"); }
+                },
+                [&](std::size_t idx, bool, const std::atomic<bool>& aborted) {
+                    drained[idx] += 1;
+                    if (!aborted.load(std::memory_order_acquire)) {
+                        drained_with_abort.store(false, std::memory_order_relaxed);
+                    }
+                    throw std::runtime_error("cancelled-" + std::to_string(idx));
+                },
+                is_429);
+        } catch (const std::runtime_error& ex) { submit_caught = ex.what(); }
+        failures += check(submit_caught == "submit-err-2" && drained[0] == 1 && drained[1] == 1 &&
+                              drained[2] == 0 && drained[3] == 0 && drained_with_abort.load(),
+                          "submit error drains earlier submitted items with abort and rethrows root cause");
+
+        // Deterministic lowest-index error propagation during concurrent wait.
         std::string caught;
         try {
             run_branch_wave(
                 6, 4,
-                [&](std::size_t idx, bool, const std::atomic<bool>& aborted) {
+                [&](std::size_t, bool, const std::atomic<bool>&) {},
+                [&](std::size_t idx, bool, const std::atomic<bool>&) {
                     if (idx == 1) { throw std::runtime_error("err-1"); }
                     if (idx == 3) { throw std::runtime_error("err-3"); }
-                    if (aborted.load(std::memory_order_acquire)) { saw_abort = true; }
                 },
                 is_429);
         } catch (const std::runtime_error& ex) { caught = ex.what(); }
-        failures += check(caught == "err-1", "run_branch_wave propagates lowest-index error");
-        (void)saw_abort;
+        failures += check(caught == "err-1", "run_branch_wave propagates lowest-index wait error");
     }
 
     if (failures == 0) {
