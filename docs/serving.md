@@ -2282,10 +2282,12 @@ Qwen4Exp serving supports hot-loaded `.ninfer-overlay` v1 artifacts:
 - `subspace_v1`: output subspace projections with optional MPOA row-norm scales and selective
   `routed_expert_mask`;
 - `ple_engram_v1`: per-request L2-resident NF4 PLE row overrides;
-- `lora_v1` (dense residual targets): per-layer `attn_in_out` and `mlp_in_out` low-rank residual
-  adapters (rank `1..256`, `BF16`/`F32` `lora_A`/`lora_B`, optional `lora_bias`, `activation`
-  `none`/`relu`/`silu`, and `norm_input`). Per-projection and sparse-expert `lora_v1` targets
-  currently return HTTP 501 `unsupported`.
+- `lora_v1`: per-layer dense residual adapters (`attn_in_out`, `mlp_in_out`), per-projection
+  adapters (`attn_out`, `shared_mlp_down` with optional MPOA `row_norm_scale`), and shared-B
+  sparse-expert MoE down adapters (`routed_mlp_down` with `expert_indices`, `lora_A`,
+  `lora_B_shared`) — rank `1..256`, `BF16`/`F32` weights, optional `lora_bias`, `activation`
+  `none`/`relu`/`silu`, and `norm_input`. Unknown `lora_v1` tensor targets return HTTP 501
+  `unsupported`.
 
 Overlays validate `base_artifact_id` against the active `.ninfer` v3 artifact (when non-empty), run
 without modifying base weights, compose per request across `subspace_v1`, `lora_v1`, and

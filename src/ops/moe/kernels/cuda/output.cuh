@@ -58,7 +58,7 @@ struct Split3BfloatResult {
         const __nv_bfloat16 zero = __float2bfloat16_rn(0.0F);
         shared[index]            = live ? __float2bfloat16_rn(sh) : zero;
         routed_ones[index]       = live ? __float2bfloat16_rn(r1) : zero;
-        routed_zeros[index]      = live ? __float2bfloat16_rn(r0) : zero;
+        if (routed_zeros) routed_zeros[index] = live ? __float2bfloat16_rn(r0) : zero;
     }
 };
 

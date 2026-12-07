@@ -95,7 +95,7 @@ private:
 void project_head(const Tensor& sample, const LinearParameters&, Tensor& logits, MemoryArena&,
                   CudaExecutionView);
 
-// Exact 3-pass split MoE for subspace_v1 overlays:
+// Exact 3-pass split MoE for subspace_v1 overlays (with optional Phase 3b lora_v1 composition):
 //   Pass A: SharedMlp (w_shared_mlp + optional shared_mlp_row_norm_scale)
 //   Pass B: MaskOnes routed experts (w_routed_mlp)
 //   Pass C: MaskZeros routed experts (w_routed_mlp for unmasked rows; raw pass-through for masked)
@@ -104,6 +104,7 @@ void execute_subspace_moe_step(const Parameters& parameters, std::uint32_t layer
                                bool is_packed_prefill, const std::int32_t* token_to_row,
                                const ops::SubspaceOverlayDeviceSlot* subspace_slots,
                                const Tensor& overlay_expert_masks, MemoryArena& workspace,
-                               CudaExecutionView cuda, Tensor* selected_ids = nullptr);
+                               CudaExecutionView cuda, Tensor* selected_ids = nullptr,
+                               const ops::MoeLoraOverlayHook* lora_hook = nullptr);
 
 } // namespace ninfer::models::qwen4_exp::execution

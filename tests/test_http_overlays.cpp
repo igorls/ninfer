@@ -475,7 +475,107 @@ int test_overlay_signature_and_parser() {
             ++failures;
         }
 
-        // Legacy per-projection lora_v1 (e.g. attn_out.row_norm_scale) must still return 501 Unsupported.
+        // Phase 3b per-projection & sparse-expert MoE lora_v1 round-trip
+        // (H=8, attn_in=16, shared/routed inter=4, E=4, E_sel=2, r=2).
+        std::vector<std::uint8_t> p3b_blob;
+        const auto append_p3b = [&](const void* ptr,
+                                    std::size_t bytes) -> std::pair<std::size_t, std::size_t> {
+            const std::size_t off = p3b_blob.size();
+            p3b_blob.resize(off + bytes);
+            std::memcpy(p3b_blob.data() + off, ptr, bytes);
+            return {off, off + bytes};
+        };
+        std::vector<std::uint16_t> ao_a(2 * 16), ao_b(8 * 2);
+        std::vector<float> ao_norm(8, 1.02F);
+        std::vector<std::uint16_t> sh_a(2 * 4), sh_b(8 * 2);
+        std::vector<float> sh_norm(8, 0.98F);
+        std::vector<std::uint32_t> rt_idx = {1U, 3U};
+        std::vector<std::uint16_t> rt_a(2 * 2 * 4), rt_b(8 * 2);
+        for (std::size_t i = 0; i < ao_a.size(); ++i) ao_a[i] = f32_to_bf16_u16(0.5F);
+        for (int i = 0; i < 8; ++i) {
+            ao_b[i * 2 + 0] = f32_to_bf16_u16(static_cast<float>(i + 1));
+            ao_b[i * 2 + 1] = f32_to_bf16_u16(static_cast<float>(50 + i));
+            sh_b[i * 2 + 0] = f32_to_bf16_u16(static_cast<float>(10 + i));
+            sh_b[i * 2 + 1] = f32_to_bf16_u16(static_cast<float>(60 + i));
+            rt_b[i * 2 + 0] = f32_to_bf16_u16(static_cast<float>(20 + i));
+            rt_b[i * 2 + 1] = f32_to_bf16_u16(static_cast<float>(70 + i));
+        }
+        for (std::size_t i = 0; i < sh_a.size(); ++i) sh_a[i] = f32_to_bf16_u16(0.25F);
+        for (std::size_t i = 0; i < rt_a.size(); ++i) rt_a[i] = f32_to_bf16_u16(0.125F * float(i % 4 + 1));
+        const auto [aoa0, aoa1] = append_p3b(ao_a.data(), ao_a.size() * 2);
+        const auto [aob0, aob1] = append_p3b(ao_b.data(), ao_b.size() * 2);
+        const auto [aon0, aon1] = append_p3b(ao_norm.data(), ao_norm.size() * 4);
+        const auto [sha0, sha1] = append_p3b(sh_a.data(), sh_a.size() * 2);
+        const auto [shb0, shb1] = append_p3b(sh_b.data(), sh_b.size() * 2);
+        const auto [shn0, shn1] = append_p3b(sh_norm.data(), sh_norm.size() * 4);
+        const auto [rti0, rti1] = append_p3b(rt_idx.data(), rt_idx.size() * 4);
+        const auto [rta0, rta1] = append_p3b(rt_a.data(), rt_a.size() * 2);
+        const auto [rtb0, rtb1] = append_p3b(rt_b.data(), rt_b.size() * 2);
+        nlohmann::json p3b_hdr  = {
+            {"__metadata__",
+             {{"format", "ninfer_overlay_v1"},
+              {"kind", "lora_v1"},
+              {"name", "test-lora-p3b"},
+              {"architecture", "qwen4_moe"},
+              {"base_artifact_id", "0123456789abcdef0123456789abcdef"},
+              {"default_scale", "1.0"},
+              {"spec_json", R"({"dtype":"bf16","moe_layout":"shared_b_sparse_experts"})"}}},
+            {"layers.0.attn_out.lora_A",
+             {{"dtype", "BF16"}, {"shape", {2, 16}}, {"data_offsets", {aoa0, aoa1}}}},
+            {"layers.0.attn_out.lora_B",
+             {{"dtype", "BF16"}, {"shape", {8, 2}}, {"data_offsets", {aob0, aob1}}}},
+            {"layers.0.attn_out.row_norm_scale",
+             {{"dtype", "F32"}, {"shape", {8}}, {"data_offsets", {aon0, aon1}}}},
+            {"layers.0.shared_mlp_down.lora_A",
+             {{"dtype", "BF16"}, {"shape", {2, 4}}, {"data_offsets", {sha0, sha1}}}},
+            {"layers.0.shared_mlp_down.lora_B",
+             {{"dtype", "BF16"}, {"shape", {8, 2}}, {"data_offsets", {shb0, shb1}}}},
+            {"layers.0.shared_mlp_down.row_norm_scale",
+             {{"dtype", "F32"}, {"shape", {8}}, {"data_offsets", {shn0, shn1}}}},
+            {"layers.0.routed_mlp_down.expert_indices",
+             {{"dtype", "U32"}, {"shape", {2}}, {"data_offsets", {rti0, rti1}}}},
+            {"layers.0.routed_mlp_down.lora_A",
+             {{"dtype", "BF16"}, {"shape", {2, 2, 4}}, {"data_offsets", {rta0, rta1}}}},
+            {"layers.0.routed_mlp_down.lora_B_shared",
+             {{"dtype", "BF16"}, {"shape", {8, 2}}, {"data_offsets", {rtb0, rtb1}}}},
+        };
+        write_st(lora_path, p3b_hdr, p3b_blob);
+        const auto p3b = parse_overlay_file(lora_path.string(), 8, 2, 4,
+                                            "0123456789abcdef0123456789abcdef");
+        if (p3b.kind != ninfer::OverlayKind::LoraV1 || p3b.lora_layers.size() != 1 ||
+            !p3b.has_row_norm_scales || !p3b.has_routed_expert_mask ||
+            !p3b.lora_layers[0].attn_out || p3b.lora_layers[0].attn_out->in_dim != 16 ||
+            p3b.lora_layers[0].attn_out->b_cols[1 * 8 + 3] != 53.0F ||
+            p3b.lora_layers[0].attn_out->row_norm_scale.size() != 8 ||
+            !p3b.lora_layers[0].shared_mlp_down ||
+            p3b.lora_layers[0].shared_mlp_down->in_dim != 4 ||
+            !p3b.lora_layers[0].routed_mlp_down ||
+            p3b.lora_layers[0].routed_mlp_down->num_selected != 2 ||
+            p3b.lora_layers[0].routed_mlp_down->expert_to_slot !=
+                std::vector<std::int16_t>{-1, 0, -1, 1} ||
+            p3b.lora_layers[0].routed_mlp_down->b_shared_cols[1 * 8 + 4] != 74.0F) {
+            std::cerr << "FAIL: synthetic Phase 3b lora_v1 parse/LUT/transpose mismatch\n";
+            ++failures;
+        }
+
+        // Duplicate or out-of-range expert_indices must throw InvalidArgument.
+        std::vector<std::uint32_t> bad_idx = {1U, 1U};
+        std::vector<std::uint8_t> bad_p3b  = p3b_blob;
+        std::memcpy(bad_p3b.data() + rti0, bad_idx.data(), bad_idx.size() * 4);
+        write_st(lora_path, p3b_hdr, bad_p3b);
+        bool rejected_dup_expert = false;
+        try {
+            (void)parse_overlay_file(lora_path.string(), 8, 2, 4,
+                                     "0123456789abcdef0123456789abcdef");
+        } catch (const ninfer::OverlayError& ex) {
+            rejected_dup_expert = (ex.kind() == ninfer::OverlayErrorKind::InvalidArgument);
+        }
+        if (!rejected_dup_expert) {
+            std::cerr << "FAIL: duplicate routed expert_indices should throw InvalidArgument\n";
+            ++failures;
+        }
+
+        // Truly unsupported lora_v1 targets (e.g. qkv_proj) must still return 501 Unsupported.
         std::vector<float> dummy_row(8, 1.0F);
         std::vector<std::uint8_t> legacy_blob(8 * 4);
         std::memcpy(legacy_blob.data(), dummy_row.data(), legacy_blob.size());
@@ -485,8 +585,8 @@ int test_overlay_signature_and_parser() {
               {"kind", "lora_v1"},
               {"architecture", "qwen4_moe"},
               {"base_artifact_id", "0123456789abcdef0123456789abcdef"}}},
-            {"layers.0.attn_out.row_norm_scale",
-             {{"dtype", "F32"}, {"shape", {8}}, {"data_offsets", {0, 32}}}},
+            {"layers.0.qkv_proj.lora_A",
+             {{"dtype", "F32"}, {"shape", {1, 8}}, {"data_offsets", {0, 32}}}},
         };
         write_st(lora_path, legacy_hdr, legacy_blob);
         bool rejected_unsupported = false;
@@ -497,7 +597,7 @@ int test_overlay_signature_and_parser() {
             rejected_unsupported = (ex.kind() == ninfer::OverlayErrorKind::Unsupported);
         }
         if (!rejected_unsupported) {
-            std::cerr << "FAIL: legacy per-projection lora_v1 should throw Unsupported\n";
+            std::cerr << "FAIL: unknown lora_v1 target should throw Unsupported\n";
             ++failures;
         }
 

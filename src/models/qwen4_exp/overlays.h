@@ -40,21 +40,41 @@ struct ParsedPleEngramData {
 };
 
 struct ParsedLoraTarget {
+    std::uint32_t in_dim           = 0;
+    std::uint32_t out_dim          = 0;
     std::uint32_t rank             = 0;
     ops::LoraActivation activation = ops::LoraActivation::None;
     bool norm_input                = false;
-    // Row-major A[k * hidden + i] (FP32 [rank, hidden]).
+    // Row-major A[k * in_dim + j] (FP32 [rank, in_dim]).
     std::vector<float> a_rows;
-    // Column-major B_col[k * hidden + i] (FP32 [rank, hidden], transposed from [hidden, rank]).
+    // Column-major B_col[k * out_dim + i] (FP32 [rank, out_dim], transposed from [out_dim, rank]).
     std::vector<float> b_cols;
     // Optional FP32 [rank] bias.
     std::vector<float> bias;
+    // Optional FP32 [out_dim] MPOA row_norm_scale.
+    std::vector<float> row_norm_scale;
+};
+
+struct ParsedLoraRoutedMoe {
+    std::uint32_t in_dim       = 0;
+    std::uint32_t out_dim      = 0;
+    std::uint32_t rank         = 0;
+    std::uint32_t num_selected = 0;
+    // Dense LUT [num_experts] mapping global expert id -> slot [0, num_selected) or -1.
+    std::vector<std::int16_t> expert_to_slot;
+    // Packed row-major A_experts[(slot * rank + k) * in_dim + j] (FP32 [num_selected, rank, in_dim]).
+    std::vector<float> a_experts;
+    // Column-major B_shared_col[k * out_dim + i] (FP32 [rank, out_dim]).
+    std::vector<float> b_shared_cols;
 };
 
 struct ParsedLoraLayer {
     std::uint32_t layer = 0;
     std::optional<ParsedLoraTarget> attn_in_out;
     std::optional<ParsedLoraTarget> mlp_in_out;
+    std::optional<ParsedLoraTarget> attn_out;
+    std::optional<ParsedLoraTarget> shared_mlp_down;
+    std::optional<ParsedLoraRoutedMoe> routed_mlp_down;
 };
 
 struct ParsedOverlayFile {
@@ -143,16 +163,22 @@ struct SubspaceLayerPlan {
 struct LoraLayerPlan {
     std::uint32_t num_layers = 0;
     bool any_loaded          = false;
-    std::array<bool, ops::kMaxSubspaceLayers> has_attn{};
-    std::array<bool, ops::kMaxSubspaceLayers> has_mlp{};
+    std::array<bool, ops::kMaxSubspaceLayers> has_attn_in_out{};
+    std::array<bool, ops::kMaxSubspaceLayers> has_mlp_in_out{};
+    std::array<bool, ops::kMaxSubspaceLayers> has_attn_out{};
+    std::array<bool, ops::kMaxSubspaceLayers> has_moe_down{};
+    std::array<bool, ops::kMaxSubspaceLayers> has_shared_row_norm{};
 
     [[nodiscard]] bool covers(const LoraLayerPlan& required) const noexcept {
         if (!required.any_loaded) return true;
         if (!any_loaded || num_layers != required.num_layers) return false;
         const std::uint32_t limit = std::min(num_layers, ops::kMaxSubspaceLayers);
         for (std::uint32_t l = 0; l < limit; ++l) {
-            if (required.has_attn[l] && !has_attn[l]) return false;
-            if (required.has_mlp[l] && !has_mlp[l]) return false;
+            if (required.has_attn_in_out[l] && !has_attn_in_out[l]) return false;
+            if (required.has_mlp_in_out[l] && !has_mlp_in_out[l]) return false;
+            if (required.has_attn_out[l] && !has_attn_out[l]) return false;
+            if (required.has_moe_down[l] && !has_moe_down[l]) return false;
+            if (required.has_shared_row_norm[l] && !has_shared_row_norm[l]) return false;
         }
         return true;
     }

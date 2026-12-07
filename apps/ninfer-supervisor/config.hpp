@@ -230,22 +230,48 @@ inline OverlayFileEntry inspect_overlay_file(const std::filesystem::path& path,
                     out.row_count = it.value().at("shape")[0].get<std::uint32_t>();
                 }
             } else if (out.kind == "lora_v1") {
-                if (key.ends_with(".attn_in_out.lora_A") || key.ends_with(".mlp_in_out.lora_A")) {
-                    lora_has_supported_target = true;
-                    const auto dot            = key.find('.', 7);
+                const auto record_layer = [&]() {
+                    const auto dot = key.find('.', 7);
                     if (key.starts_with("layers.") && dot != std::string::npos) {
                         lora_layers.insert(key.substr(0, dot));
                     }
+                };
+                if (key.ends_with(".attn_in_out.lora_A") || key.ends_with(".mlp_in_out.lora_A") ||
+                    key.ends_with(".attn_out.lora_A") || key.ends_with(".shared_mlp_down.lora_A")) {
+                    lora_has_supported_target = true;
+                    record_layer();
                     if (it.value().contains("shape") && it.value().at("shape").is_array() &&
                         it.value().at("shape").size() == 2) {
                         const auto rank = it.value().at("shape")[0].get<std::uint32_t>();
                         if (rank > out.max_rank) out.max_rank = rank;
                     }
+                } else if (key.ends_with(".routed_mlp_down.lora_A")) {
+                    lora_has_supported_target  = true;
+                    out.has_routed_expert_mask = true;
+                    record_layer();
+                    if (it.value().contains("shape") && it.value().at("shape").is_array() &&
+                        it.value().at("shape").size() == 3) {
+                        const auto rank = it.value().at("shape")[1].get<std::uint32_t>();
+                        if (rank > out.max_rank) out.max_rank = rank;
+                    }
+                } else if (key.ends_with(".attn_out.row_norm_scale") ||
+                           key.ends_with(".shared_mlp_down.row_norm_scale")) {
+                    lora_has_supported_target = true;
+                    out.has_row_norm_scales   = true;
                 } else if (key.ends_with(".attn_in_out.lora_B") ||
                            key.ends_with(".attn_in_out.lora_bias") ||
                            key.ends_with(".mlp_in_out.lora_B") ||
-                           key.ends_with(".mlp_in_out.lora_bias")) {
+                           key.ends_with(".mlp_in_out.lora_bias") ||
+                           key.ends_with(".attn_out.lora_B") ||
+                           key.ends_with(".attn_out.lora_bias") ||
+                           key.ends_with(".shared_mlp_down.lora_B") ||
+                           key.ends_with(".shared_mlp_down.lora_bias") ||
+                           key.ends_with(".routed_mlp_down.lora_B_shared") ||
+                           key.ends_with(".routed_mlp_down.expert_indices")) {
                     lora_has_supported_target = true;
+                    if (key.ends_with(".routed_mlp_down.expert_indices")) {
+                        out.has_routed_expert_mask = true;
+                    }
                 } else {
                     lora_has_unsupported_target = true;
                 }
@@ -258,10 +284,10 @@ inline OverlayFileEntry inspect_overlay_file(const std::filesystem::path& path,
             for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             return s;
         };
-        const bool lora_phase3a_ok =
+        const bool lora_supported =
             (out.kind == "lora_v1") && lora_has_supported_target && !lora_has_unsupported_target;
         out.supported =
-            (out.kind == "subspace_v1" || out.kind == "ple_engram_v1" || lora_phase3a_ok);
+            (out.kind == "subspace_v1" || out.kind == "ple_engram_v1" || lora_supported);
         if (!active_artifact_id.empty() && !out.base_artifact_id.empty() &&
             lower(out.base_artifact_id) != lower(active_artifact_id)) {
             out.compatible = false;
@@ -269,8 +295,7 @@ inline OverlayFileEntry inspect_overlay_file(const std::filesystem::path& path,
         } else if (!out.supported) {
             out.compatible = true;
             out.reason     = out.kind == "lora_v1"
-                                 ? "lora_v1 per-projection/expert targets are not supported "
-                                   "(Phase 3a supports attn_in_out / mlp_in_out)"
+                                 ? "lora_v1 overlay uses unsupported tensor targets"
                                  : "unsupported overlay kind '" + out.kind + "'";
         } else {
             out.compatible = true;

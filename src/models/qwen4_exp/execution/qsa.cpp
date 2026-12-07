@@ -20,11 +20,13 @@ void extract(const ops::QsaTailStateView& before, ops::QsaTailStateView after,
 QsaRun::QsaRun(const Tensor& input, const QsaConfig& c, const QsaParameters& p, BatchView batch,
                ops::QsaTailStateView before, std::optional<ops::QsaTailStateView> after,
                ops::QsaCacheView cache, ops::QsaRawRecordWriteView records, Tensor output,
-               MemoryArena& arena, CudaExecutionView cuda, const PackedPrefillState* packed)
+               MemoryArena& arena, CudaExecutionView cuda, const PackedPrefillState* packed,
+               LoraAttnOutHook lora_attn_out)
     : input_(input), output_(output), config_(c), parameters_(p), batch_(batch), before_(before),
       after_(after), cache_(cache), records_(records), arena_(arena), cuda_(cuda), packed_(packed),
-      scope_(arena.scope()), buffers_(workspace::qsa(arena, c, batch.tokens * batch.batch,
-                                                     !packed && !records.raw_keys.data)) {}
+      lora_attn_out_(lora_attn_out), scope_(arena.scope()),
+      buffers_(workspace::qsa(arena, c, batch.tokens * batch.batch,
+                              !packed && !records.raw_keys.data)) {}
 
 void QsaRun::prepare() {
     const auto d = dimension(config_.head_dim), qh = dimension(config_.query_heads),
@@ -155,9 +157,15 @@ void QsaReadout::execute(ops::ContextBucket bucket, MemoryArena& arena,
 }
 
 void QsaRun::finish() {
-    ops::linear(
-        buffers_.output.view({dimension(config_.query_width()), batch_.tokens * batch_.batch}),
-        parameters_.output.weight, output_, parameters_.output.policy, arena_, cuda_);
+    const auto qsa_in =
+        buffers_.output.view({dimension(config_.query_width()), batch_.tokens * batch_.batch});
+    ops::linear(qsa_in, parameters_.output.weight, output_, parameters_.output.policy, arena_,
+                cuda_);
+    if (lora_attn_out_.device_slots && lora_attn_out_.row_bindings) {
+        ops::lora_residual_add(qsa_in, output_, ops::LoraTarget::AttnOut, lora_attn_out_.layer,
+                               lora_attn_out_.device_slots, lora_attn_out_.row_bindings,
+                               lora_attn_out_.tokens_per_row, lora_attn_out_.token_to_row, cuda_);
+    }
     if (after_ && !packed_) extract(before_, *after_, records_, batch_, cuda_);
 }
 

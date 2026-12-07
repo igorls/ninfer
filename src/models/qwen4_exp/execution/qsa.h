@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen4_exp/execution/batch.h"
+#include "models/qwen4_exp/execution/gdn.h"
 #include "models/qwen4_exp/execution/parameters.h"
 #include "models/qwen4_exp/execution/workspace.h"
 
@@ -35,7 +36,8 @@ public:
     QsaRun(const Tensor&, const QsaConfig&, const QsaParameters&, BatchView,
            ops::QsaTailStateView before, std::optional<ops::QsaTailStateView> after,
            ops::QsaCacheView, ops::QsaRawRecordWriteView, Tensor output, MemoryArena&,
-           CudaExecutionView, const PackedPrefillState* = nullptr);
+           CudaExecutionView, const PackedPrefillState* = nullptr,
+           LoraAttnOutHook lora_attn_out = {});
     void prepare();
     [[nodiscard]] QsaReadout readout(ops::ContextBucketRange);
     void finish();
@@ -55,6 +57,7 @@ private:
     MemoryArena& arena_;
     CudaExecutionView cuda_;
     const PackedPrefillState* packed_;
+    LoraAttnOutHook lora_attn_out_;
     MemoryArena::Scope scope_;
     workspace::QsaBuffers buffers_;
 };

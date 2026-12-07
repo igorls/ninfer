@@ -102,7 +102,8 @@ void TextRun::stem(std::optional<models::vision::EmbeddingView> visual) {
     tap_tensor(HiddenStateTapPoint::PostLayer, kHiddenStateTapEmbedding, roots_.residual);
     if (execution_.any_subspace_overlay && execution_.subspace_slots && batch_.row_overlays.data &&
         execution_.overlay_expert_masks.data &&
-        (!execution_.subspace_plan.any_loaded || execution_.subspace_plan.any_split3)) {
+        (!execution_.subspace_plan.any_loaded || execution_.subspace_plan.any_split3 ||
+         execution_.any_lora_overlay)) {
         const auto& cfg    = parameters_.profile->config.text;
         const auto* packed = std::get_if<PackedPrefillState>(&update_);
         const std::int32_t num_rows = packed ? packed->ragged.num_seqs() : batch_.batch;
@@ -159,10 +160,25 @@ QsaRun TextRun::local_qsa(std::uint32_t i) {
                            ? std::nullopt
                            : std::optional{execution_.states.main_tail(state.state_index,
                                                                        batch_.destination_offsets)};
+    const auto* packed = std::get_if<PackedPrefillState>(&update_);
+    LoraAttnOutHook lora_attn_out{};
+    const bool layer_lora_attn_out =
+        !execution_.lora_plan.any_loaded ||
+        (i < ops::kMaxSubspaceLayers && execution_.lora_plan.has_attn_out[i]);
+    if (execution_.any_lora_overlay && layer_lora_attn_out && execution_.lora_slots &&
+        batch_.row_overlays.data) {
+        lora_attn_out.device_slots = execution_.lora_slots;
+        lora_attn_out.row_bindings =
+            static_cast<const ops::RowOverlayBinding*>(batch_.row_overlays.data);
+        lora_attn_out.token_to_row =
+            packed ? static_cast<const std::int32_t*>(packed->ragged.token_to_seq.data) : nullptr;
+        lora_attn_out.tokens_per_row = packed ? 1 : batch_.tokens;
+        lora_attn_out.layer          = i;
+    }
     return QsaRun(roots_.input, parameters_.profile->local.qsa, std::get<QsaParameters>(p.mixer),
                   batch_, execution_.states.main_tail(state.state_index, batch_.source_offsets),
                   after, execution_.cache.layer(state.state_index), records, roots_.output, arena,
-                  cuda_, std::get_if<PackedPrefillState>(&update_));
+                  cuda_, packed, lora_attn_out);
 }
 
 void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
@@ -180,9 +196,26 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
                                                      cuda_);
     }
     if (const auto* g = std::get_if<GdnParameters>(&p.mixer)) {
+        const auto* packed = std::get_if<PackedPrefillState>(&update_);
+        LoraAttnOutHook lora_attn_out{};
+        const bool layer_lora_attn_out =
+            !execution_.lora_plan.any_loaded ||
+            (i < ops::kMaxSubspaceLayers && execution_.lora_plan.has_attn_out[i]);
+        const bool use_lora_attn_out = execution_.any_lora_overlay && layer_lora_attn_out &&
+                                       execution_.lora_slots && batch_.row_overlays.data;
+        if (use_lora_attn_out) {
+            lora_attn_out.device_slots = execution_.lora_slots;
+            lora_attn_out.row_bindings =
+                static_cast<const ops::RowOverlayBinding*>(batch_.row_overlays.data);
+            lora_attn_out.token_to_row =
+                packed ? static_cast<const std::int32_t*>(packed->ragged.token_to_seq.data)
+                       : nullptr;
+            lora_attn_out.tokens_per_row = packed ? 1 : batch_.tokens;
+            lora_attn_out.layer          = i;
+        }
         gdn(roots_.input, parameters_.profile->local.gdn, *g, batch_, execution_.states.gdn(),
             state.state_index, update_, config.norm_epsilon, roots_.output, execution_.workspace,
-            cuda_);
+            cuda_, use_lora_attn_out ? &lora_attn_out : nullptr);
     } else {
         local_qsa(i).execute(submit);
     }
@@ -206,7 +239,7 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
     }
     const bool layer_lora_attn =
         !execution_.lora_plan.any_loaded ||
-        (i < ops::kMaxSubspaceLayers && execution_.lora_plan.has_attn[i]);
+        (i < ops::kMaxSubspaceLayers && execution_.lora_plan.has_attn_in_out[i]);
     if (execution_.any_lora_overlay && layer_lora_attn && execution_.lora_slots &&
         batch_.row_overlays.data) {
         const auto* row_bindings =
@@ -230,35 +263,86 @@ void TextRun::resident_moe(std::uint32_t i) {
     auto selected = execution_.route_trace
         ? execution_.route_trace->slice(i, batch_.tokens * batch_.batch) : Tensor{};
     const auto* packed = std::get_if<PackedPrefillState>(&update_);
+    const std::int32_t* token_to_row =
+        packed ? static_cast<const std::int32_t*>(packed->ragged.token_to_seq.data) : nullptr;
+    const std::int32_t tokens_per_row = packed ? 1 : batch_.tokens;
     const auto moe_mode =
         (execution_.subspace_plan.any_loaded && i < ops::kMaxSubspaceLayers)
             ? execution_.subspace_plan.moe_mode[i]
             : SubspaceLayerMoEMode::Split3;
-    if (execution_.any_subspace_overlay && moe_mode != SubspaceLayerMoEMode::Untouched &&
-        execution_.subspace_slots && batch_.row_overlays.data &&
-        p.subset.kind == ops::ExpertSubsetKind::All) {
-        const std::int32_t* token_to_row =
-            packed ? static_cast<const std::int32_t*>(packed->ragged.token_to_seq.data) : nullptr;
-        if (moe_mode == SubspaceLayerMoEMode::FusedOnePass) {
-            moe::execute(roots_.input, p, p.resident, ops::MoeEpilogue::Write, roots_.output,
-                         {packed ? Tensor{} : batch_.valid_columns, batch_.tokens},
-                         execution_.workspace, cuda_, {},
-                         execution_.route_trace ? &selected : nullptr);
+    const bool need_subspace = execution_.any_subspace_overlay &&
+                               moe_mode != SubspaceLayerMoEMode::Untouched &&
+                               execution_.subspace_slots && batch_.row_overlays.data &&
+                               p.subset.kind == ops::ExpertSubsetKind::All;
+    const bool layer_lora_moe =
+        !execution_.lora_plan.any_loaded ||
+        (i < ops::kMaxSubspaceLayers && execution_.lora_plan.has_moe_down[i]);
+    const bool layer_lora_shared_norm =
+        !execution_.lora_plan.any_loaded ||
+        (i < ops::kMaxSubspaceLayers && execution_.lora_plan.has_shared_row_norm[i]);
+    const bool need_lora_moe = execution_.any_lora_overlay && layer_lora_moe &&
+                               execution_.lora_slots && batch_.row_overlays.data &&
+                               p.subset.kind == ops::ExpertSubsetKind::All;
+
+    ops::MoeLoraOverlayHook lora_hook{};
+    if (need_lora_moe) {
+        lora_hook.device_slots   = execution_.lora_slots;
+        lora_hook.row_bindings   = static_cast<const ops::RowOverlayBinding*>(batch_.row_overlays.data);
+        lora_hook.token_to_row   = token_to_row;
+        lora_hook.tokens_per_row = tokens_per_row;
+        lora_hook.layer          = i;
+    }
+
+    if (need_subspace) {
+        if (moe_mode == SubspaceLayerMoEMode::FusedOnePass &&
+            (!need_lora_moe || !layer_lora_shared_norm)) {
+            if (need_lora_moe) {
+                const ops::MoeWeights moe_weights{
+                    p.control, {p.resident, p.activation_calibration}, p.shared};
+                ops::topk_softmax_swiglu_moe_lora_down(
+                    roots_.input, p.profile, moe_weights, roots_.output, lora_hook, Tensor{},
+                    Tensor{}, {packed ? Tensor{} : batch_.valid_columns, batch_.tokens},
+                    execution_.workspace, cuda_, execution_.route_trace ? &selected : nullptr);
+            } else {
+                moe::execute(roots_.input, p, p.resident, ops::MoeEpilogue::Write, roots_.output,
+                             {packed ? Tensor{} : batch_.valid_columns, batch_.tokens},
+                             execution_.workspace, cuda_, {},
+                             execution_.route_trace ? &selected : nullptr);
+            }
             ops::subspace_project(
                 roots_.output, nullptr, ops::SubspaceTarget::RoutedMlp, i,
                 execution_.subspace_slots,
                 static_cast<const ops::RowOverlayBinding*>(batch_.row_overlays.data),
-                packed ? 1 : batch_.tokens, token_to_row, cuda_);
+                tokens_per_row, token_to_row, cuda_);
             return;
         }
         if (execution_.overlay_expert_masks.data) {
             execute_subspace_moe_step(parameters_, i, roots_.input, roots_.output, batch_,
                                       packed != nullptr, token_to_row, execution_.subspace_slots,
                                       execution_.overlay_expert_masks, execution_.workspace, cuda_,
-                                      execution_.route_trace ? &selected : nullptr);
+                                      execution_.route_trace ? &selected : nullptr,
+                                      need_lora_moe ? &lora_hook : nullptr);
             return;
         }
     }
+
+    if (need_lora_moe) {
+        auto scope           = execution_.workspace.scope();
+        const std::int32_t H = roots_.input.ne[0];
+        const std::int32_t M = roots_.input.ne[1];
+        Tensor shared_buf    = layer_lora_shared_norm ? execution_.workspace.alloc(DType::BF16, {H, M})
+                                                      : Tensor{};
+        Tensor routed_buf    = layer_lora_shared_norm ? execution_.workspace.alloc(DType::BF16, {H, M})
+                                                      : Tensor{};
+        const ops::MoeWeights moe_weights{
+            p.control, {p.resident, p.activation_calibration}, p.shared};
+        ops::topk_softmax_swiglu_moe_lora_down(
+            roots_.input, p.profile, moe_weights, roots_.output, lora_hook, shared_buf, routed_buf,
+            {packed ? Tensor{} : batch_.valid_columns, batch_.tokens}, execution_.workspace, cuda_,
+            execution_.route_trace ? &selected : nullptr);
+        return;
+    }
+
     moe::execute(roots_.input, p, p.resident, ops::MoeEpilogue::Write, roots_.output,
                  {packed ? Tensor{} : batch_.valid_columns, batch_.tokens}, execution_.workspace,
                  cuda_, {}, execution_.route_trace ? &selected : nullptr);
@@ -294,7 +378,7 @@ void TextRun::combine(std::uint32_t i) {
     }
     const bool layer_lora_mlp =
         !execution_.lora_plan.any_loaded ||
-        (i < ops::kMaxSubspaceLayers && execution_.lora_plan.has_mlp[i]);
+        (i < ops::kMaxSubspaceLayers && execution_.lora_plan.has_mlp_in_out[i]);
     if (execution_.any_lora_overlay && layer_lora_mlp && execution_.lora_slots &&
         batch_.row_overlays.data) {
         const auto* packed = std::get_if<PackedPrefillState>(&update_);
@@ -402,7 +486,8 @@ void execute_subspace_moe_step(const Parameters& parameters, std::uint32_t layer
                                bool is_packed_prefill, const std::int32_t* token_to_row,
                                const ops::SubspaceOverlayDeviceSlot* subspace_slots,
                                const Tensor& overlay_expert_masks, MemoryArena& workspace,
-                               CudaExecutionView cuda, Tensor* selected_ids) {
+                               CudaExecutionView cuda, Tensor* selected_ids,
+                               const ops::MoeLoraOverlayHook* lora_hook) {
     auto scope           = workspace.scope();
     const auto& p        = parameters.text.layers[layer].moe;
     const std::int32_t H = input.ne[0];
@@ -427,11 +512,15 @@ void execute_subspace_moe_step(const Parameters& parameters, std::uint32_t layer
             p.control, {p.resident, p.activation_calibration}, p.shared};
         ops::topk_softmax_swiglu_moe_split3(input, p.profile, moe_weights, layer_mask,
                                             {shared_buf, ones_buf, zeros_buf}, validity, workspace,
-                                            cuda, selected_ids);
+                                            cuda, selected_ids, lora_hook);
         ops::subspace_project_moe_combine(shared_buf, ones_buf, zeros_buf, output, layer,
                                           subspace_slots, row_bindings, tokens_per_row,
                                           token_to_row, cuda);
         return;
+    }
+    if (lora_hook) {
+        throw std::invalid_argument(
+            "Phase 3b MoE lora_v1 requires the nvfp4_h2048 native backend");
     }
 
     ops::ExpertRoutes routes{

@@ -88,10 +88,16 @@ ops::LoraActivation parse_lora_activation(std::string_view name) {
                            "', expected 'none', 'relu', or 'silu'");
 }
 
-bool is_phase3a_lora_suffix(std::string_view suffix) noexcept {
+bool is_supported_lora_suffix(std::string_view suffix) noexcept {
     return suffix == "attn_in_out.lora_A" || suffix == "attn_in_out.lora_B" ||
            suffix == "attn_in_out.lora_bias" || suffix == "mlp_in_out.lora_A" ||
-           suffix == "mlp_in_out.lora_B" || suffix == "mlp_in_out.lora_bias";
+           suffix == "mlp_in_out.lora_B" || suffix == "mlp_in_out.lora_bias" ||
+           suffix == "attn_out.lora_A" || suffix == "attn_out.lora_B" ||
+           suffix == "attn_out.lora_bias" || suffix == "attn_out.row_norm_scale" ||
+           suffix == "shared_mlp_down.lora_A" || suffix == "shared_mlp_down.lora_B" ||
+           suffix == "shared_mlp_down.lora_bias" || suffix == "shared_mlp_down.row_norm_scale" ||
+           suffix == "routed_mlp_down.expert_indices" || suffix == "routed_mlp_down.lora_A" ||
+           suffix == "routed_mlp_down.lora_B_shared";
 }
 
 std::size_t safetensors_dtype_size(std::string_view dtype) noexcept {
@@ -530,6 +536,17 @@ ParsedOverlayFile parse_overlay_file(const std::string& path, std::uint32_t expe
                 norm_input          = spec.at("norm_input").get<bool>();
                 has_spec_norm_input = true;
             }
+            if (spec.contains("moe_layout") && !spec.at("moe_layout").is_null()) {
+                if (!spec.at("moe_layout").is_string()) {
+                    throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                       "lora_v1 spec_json.moe_layout must be a string");
+                }
+                const auto& layout = spec.at("moe_layout").get_ref<const std::string&>();
+                if (!layout.empty() && layout != "shared_b_sparse_experts") {
+                    throw OverlayError(OverlayErrorKind::Unsupported,
+                                       "unsupported lora_v1 moe_layout '" + layout + "'");
+                }
+            }
         }
         if (!has_spec_activation) {
             const std::string act_meta = meta_str("activation");
@@ -555,15 +572,11 @@ ParsedOverlayFile parse_overlay_file(const std::string& path, std::uint32_t expe
             std::string_view suffix;
             if (!parse_layer_tensor_name(name, layer, suffix)) {
                 throw OverlayError(OverlayErrorKind::Unsupported,
-                                   "lora_v1 overlay contains unsupported tensor '" + name +
-                                       "'; Phase 3a supports dense residual attn_in_out and "
-                                       "mlp_in_out targets");
+                                   "lora_v1 overlay contains unsupported tensor '" + name + "'");
             }
-            if (!is_phase3a_lora_suffix(suffix)) {
+            if (!is_supported_lora_suffix(suffix)) {
                 throw OverlayError(OverlayErrorKind::Unsupported,
-                                   "lora_v1 overlay uses unsupported target '" + name +
-                                       "'; Phase 3a supports dense residual attn_in_out and "
-                                       "mlp_in_out targets");
+                                   "lora_v1 overlay uses unsupported target '" + name + "'");
             }
             if (layer >= expected_num_layers) {
                 throw OverlayError(OverlayErrorKind::InvalidArgument,
@@ -580,14 +593,19 @@ ParsedOverlayFile parse_overlay_file(const std::string& path, std::uint32_t expe
 
         const auto parse_target = [&](std::uint32_t layer,
                                       const std::map<std::string, const TensorSlice*>& entries,
-                                      std::string_view prefix) -> std::optional<ParsedLoraTarget> {
+                                      std::string_view prefix, bool require_hidden_in,
+                                      std::uint32_t in_align,
+                                      bool allow_row_norm) -> std::optional<ParsedLoraTarget> {
             const std::string k_a    = std::string(prefix) + ".lora_A";
             const std::string k_b    = std::string(prefix) + ".lora_B";
             const std::string k_bias = std::string(prefix) + ".lora_bias";
+            const std::string k_norm = std::string(prefix) + ".row_norm_scale";
             const auto a_it          = entries.find(k_a);
             const auto b_it          = entries.find(k_b);
             const auto bias_it       = entries.find(k_bias);
-            if (a_it == entries.end() && b_it == entries.end() && bias_it == entries.end()) {
+            const auto norm_it       = entries.find(k_norm);
+            if (a_it == entries.end() && b_it == entries.end() && bias_it == entries.end() &&
+                norm_it == entries.end()) {
                 return std::nullopt;
             }
             if (a_it == entries.end() || b_it == entries.end()) {
@@ -595,27 +613,45 @@ ParsedOverlayFile parse_overlay_file(const std::string& path, std::uint32_t expe
                                    "layers." + std::to_string(layer) + "." + std::string(prefix) +
                                        " requires both lora_A and lora_B");
             }
+            if (norm_it != entries.end() && !allow_row_norm) {
+                throw OverlayError(OverlayErrorKind::Unsupported,
+                                   "layers." + std::to_string(layer) + "." + k_norm +
+                                       " is not supported on this target");
+            }
             const auto& a_slice = *a_it->second;
             const auto& b_slice = *b_it->second;
             if ((a_slice.dtype != "BF16" && a_slice.dtype != "F32") || a_slice.shape.size() != 2) {
                 throw OverlayError(OverlayErrorKind::InvalidArgument,
                                    "layers." + std::to_string(layer) + "." + k_a +
-                                       " must be BF16 or F32 [r, H]");
+                                       " must be BF16 or F32 [r, in_dim]");
             }
             if ((b_slice.dtype != "BF16" && b_slice.dtype != "F32") || b_slice.shape.size() != 2) {
                 throw OverlayError(OverlayErrorKind::InvalidArgument,
                                    "layers." + std::to_string(layer) + "." + k_b +
                                        " must be BF16 or F32 [H, r]");
             }
-            const std::uint64_t r   = a_slice.shape[0];
-            const std::uint64_t h_a = a_slice.shape[1];
-            const std::uint64_t h_b = b_slice.shape[0];
-            const std::uint64_t r_b = b_slice.shape[1];
-            if (h_a != expected_hidden_size || h_b != expected_hidden_size) {
+            const std::uint64_t r     = a_slice.shape[0];
+            const std::uint64_t in_d  = a_slice.shape[1];
+            const std::uint64_t out_d = b_slice.shape[0];
+            const std::uint64_t r_b   = b_slice.shape[1];
+            if (out_d != expected_hidden_size) {
                 throw OverlayError(OverlayErrorKind::InvalidArgument,
                                    "layers." + std::to_string(layer) + "." + std::string(prefix) +
-                                       " hidden_size mismatch (expected " +
+                                       " out_dim mismatch (expected " +
                                        std::to_string(expected_hidden_size) + ")");
+            }
+            if (require_hidden_in) {
+                if (in_d != expected_hidden_size) {
+                    throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                       "layers." + std::to_string(layer) + "." +
+                                           std::string(prefix) + " in_dim mismatch (expected " +
+                                           std::to_string(expected_hidden_size) + ")");
+                }
+            } else if (in_d == 0 || in_d > 65536ULL || (in_d % in_align) != 0) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "layers." + std::to_string(layer) + "." + std::string(prefix) +
+                                       " in_dim " + std::to_string(in_d) +
+                                       " is invalid or unaligned");
             }
             if (r == 0 || r > ops::kMaxLoraRank || r != r_b) {
                 throw OverlayError(OverlayErrorKind::InvalidArgument,
@@ -625,11 +661,13 @@ ParsedOverlayFile parse_overlay_file(const std::string& path, std::uint32_t expe
             }
 
             ParsedLoraTarget parsed_target;
+            parsed_target.in_dim     = static_cast<std::uint32_t>(in_d);
+            parsed_target.out_dim    = static_cast<std::uint32_t>(out_d);
             parsed_target.rank       = static_cast<std::uint32_t>(r);
             parsed_target.activation = activation;
             parsed_target.norm_input = norm_input;
-            parsed_target.a_rows.resize(static_cast<std::size_t>(r * expected_hidden_size));
-            parsed_target.b_cols.resize(static_cast<std::size_t>(r * expected_hidden_size));
+            parsed_target.a_rows.resize(static_cast<std::size_t>(r * in_d));
+            parsed_target.b_cols.resize(static_cast<std::size_t>(r * out_d));
 
             for (std::size_t idx = 0; idx < parsed_target.a_rows.size(); ++idx) {
                 const float v = read_float_elem(a_slice, idx);
@@ -640,8 +678,8 @@ ParsedOverlayFile parse_overlay_file(const std::string& path, std::uint32_t expe
                 }
                 parsed_target.a_rows[idx] = v;
             }
-            // Transpose lora_B from row-major [H, r] to column-major [r, H] for coalesced loads.
-            for (std::uint64_t i = 0; i < h_b; ++i) {
+            // Transpose lora_B from row-major [out_dim, r] to column-major [r, out_dim].
+            for (std::uint64_t i = 0; i < out_d; ++i) {
                 for (std::uint64_t k = 0; k < r; ++k) {
                     const float v = read_float_elem(b_slice, static_cast<std::size_t>(i * r + k));
                     if (!std::isfinite(v)) {
@@ -649,7 +687,7 @@ ParsedOverlayFile parse_overlay_file(const std::string& path, std::uint32_t expe
                                            "layers." + std::to_string(layer) + "." + k_b +
                                                " contains non-finite value");
                     }
-                    parsed_target.b_cols[static_cast<std::size_t>(k * h_b + i)] = v;
+                    parsed_target.b_cols[static_cast<std::size_t>(k * out_d + i)] = v;
                 }
             }
 
@@ -672,19 +710,153 @@ ParsedOverlayFile parse_overlay_file(const std::string& path, std::uint32_t expe
                     parsed_target.bias[k] = v;
                 }
             }
+            if (norm_it != entries.end()) {
+                const auto& norm_slice = *norm_it->second;
+                if (norm_slice.shape.size() != 1 || norm_slice.shape[0] != out_d) {
+                    throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                       "layers." + std::to_string(layer) + "." + k_norm +
+                                           " must have shape [hidden_size]");
+                }
+                read_f32_vector(norm_slice, "layers." + std::to_string(layer) + "." + k_norm,
+                                static_cast<std::size_t>(out_d), parsed_target.row_norm_scale);
+                out.has_row_norm_scales = true;
+            }
             return parsed_target;
+        };
+
+        const auto parse_routed =
+            [&](std::uint32_t layer,
+                const std::map<std::string, const TensorSlice*>& entries)
+            -> std::optional<ParsedLoraRoutedMoe> {
+            const auto idx_it = entries.find("routed_mlp_down.expert_indices");
+            const auto a_it   = entries.find("routed_mlp_down.lora_A");
+            const auto b_it   = entries.find("routed_mlp_down.lora_B_shared");
+            if (idx_it == entries.end() && a_it == entries.end() && b_it == entries.end()) {
+                return std::nullopt;
+            }
+            if (idx_it == entries.end() || a_it == entries.end() || b_it == entries.end()) {
+                throw OverlayError(
+                    OverlayErrorKind::InvalidArgument,
+                    "layers." + std::to_string(layer) +
+                        ".routed_mlp_down requires expert_indices, lora_A, and lora_B_shared");
+            }
+            if (expected_num_experts == 0 || expected_num_experts > 32767U) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "routed_mlp_down requires valid expert count");
+            }
+            const auto& idx_slice = *idx_it->second;
+            const auto& a_slice   = *a_it->second;
+            const auto& b_slice   = *b_it->second;
+            if (idx_slice.dtype != "U32" || idx_slice.shape.size() != 1) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "layers." + std::to_string(layer) +
+                                       ".routed_mlp_down.expert_indices must be U32 [E_sel]");
+            }
+            const std::uint64_t e_sel = idx_slice.shape[0];
+            if (e_sel == 0 || e_sel > expected_num_experts) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "layers." + std::to_string(layer) +
+                                       ".routed_mlp_down.expert_indices count out of range");
+            }
+            if ((a_slice.dtype != "BF16" && a_slice.dtype != "F32") || a_slice.shape.size() != 3) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "layers." + std::to_string(layer) +
+                                       ".routed_mlp_down.lora_A must be BF16 or F32 [E_sel, r, I]");
+            }
+            if ((b_slice.dtype != "BF16" && b_slice.dtype != "F32") || b_slice.shape.size() != 2) {
+                throw OverlayError(
+                    OverlayErrorKind::InvalidArgument,
+                    "layers." + std::to_string(layer) +
+                        ".routed_mlp_down.lora_B_shared must be BF16 or F32 [H, r]");
+            }
+            const std::uint64_t a_e   = a_slice.shape[0];
+            const std::uint64_t r     = a_slice.shape[1];
+            const std::uint64_t in_d  = a_slice.shape[2];
+            const std::uint64_t out_d = b_slice.shape[0];
+            const std::uint64_t r_b   = b_slice.shape[1];
+            if (a_e != e_sel || out_d != expected_hidden_size || r == 0 || r > ops::kMaxLoraRank ||
+                r != r_b || in_d == 0 || in_d > 65536ULL || (in_d % 2) != 0) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "layers." + std::to_string(layer) +
+                                       ".routed_mlp_down shape or rank mismatch");
+            }
+
+            ParsedLoraRoutedMoe parsed;
+            parsed.in_dim       = static_cast<std::uint32_t>(in_d);
+            parsed.out_dim      = static_cast<std::uint32_t>(out_d);
+            parsed.rank         = static_cast<std::uint32_t>(r);
+            parsed.num_selected = static_cast<std::uint32_t>(e_sel);
+            parsed.expert_to_slot.assign(expected_num_experts, static_cast<std::int16_t>(-1));
+            for (std::uint64_t slot = 0; slot < e_sel; ++slot) {
+                const std::uint32_t eid =
+                    read_u32_le(idx_slice.data + static_cast<std::size_t>(slot * 4ULL));
+                if (eid >= expected_num_experts) {
+                    throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                       "layers." + std::to_string(layer) +
+                                           ".routed_mlp_down.expert_indices contains expert id " +
+                                           std::to_string(eid) + " >= " +
+                                           std::to_string(expected_num_experts));
+                }
+                if (parsed.expert_to_slot[eid] >= 0) {
+                    throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                       "layers." + std::to_string(layer) +
+                                           ".routed_mlp_down.expert_indices contains duplicate id " +
+                                           std::to_string(eid));
+                }
+                parsed.expert_to_slot[eid] = static_cast<std::int16_t>(slot);
+            }
+
+            parsed.a_experts.resize(static_cast<std::size_t>(e_sel * r * in_d));
+            for (std::size_t idx = 0; idx < parsed.a_experts.size(); ++idx) {
+                const float v = read_float_elem(a_slice, idx);
+                if (!std::isfinite(v)) {
+                    throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                       "layers." + std::to_string(layer) +
+                                           ".routed_mlp_down.lora_A contains non-finite value");
+                }
+                parsed.a_experts[idx] = v;
+            }
+            parsed.b_shared_cols.resize(static_cast<std::size_t>(r * out_d));
+            for (std::uint64_t i = 0; i < out_d; ++i) {
+                for (std::uint64_t k = 0; k < r; ++k) {
+                    const float v = read_float_elem(b_slice, static_cast<std::size_t>(i * r + k));
+                    if (!std::isfinite(v)) {
+                        throw OverlayError(
+                            OverlayErrorKind::InvalidArgument,
+                            "layers." + std::to_string(layer) +
+                                ".routed_mlp_down.lora_B_shared contains non-finite value");
+                    }
+                    parsed.b_shared_cols[static_cast<std::size_t>(k * out_d + i)] = v;
+                }
+            }
+            out.has_routed_expert_mask = true;
+            return parsed;
         };
 
         for (const auto& [layer, entries] : by_layer) {
             ParsedLoraLayer parsed_layer;
-            parsed_layer.layer       = layer;
-            parsed_layer.attn_in_out = parse_target(layer, entries, "attn_in_out");
-            parsed_layer.mlp_in_out  = parse_target(layer, entries, "mlp_in_out");
+            parsed_layer.layer = layer;
+            parsed_layer.attn_in_out =
+                parse_target(layer, entries, "attn_in_out", true, 8U, false);
+            parsed_layer.mlp_in_out = parse_target(layer, entries, "mlp_in_out", true, 8U, false);
+            parsed_layer.attn_out   = parse_target(layer, entries, "attn_out", false, 8U, true);
+            parsed_layer.shared_mlp_down =
+                parse_target(layer, entries, "shared_mlp_down", false, 2U, true);
+            parsed_layer.routed_mlp_down = parse_routed(layer, entries);
             if (parsed_layer.attn_in_out) {
                 out.max_rank = std::max(out.max_rank, parsed_layer.attn_in_out->rank);
             }
             if (parsed_layer.mlp_in_out) {
                 out.max_rank = std::max(out.max_rank, parsed_layer.mlp_in_out->rank);
+            }
+            if (parsed_layer.attn_out) {
+                out.max_rank = std::max(out.max_rank, parsed_layer.attn_out->rank);
+            }
+            if (parsed_layer.shared_mlp_down) {
+                out.max_rank = std::max(out.max_rank, parsed_layer.shared_mlp_down->rank);
+            }
+            if (parsed_layer.routed_mlp_down) {
+                out.max_rank = std::max(out.max_rank, parsed_layer.routed_mlp_down->rank);
             }
             out.lora_layers.push_back(std::move(parsed_layer));
         }
@@ -795,9 +967,14 @@ struct OverlayRegistry::State {
         std::unique_ptr<DeviceBuffer> device_storage;
     };
 
-    std::uint32_t hidden_size = 0;
-    std::uint32_t num_layers  = 0;
-    std::uint32_t num_experts = 0;
+    std::uint32_t hidden_size             = 0;
+    std::uint32_t num_layers              = 0;
+    std::uint32_t num_experts             = 0;
+    std::uint32_t gdn_value_width         = 0;
+    std::uint32_t qsa_query_width         = 0;
+    std::uint32_t moe_shared_intermediate = 0;
+    std::uint32_t moe_routed_intermediate = 0;
+    std::vector<MixerKind> layer_mixers;
     Device device;
 
     mutable std::mutex mutex;
@@ -815,11 +992,17 @@ struct OverlayRegistry::State {
     State(const Config& config, DeviceContext& dev)
         : hidden_size(config.text.hidden),
           num_layers(static_cast<std::uint32_t>(config.text.layers.size())),
-          num_experts(config.text.moe.experts), device(dev.device()),
+          num_experts(config.text.moe.experts),
+          gdn_value_width(static_cast<std::uint32_t>(config.text.gdn.value_width())),
+          qsa_query_width(static_cast<std::uint32_t>(config.text.qsa.query_width())),
+          moe_shared_intermediate(config.text.moe.shared_intermediate),
+          moe_routed_intermediate(config.text.moe.intermediate), device(dev.device()),
           subspace_dev(dev.device(),
                        sizeof(ops::SubspaceOverlayDeviceSlot) * ops::kMaxOverlaySlots),
           lora_dev(dev.device(), sizeof(ops::LoraOverlayDeviceSlot) * ops::kMaxOverlaySlots),
           engram_dev(dev.device(), sizeof(ops::PleEngramDeviceSlot) * ops::kMaxOverlaySlots) {
+        layer_mixers.reserve(config.text.layers.size());
+        for (const auto& l : config.text.layers) layer_mixers.push_back(l.mixer);
         CUDA_CHECK(cudaMemsetAsync(subspace_dev.data(), 0, subspace_dev.size(), dev.stream()));
         CUDA_CHECK(cudaMemsetAsync(lora_dev.data(), 0, lora_dev.size(), dev.stream()));
         CUDA_CHECK(cudaMemsetAsync(engram_dev.data(), 0, engram_dev.size(), dev.stream()));
@@ -1002,6 +1185,43 @@ OverlaySlotInfo OverlayRegistry::load_overlay(std::string_view id, const std::st
     }
 
     if (parsed.kind == OverlayKind::LoraV1) {
+        // Validate exact per-layer input dimensions against active model geometry.
+        for (const auto& l : parsed.lora_layers) {
+            if (l.attn_out) {
+                const std::uint32_t expected_in =
+                    (l.layer < state_->layer_mixers.size() &&
+                     state_->layer_mixers[l.layer] == MixerKind::Gdn)
+                        ? state_->gdn_value_width
+                        : state_->qsa_query_width;
+                if (l.attn_out->in_dim != expected_in) {
+                    throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                       "layers." + std::to_string(l.layer) +
+                                           ".attn_out in_dim " +
+                                           std::to_string(l.attn_out->in_dim) +
+                                           " does not match model width " +
+                                           std::to_string(expected_in));
+                }
+            }
+            if (l.shared_mlp_down &&
+                l.shared_mlp_down->in_dim != state_->moe_shared_intermediate) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "layers." + std::to_string(l.layer) +
+                                       ".shared_mlp_down in_dim " +
+                                       std::to_string(l.shared_mlp_down->in_dim) +
+                                       " does not match model shared intermediate " +
+                                       std::to_string(state_->moe_shared_intermediate));
+            }
+            if (l.routed_mlp_down &&
+                l.routed_mlp_down->in_dim != state_->moe_routed_intermediate) {
+                throw OverlayError(OverlayErrorKind::InvalidArgument,
+                                   "layers." + std::to_string(l.layer) +
+                                       ".routed_mlp_down in_dim " +
+                                       std::to_string(l.routed_mlp_down->in_dim) +
+                                       " does not match model routed intermediate " +
+                                       std::to_string(state_->moe_routed_intermediate));
+            }
+        }
+
         std::int32_t slot_idx = -1;
         {
             std::lock_guard<std::mutex> lock(state_->mutex);
@@ -1022,10 +1242,19 @@ OverlaySlotInfo OverlayRegistry::load_overlay(std::string_view id, const std::st
             std::size_t a_off    = std::numeric_limits<std::size_t>::max();
             std::size_t b_off    = std::numeric_limits<std::size_t>::max();
             std::size_t bias_off = std::numeric_limits<std::size_t>::max();
+            std::size_t norm_off = std::numeric_limits<std::size_t>::max();
+        };
+        struct RoutedOffsets {
+            std::size_t a_off   = std::numeric_limits<std::size_t>::max();
+            std::size_t b_off   = std::numeric_limits<std::size_t>::max();
+            std::size_t lut_off = std::numeric_limits<std::size_t>::max();
         };
         struct LayerOffsets {
-            TargetOffsets attn;
-            TargetOffsets mlp;
+            TargetOffsets attn_in_out;
+            TargetOffsets mlp_in_out;
+            TargetOffsets attn_out;
+            TargetOffsets shared_mlp_down;
+            RoutedOffsets routed_mlp_down;
         };
         std::vector<LayerOffsets> offsets(parsed.lora_layers.size());
         std::size_t total_bytes = 0;
@@ -1040,10 +1269,32 @@ OverlaySlotInfo OverlayRegistry::load_overlay(std::string_view id, const std::st
                 off.bias_off = total_bytes;
                 total_bytes  = align_up(total_bytes + t->bias.size() * sizeof(float), kDeviceAlign);
             }
+            if (!t->row_norm_scale.empty()) {
+                off.norm_off = total_bytes;
+                total_bytes  = align_up(total_bytes + t->row_norm_scale.size() * sizeof(float),
+                                        kDeviceAlign);
+            }
+        };
+        const auto reserve_routed = [&](const std::optional<ParsedLoraRoutedMoe>& r,
+                                        RoutedOffsets& off) {
+            if (!r) return;
+            off.a_off = total_bytes;
+            total_bytes =
+                align_up(total_bytes + r->a_experts.size() * sizeof(float), kDeviceAlign);
+            off.b_off = total_bytes;
+            total_bytes =
+                align_up(total_bytes + r->b_shared_cols.size() * sizeof(float), kDeviceAlign);
+            off.lut_off = total_bytes;
+            total_bytes = align_up(total_bytes + r->expert_to_slot.size() * sizeof(std::int16_t),
+                                   kDeviceAlign);
         };
         for (std::size_t idx = 0; idx < parsed.lora_layers.size(); ++idx) {
-            reserve_target(parsed.lora_layers[idx].attn_in_out, offsets[idx].attn);
-            reserve_target(parsed.lora_layers[idx].mlp_in_out, offsets[idx].mlp);
+            const auto& l = parsed.lora_layers[idx];
+            reserve_target(l.attn_in_out, offsets[idx].attn_in_out);
+            reserve_target(l.mlp_in_out, offsets[idx].mlp_in_out);
+            reserve_target(l.attn_out, offsets[idx].attn_out);
+            reserve_target(l.shared_mlp_down, offsets[idx].shared_mlp_down);
+            reserve_routed(l.routed_mlp_down, offsets[idx].routed_mlp_down);
         }
 
         std::vector<std::uint8_t> staging(total_bytes, 0);
@@ -1058,10 +1309,28 @@ OverlaySlotInfo OverlayRegistry::load_overlay(std::string_view id, const std::st
                 std::memcpy(staging.data() + off.bias_off, t->bias.data(),
                             t->bias.size() * sizeof(float));
             }
+            if (off.norm_off != std::numeric_limits<std::size_t>::max()) {
+                std::memcpy(staging.data() + off.norm_off, t->row_norm_scale.data(),
+                            t->row_norm_scale.size() * sizeof(float));
+            }
+        };
+        const auto stage_routed = [&](const std::optional<ParsedLoraRoutedMoe>& r,
+                                      const RoutedOffsets& off) {
+            if (!r) return;
+            std::memcpy(staging.data() + off.a_off, r->a_experts.data(),
+                        r->a_experts.size() * sizeof(float));
+            std::memcpy(staging.data() + off.b_off, r->b_shared_cols.data(),
+                        r->b_shared_cols.size() * sizeof(float));
+            std::memcpy(staging.data() + off.lut_off, r->expert_to_slot.data(),
+                        r->expert_to_slot.size() * sizeof(std::int16_t));
         };
         for (std::size_t idx = 0; idx < parsed.lora_layers.size(); ++idx) {
-            stage_target(parsed.lora_layers[idx].attn_in_out, offsets[idx].attn);
-            stage_target(parsed.lora_layers[idx].mlp_in_out, offsets[idx].mlp);
+            const auto& l = parsed.lora_layers[idx];
+            stage_target(l.attn_in_out, offsets[idx].attn_in_out);
+            stage_target(l.mlp_in_out, offsets[idx].mlp_in_out);
+            stage_target(l.attn_out, offsets[idx].attn_out);
+            stage_target(l.shared_mlp_down, offsets[idx].shared_mlp_down);
+            stage_routed(l.routed_mlp_down, offsets[idx].routed_mlp_down);
         }
 
         auto dev_buf = std::make_unique<DeviceBuffer>(state_->device, total_bytes);
@@ -1072,41 +1341,64 @@ OverlaySlotInfo OverlayRegistry::load_overlay(std::string_view id, const std::st
         slot.active      = 1;
         slot.hidden_size = state_->hidden_size;
         slot.num_layers  = state_->num_layers;
+        slot.num_experts = state_->num_experts;
         const auto* base = static_cast<const std::uint8_t*>(dev_buf->data());
         const auto bind_target = [&](const std::optional<ParsedLoraTarget>& t,
                                      const TargetOffsets& off, ops::LoraTargetDevice& dst) {
             if (!t) return;
-            dst.a_rows     = reinterpret_cast<const float*>(base + off.a_off);
-            dst.b_cols     = reinterpret_cast<const float*>(base + off.b_off);
+            dst.a_rows = reinterpret_cast<const float*>(base + off.a_off);
+            dst.b_cols = reinterpret_cast<const float*>(base + off.b_off);
             if (off.bias_off != std::numeric_limits<std::size_t>::max()) {
                 dst.bias = reinterpret_cast<const float*>(base + off.bias_off);
             }
+            if (off.norm_off != std::numeric_limits<std::size_t>::max()) {
+                dst.row_norm_scale = reinterpret_cast<const float*>(base + off.norm_off);
+            }
+            dst.in_dim     = static_cast<std::int32_t>(t->in_dim);
+            dst.out_dim    = static_cast<std::int32_t>(t->out_dim);
             dst.rank       = static_cast<std::int32_t>(t->rank);
             dst.activation = static_cast<std::uint8_t>(t->activation);
             dst.norm_input = t->norm_input ? 1U : 0U;
         };
+        const auto bind_routed = [&](const std::optional<ParsedLoraRoutedMoe>& r,
+                                     const RoutedOffsets& off, ops::LoraRoutedMoeDevice& dst) {
+            if (!r) return;
+            dst.a_experts      = reinterpret_cast<const float*>(base + off.a_off);
+            dst.b_shared_cols  = reinterpret_cast<const float*>(base + off.b_off);
+            dst.expert_to_slot = reinterpret_cast<const std::int16_t*>(base + off.lut_off);
+            dst.in_dim         = static_cast<std::int32_t>(r->in_dim);
+            dst.out_dim        = static_cast<std::int32_t>(r->out_dim);
+            dst.rank           = static_cast<std::int32_t>(r->rank);
+            dst.num_selected   = static_cast<std::int32_t>(r->num_selected);
+            dst.num_experts    = state_->num_experts;
+        };
         for (std::size_t idx = 0; idx < parsed.lora_layers.size(); ++idx) {
             const auto& l = parsed.lora_layers[idx];
             auto& d       = slot.layers[l.layer];
-            bind_target(l.attn_in_out, offsets[idx].attn, d.attn_in_out);
-            bind_target(l.mlp_in_out, offsets[idx].mlp, d.mlp_in_out);
+            bind_target(l.attn_in_out, offsets[idx].attn_in_out, d.attn_in_out);
+            bind_target(l.mlp_in_out, offsets[idx].mlp_in_out, d.mlp_in_out);
+            bind_target(l.attn_out, offsets[idx].attn_out, d.attn_out);
+            bind_target(l.shared_mlp_down, offsets[idx].shared_mlp_down, d.shared_mlp_down);
+            bind_routed(l.routed_mlp_down, offsets[idx].routed_mlp_down, d.routed_mlp_down);
         }
 
         OverlaySlotInfo info;
-        info.id               = std::string(id);
-        info.kind             = OverlayKind::LoraV1;
-        info.name             = parsed.name;
-        info.path             = parsed.path;
-        info.sha256           = parsed.sha256_hex;
-        info.base_artifact_id = parsed.base_artifact_id;
-        info.architecture     = parsed.architecture;
-        info.base_model       = parsed.base_model;
-        info.default_scale    = parsed.default_scale;
-        info.slot_index       = slot_idx;
-        info.vram_bytes       = total_bytes;
-        info.file_bytes       = parsed.file_bytes;
-        info.layer_count      = static_cast<std::uint32_t>(parsed.lora_layers.size());
-        info.max_rank         = parsed.max_rank;
+        info.id                     = std::string(id);
+        info.kind                   = OverlayKind::LoraV1;
+        info.name                   = parsed.name;
+        info.path                   = parsed.path;
+        info.sha256                 = parsed.sha256_hex;
+        info.base_artifact_id       = parsed.base_artifact_id;
+        info.architecture           = parsed.architecture;
+        info.base_model             = parsed.base_model;
+        info.default_scale          = parsed.default_scale;
+        info.slot_index             = slot_idx;
+        info.vram_bytes             = total_bytes;
+        info.file_bytes             = parsed.file_bytes;
+        info.layer_count            = static_cast<std::uint32_t>(parsed.lora_layers.size());
+        info.max_rank               = parsed.max_rank;
+        info.has_row_norm_scales    = parsed.has_row_norm_scales;
+        info.has_routed_expert_mask = parsed.has_routed_expert_mask;
 
         {
             std::lock_guard<std::mutex> lock(state_->mutex);
@@ -1358,10 +1650,26 @@ LoraLayerPlan OverlayRegistry::lora_layer_plan() const {
         for (std::uint32_t l = 0; l < limit; ++l) {
             const auto& ld = slot.layers[l];
             if (ld.attn_in_out.rank > 0 && ld.attn_in_out.a_rows && ld.attn_in_out.b_cols) {
-                plan.has_attn[l] = true;
+                plan.has_attn_in_out[l] = true;
             }
             if (ld.mlp_in_out.rank > 0 && ld.mlp_in_out.a_rows && ld.mlp_in_out.b_cols) {
-                plan.has_mlp[l] = true;
+                plan.has_mlp_in_out[l] = true;
+            }
+            if ((ld.attn_out.rank > 0 && ld.attn_out.a_rows && ld.attn_out.b_cols) ||
+                ld.attn_out.row_norm_scale != nullptr) {
+                plan.has_attn_out[l] = true;
+            }
+            const bool sh_active = (ld.shared_mlp_down.rank > 0 && ld.shared_mlp_down.a_rows &&
+                                    ld.shared_mlp_down.b_cols) ||
+                                   ld.shared_mlp_down.row_norm_scale != nullptr;
+            const bool rt_active =
+                (ld.routed_mlp_down.rank > 0 && ld.routed_mlp_down.a_experts &&
+                 ld.routed_mlp_down.b_shared_cols && ld.routed_mlp_down.expert_to_slot);
+            if (sh_active || rt_active) {
+                plan.has_moe_down[l] = true;
+            }
+            if (ld.shared_mlp_down.row_norm_scale != nullptr) {
+                plan.has_shared_row_norm[l] = true;
             }
         }
     }
