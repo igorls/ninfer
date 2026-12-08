@@ -14,15 +14,17 @@ namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048 {
 
 using Shape = SwiGLUH2048I512E256K8;
 
-inline constexpr int kDecode      = 1;
-inline constexpr int kSmallBatch  = 16;
-inline constexpr int kSingleBlock = 64;
-inline constexpr int kMediumSmall = 128;
-inline constexpr int kMedium      = 513;
-inline constexpr int kLarge       = 3840;
+inline constexpr int kDecode                  = 1;
+inline constexpr int kSmallBatch              = 16;
+inline constexpr int kUncalibratedA16MaxTokens = 48;
+inline constexpr int kSingleBlock             = 64;
+inline constexpr int kMediumSmall             = 128;
+inline constexpr int kMedium                  = 513;
+inline constexpr int kLarge                   = 3840;
 
 inline constexpr std::array kAllocationBoundaries{
-    kDecode + 1, kSmallBatch + 1, kSingleBlock + 1, kMediumSmall + 1, kMedium, kLarge};
+    kDecode + 1,   kSmallBatch + 1, kUncalibratedA16MaxTokens + 1,
+    kSingleBlock + 1, kMediumSmall + 1, kMedium, kLarge};
 
 inline constexpr int kHistogramAssignments = 1024;
 
@@ -42,6 +44,20 @@ inline int tma_columns(int tokens) {
 
 inline bool allow_a4(const SwiGLUProfile& profile) {
     return allows_a4(profile.gate_up_policy) && allows_a4(profile.down_policy);
+}
+
+// Offline-calibrated W4A4 profiles store non-unit activation divisors; uncalibrated standard
+// NVFP4 artifacts store unit 1.0 divisors and stay on exact A16 through T<=48 (matching pre-#60
+// BlockScaled's vector limit) while still using TMA W4A4 for wide prefill (T>=49).
+inline bool is_calibrated_a4(const ExpertActivationCalibration& calibration) {
+    return calibration.gate_up.scalar_divisor() != 1.0F ||
+           calibration.down.scalar_divisor() != 1.0F;
+}
+
+inline bool use_a4(const SwiGLUProfile& profile,
+                   const ExpertActivationCalibration& calibration, int tokens) {
+    return allow_a4(profile) &&
+           (tokens > kUncalibratedA16MaxTokens || is_calibrated_a4(calibration));
 }
 
 // Compact representation of one unique active expert in Regime 2 (T = 2..16).
@@ -129,6 +145,9 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
                                bytes(std::size_t(tokens) * (H / 16))};
             s.small_product = {bytes(std::size_t(assignments) * (I / 2)),
                                bytes(std::size_t(assignments) * (I / 16))};
+            // Reserve FP32 intermediate buffer for uncalibrated AllowA4 artifacts running A16.
+            s.vector_product =
+                static_cast<float*>(arena.alloc(DType::FP32, {I, assignments}).data);
         } else {
             s.vector_product =
                 static_cast<float*>(arena.alloc(DType::FP32, {I, assignments}).data);
@@ -161,6 +180,10 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
         s.input_scales   = bytes(std::size_t(assignments) * (H / 16));
         s.product_codes  = bytes(std::size_t(assignments) * (I / 2));
         s.product_scales = bytes(std::size_t(assignments) * (I / 16));
+        if (tokens <= kUncalibratedA16MaxTokens) {
+            s.vector_product =
+                static_cast<float*>(arena.alloc(DType::FP32, {I, assignments}).data);
+        }
     } else {
         s.vector_product = static_cast<float*>(arena.alloc(DType::FP32, {I, assignments}).data);
     }

@@ -425,7 +425,8 @@ void launch_control_shared(const Tensor& x, const SwiGLUProfile& routed_profile,
             return;
         }
         const bool is_small = tokens > kDecode;
-        const bool is_a4    = is_small && allow_a4(routed_profile);
+        const bool is_a4    =
+            is_small && use_a4(routed_profile, weights.routed.activation_calibration, tokens);
         const float gu_div =
             is_a4 ? weights.routed.activation_calibration.gate_up.scalar_divisor() : 1.0F;
 
@@ -461,7 +462,9 @@ void launch_control_shared(const Tensor& x, const SwiGLUProfile& routed_profile,
                             static_cast<float*>(shared_gate.data), routed, validity, execution);
     if (!routed) return;
     if (tokens <= kSingleBlock) {
-        const bool use_tma = allow_a4(routed_profile) && tma::supports_bank(weights.routed.bank);
+        const bool use_tma =
+            use_a4(routed_profile, weights.routed.activation_calibration, tokens) &&
+            tma::supports_bank(weights.routed.bank);
         const int columns  = use_tma ? tma_columns(tokens) : job_columns(tokens);
         launch_wide_route_select_and_group(scores, routes, shared_gate, subset, s, tokens, columns,
                                            validity, execution);
@@ -547,7 +550,7 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
     // Regime 2: T = 2..16 (B=1 MTP verify M=3..8, B=8 raw M=8)
     // =========================================================================
     if (tokens <= kSmallBatch) {
-        const bool is_a4 = allow_a4(profile);
+        const bool is_a4 = use_a4(profile, experts.activation_calibration, tokens);
         const float gu_div =
             is_a4 ? experts.activation_calibration.gate_up.scalar_divisor() : 1.0F;
         const float dn_div =
@@ -581,7 +584,7 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
     // Regime 3: T >= 17 (B=8 MTP-2 M=24, B=8 DFlash2 M=64, prefill)
     // =========================================================================
     const int assignments = tokens * K;
-    const bool is_a4      = allow_a4(profile);
+    const bool is_a4      = use_a4(profile, experts.activation_calibration, tokens);
     const bool use_tma    = is_a4 && tma::supports_bank(experts.bank);
     const int columns     = use_tma ? tma_columns(tokens) : job_columns(tokens);
 
@@ -710,7 +713,7 @@ void launch_split3(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiG
 
     // Regime 2: T = 2..16 (B=1/B=2 DFlash2 verify M=8..16)
     if (tokens <= kSmallBatch) {
-        const bool is_a4 = allow_a4(profile);
+        const bool is_a4 = use_a4(profile, experts.activation_calibration, tokens);
         const float gu_div =
             is_a4 ? experts.activation_calibration.gate_up.scalar_divisor() : 1.0F;
         const float dn_div =
@@ -754,7 +757,7 @@ void launch_split3(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiG
 
     // Regime 3: T >= 17 (B=3..8 DFlash2 verify & prefill)
     const int assignments   = tokens * K;
-    const bool is_a4        = allow_a4(profile);
+    const bool is_a4        = use_a4(profile, experts.activation_calibration, tokens);
     const bool use_tma      = is_a4 && tma::supports_bank(experts.bank);
     const int columns       = use_tma ? tma_columns(tokens) : job_columns(tokens);
     bool prep_pdl_dependent = programmatic_input;

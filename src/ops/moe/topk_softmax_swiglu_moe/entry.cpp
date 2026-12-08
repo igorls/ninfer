@@ -78,7 +78,8 @@ LoraMoeIntermediates build_h2048_lora_intermediates(const CallStorage& storage,
     inter.route_coeffs     = static_cast<const float*>(storage.routes.coefficients.data);
     inter.intermediate_dim = p.ffn.intermediate;
     inter.top_k            = p.top_k;
-    const bool is_a4       = kernel::nvfp4_h2048::allow_a4(p.ffn);
+    const bool is_a4       =
+        kernel::nvfp4_h2048::use_a4(p.ffn, routed.activation_calibration, count);
     inter.routed_down_divisor =
         is_a4 ? routed.activation_calibration.down.scalar_divisor() : 1.0F;
 
@@ -194,7 +195,10 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
             kernel::nvfp4_h2048::launch(
                 input, p.ffn, weights.routed, storage.routes, subset, &shared, mode, output,
                 storage.h2048, token_validity, execution, selected_ids == nullptr, true,
-                small_batch, small_batch && kernel::nvfp4_h2048::allow_a4(p.ffn));
+                small_batch,
+                small_batch &&
+                    kernel::nvfp4_h2048::use_a4(p.ffn, weights.routed.activation_calibration,
+                                                count));
             continue;
         }
 #endif
@@ -327,7 +331,8 @@ void topk_softmax_swiglu_moe_split3(const Tensor& x, const MoeProfile& profile,
         kernel::nvfp4_h2048::launch_split3(
             input, p.ffn, weights.routed, storage.routes, expert_mask, shared, slice_out,
             storage.h2048, token_validity, execution, selected_ids == nullptr, true, small_batch,
-            small_batch && kernel::nvfp4_h2048::allow_a4(p.ffn));
+            small_batch &&
+                kernel::nvfp4_h2048::use_a4(p.ffn, weights.routed.activation_calibration, count));
         if (lora_hook && lora_hook->device_slots && lora_hook->row_bindings) {
             const auto inter = build_h2048_lora_intermediates(storage, p, count, weights.routed);
             lora_moe_down_combine(&slice_out.shared, &slice_out.routed_ones, nullptr,
@@ -424,7 +429,10 @@ void topk_softmax_swiglu_moe_lora_down(const Tensor& x, const MoeProfile& profil
             kernel::nvfp4_h2048::launch_split3(
                 input, p.ffn, weights.routed, storage.routes, Tensor{}, shared, split2_out,
                 storage.h2048, token_validity, execution, selected_ids == nullptr, true,
-                small_batch, small_batch && kernel::nvfp4_h2048::allow_a4(p.ffn));
+                small_batch,
+                small_batch &&
+                    kernel::nvfp4_h2048::use_a4(p.ffn, weights.routed.activation_calibration,
+                                                count));
             lora_moe_down_combine(&sh_slice, &rt_slice, &out_slice,
                                   LoraMoeOutputMode::Split2Combine, inter, lora_hook.layer,
                                   lora_hook.device_slots, lora_hook.row_bindings,
@@ -435,7 +443,9 @@ void topk_softmax_swiglu_moe_lora_down(const Tensor& x, const MoeProfile& profil
                 input, p.ffn, weights.routed, storage.routes, {ExpertSubsetKind::All, {}}, &shared,
                 MoeEpilogue::Write, out_slice, storage.h2048, token_validity, execution,
                 selected_ids == nullptr, true, small_batch,
-                small_batch && kernel::nvfp4_h2048::allow_a4(p.ffn));
+                small_batch &&
+                    kernel::nvfp4_h2048::use_a4(p.ffn, weights.routed.activation_calibration,
+                                                count));
             lora_moe_down_combine(nullptr, nullptr, &out_slice, LoraMoeOutputMode::InPlaceAdd,
                                   inter, lora_hook.layer, lora_hook.device_slots,
                                   lora_hook.row_bindings, lora_hook.tokens_per_row,
