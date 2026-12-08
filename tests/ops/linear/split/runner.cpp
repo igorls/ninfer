@@ -8,8 +8,11 @@
 #include "ops/input_projection_test_common.h"
 #include "ops/linear/weights.h"
 
+#include <functional>
 #include <memory>
 #include <numeric>
+#include <span>
+#include <stdexcept>
 #include <set>
 
 namespace ninfer::test::linear_split {
@@ -483,6 +486,73 @@ void add_preparation_cases(Suite& suite) {
                                       linear_suite::Execution::Eager,
                                       "independent-parent-permissions"),
               verify_preparation_policies);
+}
+
+int run_column_invariance(const Profile& profile, std::span<const int> widths) {
+    if (profile.weights.size() != 1 || profile.weights[0].type != QType::BF16 || profile.bias ||
+        profile.weight_suffix_begin)
+        throw std::logic_error("column invariance covers one directly bound BF16 parent");
+    const DevicePackedWeight weight(
+        linear_weights::make_bf16_weight(profile.weights[0].rows, profile.k, profile.weights[0].seed));
+    DeviceContext context;
+    const auto launch = [&](const std::vector<std::uint16_t>& bits, int tokens, Outputs& output) {
+        auto input = to_device(bits);
+        Tensor x(input.span(), DType::BF16, {profile.k, tokens});
+        output.poison();
+        ops::linear_split(x, weight.view(), output.views, context.execution_view());
+        context.synchronize();
+    };
+    // A width-dependent route differs in about one word in 8,000 (measured on RTX 5090), so one
+    // input set per width usually passes on it. 64 sets give 81,920 to 655,360 words per width.
+    constexpr unsigned kInputSets = 64;
+    int failures = 0;
+    for (const int width : widths) {
+        Outputs together(profile, width, false), alone(profile, 1, false);
+        std::vector<std::size_t> differing(profile.outputs.size(), 0);
+        for (unsigned set = 0; set < kInputSets; ++set) {
+            const auto bits = input_projection::bf16_bits(input_projection::make_bf16_activation(
+                profile.k, width, 977U + static_cast<unsigned>(width) + 1009U * set));
+            launch(bits, width, together);
+            for (int column = 0; column < width; ++column) {
+                const auto first = bits.begin() + std::size_t(column) * profile.k;
+                launch({first, first + profile.k}, 1, alone);
+                for (std::size_t o = 0; o < profile.outputs.size(); ++o) {
+                    const auto rows = std::size_t(profile.outputs[o]);
+                    const auto wide = from_device<std::uint16_t>(
+                        static_cast<const std::uint16_t*>(together.views[o].data) + column * rows,
+                        rows);
+                    const auto single = from_device<std::uint16_t>(alone.views[o].data, rows);
+                    differing[o] += std::inner_product(
+                        wide.begin(), wide.end(), single.begin(), std::size_t{0}, std::plus<>(),
+                        [](std::uint16_t a, std::uint16_t b) { return a != b; });
+                }
+            }
+            failures += together.verify_guards("column invariance");
+        }
+        for (std::size_t o = 0; o < profile.outputs.size(); ++o) {
+            if (!differing[o]) continue;
+            std::cerr << "split width " << width << " output " << o << ": " << differing[o]
+                      << " of " << std::size_t(profile.outputs[o]) * width * kInputSets
+                      << " words differ from the columns launched alone\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+void add_column_invariance(Suite& suite, const Profile& profile, std::vector<int> widths) {
+    const int n = std::accumulate(profile.outputs.begin(), profile.outputs.end(), 0);
+    std::vector<linear_suite::Case> cases;
+    for (const int width : widths)
+        cases.push_back(linear_suite::make_case("bf16", n, profile.k, width,
+                                                ops::LinearPolicy::A16Only,
+                                                linear_suite::Execution::Eager,
+                                                "column-invariance"));
+    suite.add(std::move(cases), [profile, widths = std::move(widths)](auto selected, auto) {
+        std::vector<int> chosen;
+        for (auto index : selected) chosen.push_back(widths[index]);
+        return run_column_invariance(profile, chosen);
+    });
 }
 
 void add_profile(Suite& suite, const Profile& profile, std::vector<Invocation> calls) {
