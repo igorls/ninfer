@@ -78,6 +78,17 @@ public:
 
     virtual void release_overlay_graphs_if_unused() {}
 
+    [[nodiscard]] virtual PleResidencyStatus ple_residency_status() const {
+        return {.supported = false,
+                .reason    = "this model does not support live PLE residency transitions"};
+    }
+
+    [[nodiscard]] virtual PleResidencyTransition
+    set_ple_residency(PlePlacement /*target*/, std::size_t /*desktop_reserve_bytes*/,
+                      std::size_t /*headroom_bytes*/) {
+        throw std::invalid_argument("this model does not support live PLE residency transitions");
+    }
+
     [[nodiscard]] virtual std::vector<OverlaySlotInfo> list_overlays() const { return {}; }
 
     [[nodiscard]] virtual std::string artifact_id_hex() const { return {}; }

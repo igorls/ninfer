@@ -187,9 +187,11 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
         auto& startup             = plan.startup;
         const auto explicit_bytes = startup.sequence.device_reservation_bytes();
         const auto host_bytes     = startup.sequence.host_capacity_bytes();
+        std::size_t owned_weight_bytes = instance.model->storage_stats().device_capacity_bytes;
+        if constexpr (requires { instance.model->device_ple_bytes(); })
+            owned_weight_bytes += instance.model->device_ple_bytes();
         const auto retained =
-            budget.retained(device_memory_snapshot(device.device()),
-                            instance.model->storage_stats().device_capacity_bytes);
+            budget.retained(device_memory_snapshot(device.device()), owned_weight_bytes);
         if (explicit_bytes != startup.capacity.runtime_reservation_bytes)
             throw std::logic_error("resolved capacity differs from the finalized Program plan");
         std::optional<DeviceMemorySnapshot> ready;

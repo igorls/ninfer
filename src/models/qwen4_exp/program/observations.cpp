@@ -33,13 +33,12 @@ RankMemoryUsage RankProgramImpl::observe_resources() const {
                         plan.pinned_context_bytes() + plan.pinned_aux_bytes() +
                         plan.pinned_context_counts_bytes();
     a.host_context_bytes = plan.host_context_bytes;
-    a.ple_device_bytes   = plan.ple_upload.device_bytes;
-    a.ple_pinned_bytes   = plan.ple_upload.pinned_host_bytes;
-    a.ple_host_bytes     = plan.ple_prepare_bytes + plan.ple_upload.ordinary_host_bytes;
-    if (const auto* table =
-            std::get_if<std::shared_ptr<const ple::host::Table>>(&parameters.model.ple_table());
-        table && *table)
-        a.ple_host_bytes += (*table)->memory_bytes();
+    a.ple_device_bytes   = resources.active_ple_upload.device_bytes +
+                           parameters.model.device_ple_bytes();
+    a.ple_pinned_bytes   = resources.active_ple_upload.pinned_host_bytes;
+    a.ple_host_bytes     = resources.active_ple_prepare_bytes +
+                           resources.active_ple_upload.ordinary_host_bytes +
+                           parameters.model.host_ple_bytes();
     if (plan.moe) {
         const auto& experts   = plan.moe->description();
         a.expert_device_bytes = experts.device_bytes;

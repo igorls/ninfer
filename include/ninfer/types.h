@@ -210,6 +210,25 @@ enum class PlePlacement : std::uint8_t {
     Host,
 };
 
+struct PleResidencyStatus {
+    bool supported           = false;
+    bool released            = false;
+    PlePlacement current     = PlePlacement::Device;
+    std::uint64_t held_bytes = 0;
+    std::uint64_t max_bytes  = 0;
+    std::uint64_t host_bytes = 0;
+    std::string reason;
+};
+
+struct PleResidencyTransition {
+    bool changed             = false;
+    PlePlacement previous    = PlePlacement::Device;
+    PlePlacement current     = PlePlacement::Device;
+    std::uint64_t held_bytes = 0;
+    std::uint64_t host_bytes = 0;
+    double elapsed_ms        = 0.0;
+};
+
 struct MoeOptions {
     // Descending cache priority: a permutation of all logical expert IDs per Main layer.
     // Dense layers have empty rows. nullopt uses the model's calibrated default when available,

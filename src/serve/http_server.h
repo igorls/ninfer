@@ -179,6 +179,10 @@ private:
     // to come with a residency path in the target that can rebuild what it drops; until a
     // target has one, `release.supported` in this payload stays false and says why.
     void handle_admin_vram(const httplib::Request& req, httplib::Response& res) const;
+    void handle_admin_vram_release(const httplib::Request& req, httplib::Response& res);
+    void handle_admin_vram_reclaim(const httplib::Request& req, httplib::Response& res);
+    void handle_admin_vram_transition(const httplib::Request& req, httplib::Response& res,
+                                      bool release);
     // Holds the engine at a boundary where residency can be changed safely, and
     // reports what the hold cost. Runs no capacity change yet: this is the fence
     // the change will sit inside, exposed so the drain and the request-holding
@@ -222,6 +226,9 @@ private:
     std::thread stats_thread_;
     bool stats_stopping_ = false;
     mutable std::mutex overlays_mutex_;
+    mutable std::mutex vram_transition_mutex_;
+    std::string last_vram_transition_;
+    std::string last_vram_reason_;
     KbCartridgeStore kb_cartridges_;
     std::vector<ninfer::OverlayRequestBinding> default_overlays_;
     std::vector<std::pair<std::string, std::string>> mounted_overlay_specs_;

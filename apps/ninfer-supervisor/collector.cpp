@@ -1,4 +1,5 @@
 #include "collector.hpp"
+#include "engine_proxy.hpp"
 #include "gpu_processes.hpp"
 #include "insights.hpp"
 #include "reserve_budget.hpp"
@@ -465,6 +466,7 @@ void Collector::observe_loop() {
             poll_health(tmp);
             poll_admin(tmp);
             record_transitions(tmp);
+            maybe_step_auto_ple(tmp);
             // Outside mu_: the observer reaches into EngineChild, which takes its
             // own lock and may restart the engine.
             if (health_observer_) { health_observer_(tmp.health_status); }
@@ -710,6 +712,86 @@ void Collector::series_loop() {
     }
 }
 
+void Collector::set_auto_ple_policy(VramAutoPlePolicy policy) {
+    std::lock_guard lock(mu_);
+    auto_ple_.set_policy(policy);
+}
+
+VramAutoPlePolicy Collector::auto_ple_policy() {
+    std::lock_guard lock(mu_);
+    return auto_ple_.policy;
+}
+
+nlohmann::json Collector::auto_ple_status_json() {
+    std::lock_guard lock(mu_);
+    return {
+        {"enabled", auto_ple_.policy.enabled},
+        {"state", auto_ple_.state},
+        {"pressure_seconds", auto_ple_.pressure_seconds},
+        {"clear_seconds", auto_ple_.clear_seconds},
+        {"release_debounce_s", auto_ple_.policy.release_debounce_s},
+        {"reclaim_cooldown_s", auto_ple_.policy.reclaim_cooldown_s},
+        {"reclaim_margin_gib", auto_ple_.policy.reclaim_margin_gib},
+        {"last_error", auto_ple_.last_error},
+    };
+}
+
+void Collector::refresh_admin_vram_now() {
+    try {
+        Collected tmp;
+        poll_health(tmp);
+        poll_admin(tmp);
+        record_transitions(tmp);
+    } catch (...) {}
+}
+
+void Collector::maybe_step_auto_ple(const Collected& snap) {
+    AutoPleObservation obs;
+    obs.engine_ready = (snap.health_status == 200);
+    if (snap.admin_vram.is_object()) {
+        if (snap.admin_vram.contains("release") && snap.admin_vram.at("release").is_object()) {
+            obs.supported = snap.admin_vram.at("release").value("supported", false);
+        }
+        obs.last_reason = snap.admin_vram.value("last_reason", "");
+        if (snap.admin_vram.contains("tiers") && snap.admin_vram.at("tiers").is_array()) {
+            for (const auto& tier : snap.admin_vram.at("tiers")) {
+                if (tier.value("name", "") == "ple") {
+                    obs.ple_released   = tier.value("released", false);
+                    obs.ple_held_bytes = tier.value("held_bytes", std::uint64_t{0});
+                    obs.ple_max_bytes  = tier.value("max_bytes", std::uint64_t{0});
+                    break;
+                }
+            }
+        }
+        if (snap.admin_vram.contains("desktop_reserve") &&
+            snap.admin_vram.at("desktop_reserve").is_object()) {
+            const auto& r = snap.admin_vram.at("desktop_reserve");
+            const auto floor = r.value("runtime_floor_bytes", std::uint64_t{0});
+            const auto cfg   = r.value("configured_bytes", std::uint64_t{0});
+            obs.reserve_bytes = floor > 0 ? floor : cfg;
+            obs.free_bytes    = r.value("free_bytes", std::uint64_t{0});
+        }
+    }
+    const auto now = now_ms();
+    AutoPleAction action = AutoPleAction::None;
+    {
+        std::lock_guard lock(mu_);
+        action = auto_ple_.tick(obs, now);
+    }
+    if (action == AutoPleAction::None) { return; }
+    const bool release = (action == AutoPleAction::Release);
+    const std::string reason = release ? "auto_pressure" : "auto_pressure_cleared";
+    const EngineJsonResponse resp = post_engine_vram_transition(spec_, release, reason);
+    const bool ok = resp.reachable && resp.status == 200;
+    const std::string err = ok ? std::string{}
+                               : (!resp.error.empty() ? resp.error : "VRAM transition failed");
+    {
+        std::lock_guard lock(mu_);
+        auto_ple_.record_result(ok, err, now_ms());
+    }
+    if (ok) { refresh_admin_vram_now(); }
+}
+
 void Collector::record_transitions(const Collected& snap) {
     const auto t = now_ms();
     std::lock_guard lock(mu_);
@@ -817,12 +899,31 @@ nlohmann::json Collector::vram_control_json() {
             if (released) { any_released = true; }
             tiers.push_back({{"name", tier.value("name", "")},
                              {"released", released},
-                             {"held_bytes", tier.value("held_bytes", 0)},
-                             {"min_bytes", tier.value("min_bytes", 0)},
-                             {"max_bytes", tier.value("max_bytes", 0)},
-                             {"reclaimable_bytes", tier.value("reclaimable_bytes", 0)}});
+                             {"held_bytes", tier.value("held_bytes", std::uint64_t{0})},
+                             {"min_bytes", tier.value("min_bytes", std::uint64_t{0})},
+                             {"max_bytes", tier.value("max_bytes", std::uint64_t{0})},
+                             {"reclaimable_bytes", tier.value("reclaimable_bytes", std::uint64_t{0})},
+                             {"host_bytes", tier.value("host_bytes", std::uint64_t{0})}});
         }
     }
+    nlohmann::json release_info = {{"supported", false}, {"reason", ""}};
+    if (last_admin_vram_.is_object() && last_admin_vram_.contains("release") &&
+        last_admin_vram_.at("release").is_object()) {
+        release_info = {
+            {"supported", last_admin_vram_.at("release").value("supported", false)},
+            {"reason", last_admin_vram_.at("release").value("reason", "")},
+        };
+    }
+    nlohmann::json auto_policy = {
+        {"enabled", auto_ple_.policy.enabled},
+        {"state", auto_ple_.state},
+        {"pressure_seconds", auto_ple_.pressure_seconds},
+        {"clear_seconds", auto_ple_.clear_seconds},
+        {"release_debounce_s", auto_ple_.policy.release_debounce_s},
+        {"reclaim_cooldown_s", auto_ple_.policy.reclaim_cooldown_s},
+        {"reclaim_margin_gib", auto_ple_.policy.reclaim_margin_gib},
+        {"last_error", auto_ple_.last_error},
+    };
     const auto now = now_ms();
     nlohmann::json out = {
         {"last_transition", admin_cursor_.last_transition},
@@ -833,6 +934,8 @@ nlohmann::json Collector::vram_control_json() {
              ? nlohmann::json((now - last_release_ms_) / 1000)
              : nlohmann::json(nullptr)},
         {"tiers", std::move(tiers)},
+        {"release", std::move(release_info)},
+        {"auto_policy", std::move(auto_policy)},
         {"note", last_admin_note_},
         {"detector_last_ran_ms", detector_last_ran_ms_},
         {"detector_age_s",

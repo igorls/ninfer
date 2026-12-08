@@ -29,9 +29,13 @@ PersistentLayout persistent(const execution::ModelProfile& p, const EngineOption
         out.mtp = plan_qsa_cache(b, p.local.qsa, 1, o.max_context, o.max_concurrency, o.kv_cache);
     const bool runtime_shortlist =
         (p.mtp && p.mtp->runtime_shortlist) || dflash2_runtime_shortlist(p, o);
+    const bool live_ple_capable =
+        p.local.size == 1 && NINFER_SHARED_PHYSICAL_MEMORY == 0 &&
+        (p.ple_placement == ple::Placement::Device || p.ple_placement == ple::Placement::Host);
     out.buffers = plan_buffers(
         b, p.config, o, o.prefill_chunk, p.public_tokens, p.local.gdn, p.local.vocabulary,
-        p.local.size, p.ple_placement == ple::Placement::Device, runtime_shortlist);
+        p.local.size, p.ple_placement == ple::Placement::Device || live_ple_capable,
+        runtime_shortlist);
     if (o.purpose == EnginePurpose::Generation)
         out.readout = qwen::plan_distribution_readout(b,
             static_cast<int>((p.config.mtp || p.config.dflash2) ? o.speculative.draft_tokens + 1
@@ -166,11 +170,16 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
                                       o.speculative.draft_tokens * o.max_concurrency *
                                       sizeof(std::int32_t);
     out.pinned_io_bytes = out.persistent.buffers.host_region.bytes;
-    if (out.persistent.buffers.mtp && out.profile->ple_placement != ple::Placement::Device)
+    const bool live_ple_capable =
+        out.profile->local.size == 1 && NINFER_SHARED_PHYSICAL_MEMORY == 0 &&
+        (out.profile->ple_placement == ple::Placement::Device ||
+         out.profile->ple_placement == ple::Placement::Host);
+    if (out.persistent.buffers.mtp &&
+        (out.profile->ple_placement != ple::Placement::Device || live_ple_capable))
         out.pinned_ple_handoff_bytes =
             2ULL * o.speculative.draft_tokens * o.max_concurrency * sizeof(TokenId);
     if ((out.persistent.buffers.mtp || out.persistent.buffers.dflash2) &&
-        out.profile->ple_placement == ple::Placement::Device)
+        (out.profile->ple_placement == ple::Placement::Device || live_ple_capable))
         out.pinned_draft_bytes =
             (o.speculative.draft_tokens + 1) * o.max_concurrency * sizeof(TokenId);
     if (out.persistent.buffers.sampled_ids) {

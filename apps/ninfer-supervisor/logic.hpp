@@ -1406,4 +1406,132 @@ inline bool run_at_login_command_matches(std::string_view stored, std::string_vi
     return !want.empty() && fold(stored) == want;
 }
 
+// Optional automatic VRAM-pressure step-down policy: evicts the engine's PLE table to Host RAM
+// when free VRAM stays below the configured desktop reserve for `release_debounce_s`, and reclaims
+// it back to Device VRAM once enough headroom returns for `reclaim_cooldown_s`. Never overrides a
+// manual user release.
+struct VramAutoPlePolicy {
+    bool enabled              = false;
+    int release_debounce_s    = 5;
+    int reclaim_cooldown_s    = 60;
+    double reclaim_margin_gib = 2.0;
+    int failure_backoff_s     = 30;
+};
+
+struct AutoPleObservation {
+    bool engine_ready            = false;
+    bool supported               = false;
+    bool ple_released            = false;
+    std::uint64_t ple_held_bytes = 0;
+    std::uint64_t ple_max_bytes  = 0;
+    std::uint64_t reserve_bytes  = 0;
+    std::uint64_t free_bytes     = 0;
+    std::string last_reason;
+};
+
+enum class AutoPleAction {
+    None,
+    Release,
+    Reclaim,
+};
+
+struct AutoPleEvictionController {
+    VramAutoPlePolicy policy;
+    int pressure_seconds        = 0;
+    int clear_seconds           = 0;
+    std::int64_t retry_after_ms = 0;
+    std::string last_error;
+    std::string state = "disabled";
+
+    void set_policy(VramAutoPlePolicy next) {
+        policy = next;
+        if (!policy.enabled) {
+            pressure_seconds = 0;
+            clear_seconds    = 0;
+            retry_after_ms   = 0;
+            last_error.clear();
+            state = "disabled";
+        } else {
+            retry_after_ms = 0;
+            if (state == "disabled") { state = "idle"; }
+        }
+    }
+
+    AutoPleAction tick(const AutoPleObservation& obs, std::int64_t now_ms) {
+        if (!policy.enabled) {
+            pressure_seconds = 0;
+            clear_seconds    = 0;
+            retry_after_ms   = 0;
+            state            = "disabled";
+            return AutoPleAction::None;
+        }
+        if (!obs.engine_ready || !obs.supported) {
+            pressure_seconds = 0;
+            clear_seconds    = 0;
+            state            = "unavailable";
+            return AutoPleAction::None;
+        }
+        if (retry_after_ms > 0 && now_ms < retry_after_ms) {
+            state = "backoff";
+            return AutoPleAction::None;
+        }
+        if (!obs.ple_released && obs.ple_held_bytes > 0) {
+            clear_seconds = 0;
+            if (obs.reserve_bytes > 0 && obs.free_bytes < obs.reserve_bytes) {
+                ++pressure_seconds;
+                state = "pressure";
+                if (pressure_seconds >= std::max(1, policy.release_debounce_s)) {
+                    pressure_seconds = 0;
+                    return AutoPleAction::Release;
+                }
+            } else {
+                pressure_seconds = 0;
+                state            = "idle";
+            }
+            return AutoPleAction::None;
+        }
+        if (obs.ple_released) {
+            pressure_seconds = 0;
+            if (obs.last_reason != "auto_pressure") {
+                clear_seconds = 0;
+                state         = "released_manual";
+                return AutoPleAction::None;
+            }
+            const std::uint64_t margin_bytes =
+                policy.reclaim_margin_gib > 0.0
+                    ? static_cast<std::uint64_t>(policy.reclaim_margin_gib * 1024.0 * 1024.0 * 1024.0)
+                    : 0;
+            const std::uint64_t need_free = obs.ple_max_bytes + obs.reserve_bytes + margin_bytes;
+            if (obs.ple_max_bytes > 0 && obs.free_bytes >= need_free) {
+                ++clear_seconds;
+                state = "reclaiming_wait";
+                if (clear_seconds >= std::max(1, policy.reclaim_cooldown_s)) {
+                    clear_seconds = 0;
+                    return AutoPleAction::Reclaim;
+                }
+            } else {
+                clear_seconds = 0;
+                state         = "released_auto";
+            }
+            return AutoPleAction::None;
+        }
+        pressure_seconds = 0;
+        clear_seconds    = 0;
+        state            = "idle";
+        return AutoPleAction::None;
+    }
+
+    void record_result(bool ok, const std::string& error, std::int64_t now_ms) {
+        if (ok) {
+            last_error.clear();
+            retry_after_ms = 0;
+        } else {
+            last_error = error;
+            retry_after_ms =
+                now_ms + static_cast<std::int64_t>(std::max(1, policy.failure_backoff_s)) * 1000;
+            state = "backoff";
+        }
+    }
+};
+
 } // namespace ninfer::supervisor

@@ -99,9 +99,11 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
         const std::size_t lut_bytes = device_ple_lut_bytes(definition_->ple_parameters());
         placements_.push_back(
             {WeightPlacement::ResidentDevicePle,
-             resident_device_ple.materialization().device_capacity_bytes + lut_bytes +
+             resident_device_ple.materialization().device_capacity_bytes +
+                 resident_device_ple.ple_materialization().device_capacity_bytes + lut_bytes +
                  dflash2_bytes,
-             resident_device_ple.materialization().host_capacity_bytes});
+             resident_device_ple.materialization().host_capacity_bytes +
+                 resident_device_ple.ple_materialization().host_capacity_bytes});
     }
     const bool allow_host_ple =
         (options.ple_placement == PlePlacement::Auto ||
@@ -242,10 +244,14 @@ void Startup::describe_load(LoadSummary& summary, const ModelShard& model) const
         for (const auto& shard : (*disk)->parameters().shards) bytes += shard.geometry.bytes;
         summary.ple = PleLoadSummary{ResolvedPlePlacement::Disk, bytes};
     } else if (const auto* device = std::get_if<DevicePleTable>(&table)) {
-        std::uint64_t bytes = device->decode.size();
-        for (const auto& shard : model.definition().ple_parameters().shards)
-            bytes += shard.geometry.bytes;
-        summary.ple = PleLoadSummary{ResolvedPlePlacement::Device, bytes};
+        const auto& ple_stats = model.ple_load_stats();
+        summary.artifact_bytes_read += ple_stats.read_bytes;
+        summary.host_to_device_bytes += ple_stats.h2d_bytes;
+        summary.upload_seconds += ple_stats.upload_seconds;
+        summary.device_object_count += ple_stats.device_object_count;
+        summary.max_rank_staging_bytes =
+            std::max(summary.max_rank_staging_bytes, ple_stats.peak_staging_bytes);
+        summary.ple = PleLoadSummary{ResolvedPlePlacement::Device, device->vram_bytes()};
     }
 }
 

@@ -667,6 +667,8 @@ void HttpServer::register_routes() {
     server_.Get("/admin/vram", [this](const httplib::Request& req, httplib::Response& res) {
         handle_admin_vram(req, res);
     });
+    post("/admin/vram/release", &HttpServer::handle_admin_vram_release);
+    post("/admin/vram/reclaim", &HttpServer::handle_admin_vram_reclaim);
     server_.Get("/admin/stats", [this](const httplib::Request& req, httplib::Response& res) {
         handle_admin_stats(req, res);
     });
@@ -824,6 +826,25 @@ void HttpServer::handle_admin_vram(const httplib::Request&, httplib::Response& r
     plan["context_capacity_automatic"] = engine.context_capacity.mode == ContextCapacityMode::Automatic;
     plan["requested_concurrency"] = budget.requested_concurrency;
     plan["effective_concurrency"] = engine.max_concurrency;
+    const auto ple_status = service_->ple_residency_status();
+    nlohmann::json tiers  = nlohmann::json::array();
+    if (ple_status.supported || ple_status.max_bytes > 0 || ple_status.host_bytes > 0) {
+        tiers.push_back(
+            {{"name", "ple"},
+             {"released", ple_status.released},
+             {"held_bytes", ple_status.held_bytes},
+             {"min_bytes", 0},
+             {"max_bytes", ple_status.max_bytes},
+             {"reclaimable_bytes",
+              (ple_status.supported && !ple_status.released) ? ple_status.held_bytes : 0},
+             {"host_bytes", ple_status.host_bytes}});
+    }
+    std::string last_transition, last_reason;
+    {
+        std::lock_guard lock(vram_transition_mutex_);
+        last_transition = last_vram_transition_;
+        last_reason     = last_vram_reason_;
+    }
     nlohmann::json body = {
         {"schema_version", 2},
         {"model_id", served_model_names_.id},
@@ -850,14 +871,111 @@ void HttpServer::handle_admin_vram(const httplib::Request&, httplib::Response& r
         {"context", std::move(context)},
         {"options",
          {{"max_concurrency", engine.max_concurrency}, {"vision", engine.enable_vision}}},
-        // Stated rather than implied: nothing here frees memory. A caller that wants device
-        // memory back has one option today, which is to stop the process.
+        {"tiers", std::move(tiers)},
+        {"last_transition", last_transition},
+        {"last_reason", last_reason},
         {"release",
-         {{"supported", false},
-          {"reason", "this build allocates device memory once at startup and holds it; no "
-                     "residency path exists to release and rebuild it"}}}};
+         {{"supported", ple_status.supported},
+          {"reason", ple_status.supported ? std::string{} : ple_status.reason}}}};
 
     res.set_content(body.dump(), "application/json");
+}
+
+void HttpServer::handle_admin_vram_release(const httplib::Request& req, httplib::Response& res) {
+    handle_admin_vram_transition(req, res, true);
+}
+
+void HttpServer::handle_admin_vram_reclaim(const httplib::Request& req, httplib::Response& res) {
+    handle_admin_vram_transition(req, res, false);
+}
+
+void HttpServer::handle_admin_vram_transition(const httplib::Request& req, httplib::Response& res,
+                                              bool release) {
+    const auto model = residency_->peek();
+    if (!model) {
+        write_model_not_resident(res);
+        return;
+    }
+    std::string tier   = "ple";
+    std::string reason = release ? "manual_release" : "manual_reclaim";
+    if (!req.body.empty()) {
+        try {
+            const auto body = nlohmann::json::parse(req.body);
+            if (!body.is_object()) throw std::invalid_argument("body must be a JSON object");
+            if (body.contains("tier")) {
+                if (!body["tier"].is_string())
+                    throw std::invalid_argument("tier must be a string");
+                tier = body["tier"].get<std::string>();
+            }
+            if (body.contains("reason")) {
+                if (!body["reason"].is_string())
+                    throw std::invalid_argument("reason must be a string");
+                reason = body["reason"].get<std::string>();
+            }
+        } catch (const std::exception& e) {
+            ApiError error;
+            error.status  = 400;
+            error.type    = "invalid_request_error";
+            error.message = e.what();
+            write_openai_error(res, error);
+            return;
+        }
+    }
+    if (tier != "ple") {
+        ApiError error;
+        error.status  = 400;
+        error.type    = "invalid_request_error";
+        error.param   = "tier";
+        error.message = "unsupported VRAM tier '" + tier + "'; supported tiers: ple";
+        write_openai_error(res, error);
+        return;
+    }
+    const auto placement_name = [](PlePlacement p) -> const char* {
+        switch (p) {
+        case PlePlacement::Device:
+            return "device";
+        case PlePlacement::Host:
+            return "host";
+        case PlePlacement::Disk:
+            return "disk";
+        default:
+            return "auto";
+        }
+    };
+    try {
+        const auto tr = service_->set_ple_residency(release ? PlePlacement::Host
+                                                            : PlePlacement::Device);
+        if (tr.changed) {
+            std::lock_guard lock(vram_transition_mutex_);
+            last_vram_transition_ = release ? "release" : "reclaim";
+            last_vram_reason_     = reason;
+        }
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(nlohmann::json{{"ok", true},
+                                       {"tier", "ple"},
+                                       {"transition", release ? "release" : "reclaim"},
+                                       {"changed", tr.changed},
+                                       {"previous", placement_name(tr.previous)},
+                                       {"current", placement_name(tr.current)},
+                                       {"held_bytes", tr.held_bytes},
+                                       {"host_bytes", tr.host_bytes},
+                                       {"elapsed_ms", tr.elapsed_ms},
+                                       {"reason", reason}}
+                            .dump(),
+                        "application/json");
+    } catch (const std::invalid_argument& e) {
+        ApiError error;
+        error.status  = 400;
+        error.type    = "invalid_request_error";
+        error.message = e.what();
+        write_openai_error(res, error);
+    } catch (const std::exception& e) {
+        ApiError error;
+        error.status  = 409;
+        error.type    = "conflict_error";
+        error.message = e.what();
+        write_openai_error(res, error);
+    }
 }
 
 void HttpServer::handle_admin_experts(const httplib::Request& req, httplib::Response& res) const {

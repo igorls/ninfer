@@ -96,5 +96,7 @@ public:
     std::optional<qwen::DistributionReadout> readout;
     std::unique_ptr<ple::UploadSlots> ple_upload;
     std::unique_ptr<ple::disk::PrepareService> ple_prepare;
+    ple::UploadMemory active_ple_upload{};
+    std::size_t active_ple_prepare_bytes = 0;
 };
 } // namespace ninfer::models::qwen4_exp

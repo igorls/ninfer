@@ -914,6 +914,85 @@ DashboardServer::ConfigResult DashboardServer::overlay_save_config(const std::st
     return {200, std::move(out)};
 }
 
+DashboardServer::ConfigResult DashboardServer::vram_transition(bool release,
+                                                               const std::string& request_body) {
+    std::string reason = release ? "manual_release" : "manual_reclaim";
+    if (!request_body.empty()) {
+        const auto body = nlohmann::json::parse(request_body, nullptr, false);
+        if (!body.is_object()) {
+            return {400, {{"error", "request body must be a JSON object"}}};
+        }
+        if (body.contains("reason")) {
+            if (!body.at("reason").is_string()) {
+                return {400, {{"error", "reason must be a string"}}};
+            }
+            reason = body.at("reason").get<std::string>();
+        }
+    }
+    const auto resp = post_engine_vram_transition(child_.config().engine, release, reason);
+    if (!resp.reachable) {
+        return {502, {{"error", "engine is not reachable (" + resp.error + ")"}}};
+    }
+    if (resp.status != 200) {
+        return {resp.status,
+                {{"error", resp.error.empty() ? "engine rejected VRAM transition" : resp.error},
+                 {"engine_body", resp.body}}};
+    }
+    collector_.refresh_admin_vram_now();
+    nlohmann::json out = resp.body.is_object() ? resp.body : nlohmann::json::object();
+    out["ok"]           = true;
+    out["vram_control"] = collector_.vram_control_json();
+    return {200, std::move(out)};
+}
+
+DashboardServer::ConfigResult DashboardServer::vram_update_policy(const std::string& request_body) {
+    const auto body = nlohmann::json::parse(request_body, nullptr, false);
+    if (!body.is_object() || !body.contains("enabled") || !body.at("enabled").is_boolean()) {
+        return {400, {{"error", "enabled must be a boolean"}}};
+    }
+    SupervisorConfig next = cfg_;
+    next.vram_policy.enabled = body.at("enabled").get<bool>();
+    if (body.contains("release_debounce_s")) {
+        if (!body.at("release_debounce_s").is_number_integer() ||
+            body.at("release_debounce_s").get<int>() < 1) {
+            return {400, {{"error", "release_debounce_s must be an integer >= 1"}}};
+        }
+        next.vram_policy.release_debounce_s = body.at("release_debounce_s").get<int>();
+    }
+    if (body.contains("reclaim_cooldown_s")) {
+        if (!body.at("reclaim_cooldown_s").is_number_integer() ||
+            body.at("reclaim_cooldown_s").get<int>() < 1) {
+            return {400, {{"error", "reclaim_cooldown_s must be an integer >= 1"}}};
+        }
+        next.vram_policy.reclaim_cooldown_s = body.at("reclaim_cooldown_s").get<int>();
+    }
+    if (body.contains("reclaim_margin_gib")) {
+        if (!body.at("reclaim_margin_gib").is_number() ||
+            body.at("reclaim_margin_gib").get<double>() < 0.0) {
+            return {400, {{"error", "reclaim_margin_gib must be a number >= 0"}}};
+        }
+        next.vram_policy.reclaim_margin_gib = body.at("reclaim_margin_gib").get<double>();
+    }
+    collector_.set_auto_ple_policy(next.vram_policy);
+    std::string persist_warning;
+    if (!cfg_.source_path.empty()) {
+        try {
+            save_config_json(cfg_.source_path, next, cfg_.source_stamp);
+            next.source_stamp = config_file_stamp(cfg_.source_path);
+            cfg_              = next;
+            child_.update_config(next);
+        } catch (const std::exception& ex) {
+            cfg_.vram_policy = next.vram_policy;
+            persist_warning  = ex.what();
+        }
+    } else {
+        cfg_.vram_policy = next.vram_policy;
+    }
+    nlohmann::json out = {{"ok", true}, {"vram_control", collector_.vram_control_json()}};
+    if (!persist_warning.empty()) { out["persist_warning"] = persist_warning; }
+    return {200, std::move(out)};
+}
+
 void DashboardServer::stop() {
     stop_ = true;
     if (server_ != nullptr) { static_cast<httplib::Server*>(server_)->stop(); }
@@ -1151,6 +1230,31 @@ void DashboardServer::run() {
     post_overlay("/api/overlays/unload", &DashboardServer::overlay_unload);
     post_overlay("/api/overlays/default", &DashboardServer::overlay_set_default);
     post_overlay("/api/overlays/config", &DashboardServer::overlay_save_config);
+
+    const auto post_vram = [this, &svr](const char* path, auto fn) {
+        svr.Post(path, [this, fn](const httplib::Request& req, httplib::Response& res) {
+            if (!control_allowed(req.remote_addr)) {
+                res.status = 403;
+                res.set_content(nlohmann::json{{"error", "VRAM control is loopback-only"}}.dump(),
+                                "application/json; charset=utf-8");
+                return;
+            }
+            if (!supervisor_control_header_ok(
+                    req.get_header_value(std::string(kSupervisorControlHeader)))) {
+                res.status = 403;
+                res.set_content(nlohmann::json{{"error", "missing X-NInfer-Supervisor header"}}.dump(),
+                                "application/json; charset=utf-8");
+                return;
+            }
+            const ConfigResult result = fn(req.body);
+            res.status                = result.status;
+            res.set_header("Cache-Control", "no-store");
+            res.set_content(result.body.dump(), "application/json; charset=utf-8");
+        });
+    };
+    post_vram("/api/vram/release", [this](const std::string& body) { return vram_transition(true, body); });
+    post_vram("/api/vram/reclaim", [this](const std::string& body) { return vram_transition(false, body); });
+    post_vram("/api/vram/policy", [this](const std::string& body) { return vram_update_policy(body); });
 
     // The dashboard's API test bench: the engine's own routes, with the supervisor's
     // key, from the dashboard's origin.

@@ -1,7 +1,10 @@
 #include "models/qwen4_exp/program/internal.h"
+#include "core/device_memory.h"
+#include "core/platform.h"
 #include "core/startup.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <string_view>
 #include <type_traits>
@@ -179,6 +182,190 @@ bool RankProgramImpl::can_discard(runtime::ExecutionTicket ticket) const {
            (compute->phase == ComputePhase::Decision && !compute->decision);
 }
 
+PleResidencyStatus RankProgramImpl::ple_residency_status() const {
+    PleResidencyStatus out;
+    const auto& ple_params = parameters.model.definition().ple_parameters();
+    const auto& table      = parameters.model.ple_table();
+    if (std::holds_alternative<DevicePleTable>(table)) {
+        out.current    = PlePlacement::Device;
+        out.released   = false;
+        out.held_bytes = parameters.model.device_ple_bytes();
+        out.max_bytes  = out.held_bytes;
+    } else if (std::holds_alternative<std::shared_ptr<const ple::host::Table>>(table)) {
+        out.current    = PlePlacement::Host;
+        out.released   = true;
+        out.host_bytes = parameters.model.host_ple_bytes();
+        try {
+            out.max_bytes = ple::host::Table::device_backing_bytes(ple_params);
+        } catch (const std::exception&) {
+            out.supported = false;
+            out.reason    = "PLE shard layout cannot be promoted to Device PLE";
+            return out;
+        }
+    } else {
+        out.current   = PlePlacement::Disk;
+        out.released  = true;
+        out.supported = false;
+        out.reason    = "Disk PLE does not support live Host/Device PLE transitions";
+        return out;
+    }
+    if constexpr (NINFER_SHARED_PHYSICAL_MEMORY != 0) {
+        out.supported = false;
+        out.reason    = "live PLE eviction is unsupported on unified-memory devices";
+        return out;
+    }
+    if (parallel) {
+        out.supported = false;
+        out.reason    = "live PLE eviction requires single-rank execution";
+        return out;
+    }
+    if (parameters.dflash2_drafter) {
+        out.supported = false;
+        out.reason    = "DFlash2 requires Resident Device PLE";
+        return out;
+    }
+    if (shape.lookup_min_match != 0) {
+        out.supported = false;
+        out.reason    = "lookup drafts require Resident Device PLE";
+        return out;
+    }
+    if (!resources.buffers().ple_embedding) {
+        out.supported = false;
+        out.reason    = "execution plan did not reserve dual-mode PLE staging";
+        return out;
+    }
+    if (const auto* ov = parameters.model.overlays()) {
+        for (const auto& slot : ov->list_overlays()) {
+            if (slot.kind == OverlayKind::PleEngramV1) {
+                out.supported = false;
+                out.reason    = "cannot evict PLE while a ple_engram_v1 overlay is mounted (" +
+                             slot.id + ")";
+                return out;
+            }
+        }
+    }
+    out.supported = true;
+    return out;
+}
+
+PleResidencyTransition RankProgramImpl::set_ple_residency(ModelShard& model, PlePlacement target,
+                                                          std::size_t desktop_reserve_bytes,
+                                                          std::size_t headroom_bytes) {
+    if (target != PlePlacement::Host && target != PlePlacement::Device)
+        throw std::invalid_argument("live PLE residency target must be 'host' or 'device'");
+    if (compute || context)
+        throw std::logic_error("live PLE residency transition requires an idle program");
+    const auto status = ple_residency_status();
+    if (!status.supported) throw std::invalid_argument(status.reason);
+    if (target == status.current) {
+        return {.changed    = false,
+                .previous   = status.current,
+                .current    = status.current,
+                .held_bytes = status.held_bytes,
+                .host_bytes = status.host_bytes,
+                .elapsed_ms = 0.0};
+    }
+
+    const auto& ple_params = model.definition().ple_parameters();
+    const auto snapshot    = device_memory_snapshot(device.device());
+    if (target == PlePlacement::Host) {
+        if (const auto* ov = model.overlays()) {
+            for (const auto& slot : ov->list_overlays()) {
+                if (slot.kind == OverlayKind::PleEngramV1)
+                    throw std::runtime_error(
+                        "cannot evict PLE to Host while a ple_engram_v1 overlay is mounted (" +
+                        slot.id + ")");
+            }
+        }
+        const auto needed_host =
+            ple::host::Table::memory_bytes(ple_params) + ple::host::kHostReserveBytes;
+        if (snapshot.system_available_bytes < needed_host)
+            throw std::runtime_error("insufficient Host RAM to evict PLE while preserving the "
+                                     "8 GiB OS reserve");
+    } else {
+        const auto needed_vram =
+            ple::host::Table::device_backing_bytes(ple_params) + desktop_reserve_bytes +
+            headroom_bytes;
+        if (snapshot.free_bytes < needed_vram)
+            throw std::runtime_error("insufficient free GPU VRAM to reclaim PLE onto the device "
+                                     "while preserving desktop reserve and headroom");
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    resources.synchronize();
+    release_graphs();
+
+    const auto install_host_pipeline = [&] {
+        const auto& host_table =
+            *std::get<std::shared_ptr<const ple::host::Table>>(model.ple_table());
+        resources.ple_upload = std::make_unique<ple::UploadSlots>(
+            device, resources.plan.ple.max_positions, 2,
+            parameters.profile->config.text.ple.embedding);
+        resources.ple_prepare = std::make_unique<ple::disk::PrepareService>(
+            host_table, parameters.profile->config.text.ple.eos, resources.plan.ple,
+            resources.ple_upload->host_slots());
+        resources.active_ple_upload        = resources.ple_upload->memory();
+        resources.active_ple_prepare_bytes = resources.ple_prepare->memory_bytes();
+        host_ple                           = std::make_unique<PlePipeline>(resources, device);
+    };
+    const auto teardown_host_pipeline = [&] {
+        if (host_ple) {
+            host_ple->drain();
+            host_ple.reset();
+        }
+        resources.ple_prepare.reset();
+        resources.synchronize();
+        resources.ple_upload.reset();
+        resources.active_ple_upload        = {};
+        resources.active_ple_prepare_bytes = 0;
+    };
+    const auto rebuild_graphs = [&] {
+        if (!shape.cuda_graph) return;
+        (void)initialize_graphs(GraphPreparationMode::Capture);
+        prepare_overlay_graphs();
+    };
+
+    if (target == PlePlacement::Host) {
+        try {
+            model.evict_ple_to_host(device.transfer_view());
+            install_host_pipeline();
+            rebuild_graphs();
+        } catch (...) {
+            if (std::holds_alternative<DevicePleTable>(model.ple_table())) {
+                try {
+                    teardown_host_pipeline();
+                    rebuild_graphs();
+                } catch (...) {}
+            }
+            throw;
+        }
+    } else {
+        teardown_host_pipeline();
+        try {
+            model.reclaim_ple_to_device(device);
+            rebuild_graphs();
+        } catch (...) {
+            if (std::holds_alternative<std::shared_ptr<const ple::host::Table>>(model.ple_table())) {
+                try {
+                    install_host_pipeline();
+                    rebuild_graphs();
+                } catch (...) {}
+            }
+            throw;
+        }
+    }
+    resources.synchronize();
+    const auto elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const auto after = ple_residency_status();
+    return {.changed    = true,
+            .previous   = status.current,
+            .current    = after.current,
+            .held_bytes = after.held_bytes,
+            .host_bytes = after.host_bytes,
+            .elapsed_ms = elapsed_ms};
+}
+
 } // namespace ninfer::models::qwen4_exp::detail
 
 namespace ninfer::models::qwen4_exp {
@@ -201,6 +388,16 @@ bool RankProgram::needs_overlay_graph_refresh() const {
 void RankProgram::prepare_overlay_graphs() { impl_->prepare_overlay_graphs(); }
 
 void RankProgram::release_overlay_graphs_if_unused() { impl_->release_overlay_graphs_if_unused(); }
+
+PleResidencyStatus RankProgram::ple_residency_status() const {
+    return impl_->ple_residency_status();
+}
+
+PleResidencyTransition RankProgram::set_ple_residency(ModelShard& model, PlePlacement target,
+                                                      std::size_t desktop_reserve_bytes,
+                                                      std::size_t headroom_bytes) {
+    return impl_->set_ple_residency(model, target, desktop_reserve_bytes, headroom_bytes);
+}
 
 RankProgram::~RankProgram() = default;
 

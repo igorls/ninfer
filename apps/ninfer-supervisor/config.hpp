@@ -468,6 +468,8 @@ struct SupervisorConfig {
     std::string overlays_dir;
     std::vector<std::string> autoload_overlays; // "id=path" entries
     std::string default_overlay;                // spec string ("" = Stock)
+    // Optional automatic VRAM-pressure PLE eviction policy.
+    VramAutoPlePolicy vram_policy;
 };
 
 // Synchronizes `--overlay` and `--default-overlay` flags in engine launch args so restarts
@@ -557,6 +559,13 @@ inline nlohmann::json config_to_json(const SupervisorConfig& cfg) {
         out["overlays"] = {{"overlays_dir", cfg.overlays_dir},
                            {"autoload_overlays", cfg.autoload_overlays},
                            {"default_overlay", cfg.default_overlay}};
+    }
+    if (cfg.vram_policy.enabled || cfg.vram_policy.release_debounce_s != 5 ||
+        cfg.vram_policy.reclaim_cooldown_s != 60 || cfg.vram_policy.reclaim_margin_gib != 2.0) {
+        out["vram_policy"] = {{"auto_ple_eviction", cfg.vram_policy.enabled},
+                              {"release_debounce_s", cfg.vram_policy.release_debounce_s},
+                              {"reclaim_cooldown_s", cfg.vram_policy.reclaim_cooldown_s},
+                              {"reclaim_margin_gib", cfg.vram_policy.reclaim_margin_gib}};
     }
     return out;
 }
@@ -709,6 +718,16 @@ inline SupervisorConfig load_config_json(const std::string& json_text,
                 }
             }
         }
+    }
+    if (body.contains("vram_policy") && body.at("vram_policy").is_object()) {
+        const auto& vp = body.at("vram_policy");
+        cfg.vram_policy.enabled = vp.value("auto_ple_eviction", false);
+        cfg.vram_policy.release_debounce_s =
+            std::max(1, vp.value("release_debounce_s", 5));
+        cfg.vram_policy.reclaim_cooldown_s =
+            std::max(1, vp.value("reclaim_cooldown_s", 60));
+        cfg.vram_policy.reclaim_margin_gib =
+            std::max(0.0, vp.value("reclaim_margin_gib", 2.0));
     }
     if (body.contains("frontends")) { cfg.frontends = parse_frontends(body.at("frontends")); }
     if (body.contains("supervisor") && body.at("supervisor").is_object()) {

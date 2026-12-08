@@ -128,6 +128,40 @@ std::size_t ModelShard::metadata_bytes() const {
     return bytes;
 }
 
+void ModelShard::evict_ple_to_host(CudaExecutionView transfer) {
+    auto* table = std::get_if<DevicePleTable>(&ple_);
+    if (!table) throw std::logic_error("PLE is not currently resident on the GPU");
+    if (ple_patch_state_ && !ple_patch_state_->overlays.empty())
+        throw std::logic_error(
+            "cannot evict PLE while sparse in-VRAM PLE row patches are active");
+    const auto& params = definition_->ple_parameters();
+    std::shared_ptr<const ple::host::Table> host_table;
+    std::visit(
+        [&](const auto& shards) {
+            host_table = std::make_shared<const ple::host::Table>(params, shards, transfer);
+        },
+        table->shards);
+    // Replace variant: destroys DevicePleTable (calling cudaFree on its dedicated DeviceBuffer).
+    ple_patch_state_.reset();
+    ple_               = std::move(host_table);
+    rank_.ple_placement = ple::Placement::Host;
+}
+
+void ModelShard::reclaim_ple_to_device(DeviceContext& device) {
+    const auto* host_ptr = std::get_if<std::shared_ptr<const ple::host::Table>>(&ple_);
+    if (!host_ptr || !*host_ptr)
+        throw std::logic_error("PLE is not currently resident in Host RAM");
+    const auto& params = definition_->ple_parameters();
+    DevicePleTable dev_table;
+    DeviceBuffer pages;
+    (*host_ptr)->upload_to_device(params, device, pages, dev_table.decode, dev_table.shards);
+    dev_table.backing_bytes = pages.size();
+    dev_table.backing.emplace<DeviceBuffer>(std::move(pages));
+    // Replace variant: frees the 10.7 GiB Host RAM table.
+    ple_                = std::move(dev_table);
+    rank_.ple_placement = ple::Placement::Device;
+}
+
 std::size_t ModelShard::patch_ple_rows(std::string_view overlay_id,
                                        std::span<const PleRowPatch> rows,
                                        CudaExecutionView transfer) {
