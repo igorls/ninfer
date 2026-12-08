@@ -134,6 +134,17 @@ struct ContextCostSummary {
     std::filesystem::path preset_path;
 };
 
+enum class ResolvedPlePlacement : std::uint8_t {
+    Disk,
+    Host,
+    Device,
+};
+
+struct PleLoadSummary {
+    ResolvedPlePlacement placement = ResolvedPlePlacement::Disk;
+    std::uint64_t bytes            = 0;
+};
+
 struct LoadSummary {
     std::string architecture;
     std::string model_name;
@@ -151,6 +162,7 @@ struct LoadSummary {
     // active RoPE scaling (equal when no scaling is selected).
     std::uint32_t native_context    = 0;
     std::uint32_t position_capacity = 0;
+    std::optional<PleLoadSummary> ple;
     ContextCostSummary context_cost;
 };
 

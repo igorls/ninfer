@@ -109,6 +109,8 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
     auto storage = artifact::plan_materialization(reader, requests);
     if (ple_placement == ple::Placement::Disk && !table)
         table = std::make_shared<const ple::disk::Table>(reader, definition->ple_parameters());
+    else if (ple_placement != ple::Placement::Disk)
+        table.reset();
     auto rank = plan_single_rank(*definition, ple_placement);
     return {reader,           std::move(definition), std::move(storage), std::move(devices),
             std::move(banks), std::move(table),      std::move(rank)};
@@ -177,7 +179,7 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
     auto banks = moe::bind_banks(definition->expert_banks(), backing, plan.bank_devices_);
     auto out = std::unique_ptr<ModelShard>(new ModelShard(std::move(definition), std::move(backing),
                                                           std::move(bound), std::move(banks),
-                                                          std::move(plan.ple_)));
+                                                          PleTable{std::move(plan.ple_)}));
     out->rank_ = std::move(plan.rank_);
     if (out->rank_.ple_placement == ple::Placement::Device) {
         out->ple_ = build_device_ple_table(
@@ -186,6 +188,9 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
                 return out->backing_.device_parent(
                     out->definition_->ple_parameters().shards.at(shard_id).object);
             });
+    } else if (out->rank_.ple_placement == ple::Placement::Host) {
+        out->ple_ = std::make_shared<const ple::host::Table>(*plan.reader_,
+                                                             out->definition_->ple_parameters());
     }
     out->overlays_ = std::make_unique<OverlayRegistry>(out->definition_->config(),
                                                        out->definition_->artifact_id(), device);

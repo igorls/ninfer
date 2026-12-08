@@ -14,7 +14,8 @@ add_library(ninfer_model_loading STATIC
   common/weights.cpp
   common/moe/weights.cpp
   qwen4_exp/ple/parameters.cpp
-  qwen4_exp/ple/disk/table.cpp)
+  qwen4_exp/ple/disk/table.cpp
+  qwen4_exp/ple/host/table.cpp)
 ninfer_internal_includes(ninfer_model_loading)
 target_link_libraries(ninfer_model_loading PUBLIC ninfer_artifact ninfer_text ninfer_ops ninfer_deployment ninfer_qwen4_dflash2)
 target_compile_definitions(ninfer_model_loading PUBLIC
@@ -96,7 +97,8 @@ add_library(ninfer_model_execution STATIC
   qwen4_exp/ple/hash.cpp
   qwen4_exp/ple/upload.cpp
   qwen4_exp/ple/disk/row_reader.cpp
-  qwen4_exp/ple/disk/prepare.cpp)
+  qwen4_exp/ple/disk/prepare.cpp
+  qwen4_exp/ple/host/row_decoder.cpp)
 ninfer_internal_includes(ninfer_model_execution)
 target_link_libraries(ninfer_model_execution
   PUBLIC ninfer_model_loading ninfer_model_control ninfer_ops ninfer_runtime_support)

@@ -91,6 +91,8 @@ ninfer::PlePlacement convert_ple_placement(uint8_t value) {
         return ninfer::PlePlacement::Device;
     case NINFER_PLE_DISK:
         return ninfer::PlePlacement::Disk;
+    case NINFER_PLE_HOST:
+        return ninfer::PlePlacement::Host;
     default:
         throw std::invalid_argument("unknown NinferPlePlacement value");
     }

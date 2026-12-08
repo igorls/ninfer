@@ -79,6 +79,16 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
         if (ple_prepare->memory_bytes() != plan.ple_prepare_bytes ||
             ple_upload->memory().device_bytes != plan.ple_upload.device_bytes)
             throw std::logic_error("PLE allocated capacity differs from the execution plan");
+    } else if (const auto* host_table =
+                   std::get_if<std::shared_ptr<const ple::host::Table>>(&p.model.ple_table());
+               host_table && *host_table) {
+        ple_upload = std::make_unique<ple::UploadSlots>(device, plan.ple.max_positions, 2,
+                                                        p.profile->config.text.ple.embedding);
+        ple_prepare = std::make_unique<ple::disk::PrepareService>(
+            **host_table, p.profile->config.text.ple.eos, plan.ple, ple_upload->host_slots());
+        if (ple_prepare->memory_bytes() != plan.ple_prepare_bytes ||
+            ple_upload->memory().device_bytes != plan.ple_upload.device_bytes)
+            throw std::logic_error("PLE allocated capacity differs from the execution plan");
     }
     if (plan.persistent.buffers.mtp) {
         const auto& tail = *plan.persistent.buffers.mtp;

@@ -43,6 +43,8 @@ public:
         return definition_;
     }
 
+    void describe_load(LoadSummary&, const ModelShard&) const;
+
     std::shared_ptr<const execution::ModelProfile> profile;
 private:
     [[nodiscard]] std::shared_ptr<const BatchExecutionPlan> batches(const EngineOptions&) const;
@@ -50,11 +52,13 @@ private:
     std::shared_ptr<const BatchExecutionPlan> batches_;
     std::vector<WeightCandidate> placements_;
     std::shared_ptr<const execution::ModelProfile> profile_disk_;
+    std::shared_ptr<const execution::ModelProfile> profile_host_;
     std::shared_ptr<const execution::ModelProfile> profile_device_;
     std::shared_ptr<const moe::Plan> offload_;
     const artifact::Reader& reader_;
     std::shared_ptr<const ModelDefinition> definition_;
     std::shared_ptr<const ple::disk::Table> table_;
+    std::size_t host_table_bytes_ = 0;
 };
 
 [[nodiscard]] qwen::Frontend create_frontend(const ModelDefinition&, const EngineOptions&);

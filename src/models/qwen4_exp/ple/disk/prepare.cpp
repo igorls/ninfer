@@ -1,6 +1,7 @@
 #include "models/qwen4_exp/ple/disk/prepare.h"
 
 #include "models/qwen4_exp/ple/hash.h"
+#include "models/qwen4_exp/ple/host/row_decoder.h"
 
 #include "ninfer/types.h"
 
@@ -8,6 +9,7 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ninfer::models::qwen4_exp::ple::disk {
 namespace {
@@ -40,6 +42,19 @@ void check_ids(std::span<const std::int32_t> ids) {
         if (id < 0) throw std::invalid_argument("negative PLE token ID");
 }
 
+void check_capacity(const PrepareOptions& options, std::uint32_t slots) {
+    if (!options.max_positions || !options.max_rows || options.max_rows > options.max_positions ||
+        options.max_positions > UINT32_MAX / kHeads || !slots)
+        throw std::invalid_argument("invalid PLE preparation capacity");
+}
+
+std::size_t window_arrays(const PrepareOptions& options, std::uint32_t slots) noexcept {
+    return std::size_t(slots) *
+           (std::size_t(options.max_positions) * sizeof(std::int32_t) +
+            std::size_t(options.max_rows) *
+                (sizeof(SequenceIdentity) + 4 * sizeof(std::uint32_t) + sizeof(std::uint8_t)));
+}
+
 } // namespace
 
 struct PrepareService::Impl {
@@ -59,26 +74,24 @@ struct PrepareService::Impl {
         bool drained = true;
     };
 
-    const Table& table;
     const std::uint32_t embedding_elements;
     const std::size_t embedding_bytes;
+    const HashControls hash;
     const std::int32_t eos;
     const PrepareOptions options;
     mutable std::mutex mutex;
     std::vector<Window> windows;
-    RowReader reader;
+    std::optional<RowReader> disk_reader;
+    std::optional<host::RowDecoder> host_reader;
     std::vector<std::thread> workers;
     std::exception_ptr fatal;
-    bool stopping = false;
+    bool stopping = false, host_pending = false;
 
-    Impl(const Table& table, std::int32_t eos, PrepareOptions options,
-         std::span<const MemorySpan> outputs)
-        : table(table), embedding_elements(table.parameters().embedding_elements()),
-          embedding_bytes(table.parameters().embedding_bytes()), eos(eos),
-          options(checked_options(std::move(options), outputs, eos, embedding_bytes)),
-          windows(outputs.size()),
-          reader(table, outputs.size(), this->options.max_positions * kHeads,
-                 this->options.io_depth, this->options.cache_bytes) {
+    Impl(std::uint32_t embedding_elements, std::size_t embedding_bytes, const HashControls& hash,
+         std::int32_t eos, PrepareOptions options, std::span<const MemorySpan> outputs)
+        : embedding_elements(embedding_elements), embedding_bytes(embedding_bytes), hash(hash),
+          eos(eos), options(checked_options(std::move(options), outputs, eos, embedding_bytes)),
+          windows(outputs.size()) {
         for (std::size_t i = 0; i < windows.size(); ++i) {
             windows[i].output = outputs[i];
             windows[i].ids.resize(this->options.max_positions);
@@ -89,6 +102,23 @@ struct PrepareService::Impl {
             windows[i].offsets.resize(this->options.max_rows);
             windows[i].seen.resize(this->options.max_rows);
         }
+    }
+
+    Impl(const host::Table& table, std::int32_t eos, PrepareOptions options,
+         std::span<const MemorySpan> outputs)
+        : Impl(table.embedding_elements(), table.embedding_bytes(), table.hash(), eos,
+               std::move(options), outputs) {
+        host_reader.emplace(table, static_cast<std::uint32_t>(outputs.size()),
+                            this->options.max_positions * kHeads, this->options.affinity);
+    }
+
+    Impl(const Table& table, std::int32_t eos, PrepareOptions options,
+         std::span<const MemorySpan> outputs)
+        : Impl(table.parameters().embedding_elements(), table.parameters().embedding_bytes(),
+               table.parameters().hash, eos, std::move(options), outputs) {
+        disk_reader.emplace(table, static_cast<std::uint32_t>(outputs.size()),
+                            this->options.max_positions * kHeads, this->options.io_depth,
+                            this->options.cache_bytes);
         std::optional<CpuTopology> topology;
         if (!this->options.affinity.empty()) {
             topology.emplace();
@@ -103,11 +133,12 @@ struct PrepareService::Impl {
     }
 
     ~Impl() {
+        if (!disk_reader) return;
         {
             std::lock_guard lock(mutex);
             stopping = true;
         }
-        reader.wake();
+        disk_reader->wake();
         cpu_detail::join_workers(workers);
     }
 
@@ -119,15 +150,24 @@ struct PrepareService::Impl {
         return w;
     }
 
+    // Resident workers only access RowDecoder work and disjoint outputs. The disk I/O
+    // thread also advances these windows and therefore shares the control lock.
+    auto control_lock() const {
+        std::unique_lock lock(mutex, std::defer_lock);
+        if (disk_reader) lock.lock();
+        return lock;
+    }
+
     static WindowSnapshot snapshot(const Window& w) { return {w.status, w.drained, w.error}; }
 
     std::optional<Ticket> prepare(std::uint32_t tokens, std::uint32_t physical_rows,
                                   std::span<const InputRow> rows, bool required, bool ragged);
 
-    bool tick() {
-        // This bounded critical section serializes control changes with all E writers.
-        // No mutex is held while waiting for disk completion or caller input.
-        std::lock_guard lock(mutex);
+    template <class Reader>
+    bool tick(Reader& reader) {
+        constexpr bool on_host = std::is_same_v<Reader, host::RowDecoder>;
+        // Disk writes only under the control mutex. Host pool writes disjoint rows and
+        // must retire before the control thread can trim or reuse their slot.
         for (std::uint32_t i = 0; i < windows.size(); ++i) {
             auto& w = windows[i];
             if (!w.allocated) continue;
@@ -155,7 +195,7 @@ struct PrepareService::Impl {
                 reader.prioritize(i);
                 w.promoted = true;
             }
-            if (w.sealed && !w.seal_applied) {
+            if (w.sealed && !w.seal_applied && (!on_host || reader.drained(i))) {
                 for (std::uint32_t b = 0; b < w.batch; ++b) {
                     const auto first = b * w.tokens + w.valid[b];
                     const auto end   = (b + 1) * w.tokens;
@@ -168,30 +208,37 @@ struct PrepareService::Impl {
             }
         }
         reader.pump();
-        std::size_t budget = 32;
+        std::size_t budget = on_host ? SIZE_MAX : 32;
         for (bool required : {true, false}) {
             for (std::uint32_t i = 0; i < windows.size() && budget; ++i) {
                 auto& w = windows[i];
                 if (!w.allocated || w.released || w.cancelled || w.required != required) continue;
+                if constexpr (on_host) {
+                    if (!reader.drained(i) || reader.error(i)) continue;
+                }
                 const auto segments = w.ragged ? w.logical_rows : w.batch;
                 for (std::uint32_t b = 0; b < segments && budget; ++b) {
-                    const auto end   = w.sealed ? w.valid[b] : w.known[b];
-                    const auto start = w.planned[b];
-                    if (start >= end) continue;
-                    const auto count  = std::min<std::size_t>(budget, end - start);
-                    const auto offset = w.ragged ? w.offsets[b] : b * w.tokens;
-                    const auto* ids   = w.ids.data() + offset;
-                    const std::array tail{start >= 2 ? ids[start - 2]
-                                                     : (start == 1 ? w.identities[b].raw_tail[1]
-                                                                   : w.identities[b].raw_tail[0]),
-                                          start ? ids[start - 1] : w.identities[b].raw_tail[1]};
-                    std::array<std::uint32_t, 32 * kHeads> rows;
-                    hash_tokens({ids + start, count}, tail, eos, table.parameters().hash,
-                                std::span(rows).first(count * kHeads));
-                    for (std::size_t r = 0; r < count * kHeads; ++r)
-                        reader.request(i, (offset + start) * kHeads + r, rows[r]);
-                    w.planned[b] += count;
-                    budget -= count;
+                    const auto end = w.sealed ? w.valid[b] : w.known[b];
+                    while (budget && w.planned[b] < end) {
+                        const auto start = w.planned[b];
+                        const auto count =
+                            std::min({budget, std::size_t(end - start), std::size_t(32)});
+                        const auto offset = w.ragged ? w.offsets[b] : b * w.tokens;
+                        const auto* ids   = w.ids.data() + offset;
+                        const std::array tail{start >= 2
+                                                  ? ids[start - 2]
+                                                  : (start == 1 ? w.identities[b].raw_tail[1]
+                                                                : w.identities[b].raw_tail[0]),
+                                              start ? ids[start - 1] : w.identities[b].raw_tail[1]};
+                        std::array<std::uint32_t, 32 * kHeads> rows;
+                        hash_tokens({ids + start, count}, tail, eos, hash,
+                                    std::span(rows).first(count * kHeads));
+                        for (std::size_t r = 0; r < count * kHeads; ++r)
+                            reader.request(i, static_cast<std::uint32_t>((offset + start) * kHeads + r),
+                                           rows[r]);
+                        w.planned[b] += static_cast<std::uint32_t>(count);
+                        budget -= count;
+                    }
                 }
             }
         }
@@ -200,20 +247,27 @@ struct PrepareService::Impl {
         for (std::uint32_t i = 0; i < windows.size(); ++i) {
             auto& w = windows[i];
             if (!w.allocated) continue;
-            if (w.bound && !w.error && reader.error(i)) {
-                w.error     = reader.error(i);
+            const bool drained = !w.bound || reader.drained(i);
+            if (auto error = w.bound && !w.cancelled && !w.error && (!on_host || drained)
+                                 ? reader.error(i)
+                                 : std::exception_ptr{}) {
+                w.error     = std::move(error);
                 w.status    = PrepareStatus::Failed;
                 w.cancelled = true;
-                more        = true;
+                if constexpr (on_host) w.cancel_applied = true;
+                more = true;
             }
-            w.drained    = (!w.cancelled || w.cancel_applied) && (!w.bound || reader.drained(i));
-            bool planned = true;
+            w.drained           = (!w.cancelled || w.cancel_applied) && drained;
+            bool planned        = true;
             const auto segments = w.ragged ? w.logical_rows : w.batch;
             for (std::uint32_t b = 0; b < segments; ++b)
                 planned &= w.planned[b] >= (w.sealed ? w.valid[b] : w.known[b]);
-            if (!w.cancelled && w.sealed && planned && !reader.pending(i))
+            if (!w.cancelled && w.seal_applied && planned &&
+                (on_host ? drained : !reader.pending(i)))
                 w.status = PrepareStatus::HostReady;
             if (!w.cancelled && !planned) more = true;
+            if constexpr (on_host)
+                more |= !w.drained || (!w.cancelled && w.sealed && !w.seal_applied);
             if (stopping && w.drained) {
                 if (w.bound) reader.release(i);
                 w.bound = w.allocated = false;
@@ -222,17 +276,32 @@ struct PrepareService::Impl {
         return more || reader.runnable();
     }
 
+    void signal() {
+        if (disk_reader)
+            disk_reader->wake();
+        else
+            host_pending = true;
+    }
+
+    void notify() {
+        if (disk_reader)
+            disk_reader->wake();
+        else
+            host_pending = tick(*host_reader);
+    }
+
     void run() noexcept {
         try {
             for (;;) {
-                const bool more = tick();
+                bool more;
                 {
                     std::lock_guard lock(mutex);
+                    more = tick(*disk_reader);
                     if (stopping && std::none_of(windows.begin(), windows.end(),
                                                  [](const auto& w) { return w.allocated; }))
                         return;
                 }
-                if (!more) reader.wait();
+                if (!more) disk_reader->wait();
             }
         } catch (...) {
             std::lock_guard lock(mutex);
@@ -249,6 +318,10 @@ struct PrepareService::Impl {
 };
 
 PrepareService::PrepareService(const Table& table, std::int32_t eos, PrepareOptions options,
+                               std::span<const MemorySpan> outputs)
+    : impl_(std::make_unique<Impl>(table, eos, std::move(options), outputs)) {}
+
+PrepareService::PrepareService(const host::Table& table, std::int32_t eos, PrepareOptions options,
                                std::span<const MemorySpan> outputs)
     : impl_(std::make_unique<Impl>(table, eos, std::move(options), outputs)) {}
 
@@ -269,7 +342,7 @@ std::optional<Ticket> PrepareService::Impl::prepare(std::uint32_t tokens,
                                                     std::uint32_t physical_rows,
                                                     std::span<const InputRow> rows, bool required,
                                                     bool ragged) {
-    std::lock_guard lock(mutex);
+    const auto lock = control_lock();
     if (fatal) std::rethrow_exception(fatal);
     if (!tokens || rows.empty() || rows.size() > (ragged ? options.max_rows : physical_rows) ||
         physical_rows > options.max_rows ||
@@ -298,7 +371,7 @@ std::optional<Ticket> PrepareService::Impl::prepare(std::uint32_t tokens,
         ++w.generation;
         w.tokens       = tokens;
         w.batch        = physical_rows;
-        w.logical_rows = rows.size();
+        w.logical_rows = static_cast<std::uint32_t>(rows.size());
         w.allocated    = true;
         w.released = w.bound = w.promoted = false;
         w.ragged = w.sealed = w.seal_applied = ragged;
@@ -314,32 +387,32 @@ std::optional<Ticket> PrepareService::Impl::prepare(std::uint32_t tokens,
         std::uint32_t offset = 0;
         for (std::size_t b = 0; b < rows.size(); ++b) {
             w.identities[b] = rows[b].identity;
-            w.known[b]      = rows[b].ids.size();
+            w.known[b]      = static_cast<std::uint32_t>(rows[b].ids.size());
             w.offsets[b]    = offset;
             std::copy(rows[b].ids.begin(), rows[b].ids.end(), w.ids.begin() + offset);
             if (ragged) w.valid[b] = w.known[b];
             offset += ragged ? w.known[b] : tokens;
         }
-        reader.wake();
+        notify();
         return Ticket{slot, w.generation};
     }
     throw std::logic_error("PLE free slot disappeared");
 }
 
 void PrepareService::prioritize(Ticket ticket) {
-    auto& p = *impl_;
-    std::lock_guard lock(p.mutex);
-    auto& w = p.get(ticket);
+    auto& p         = *impl_;
+    const auto lock = p.control_lock();
+    auto& w         = p.get(ticket);
     if (w.cancelled || w.status == PrepareStatus::Failed)
         throw std::invalid_argument("terminal PLE window cannot be prioritized");
     w.required = true;
-    p.reader.wake();
+    p.notify();
 }
 
 void PrepareService::append(Ticket ticket, std::span<const Append> rows) {
-    auto& p = *impl_;
-    std::lock_guard lock(p.mutex);
-    auto& w = p.get(ticket);
+    auto& p         = *impl_;
+    const auto lock = p.control_lock();
+    auto& w         = p.get(ticket);
     if (w.sealed || w.cancelled || w.status != PrepareStatus::Preparing)
         throw std::invalid_argument("PLE window is closed to append");
     std::fill_n(w.seen.begin(), w.logical_rows, 0);
@@ -353,15 +426,15 @@ void PrepareService::append(Ticket ticket, std::span<const Append> rows) {
     for (const auto& row : rows) {
         const auto b = row.batch_row;
         std::copy(row.ids.begin(), row.ids.end(), w.ids.begin() + b * w.tokens + w.known[b]);
-        w.known[b] += row.ids.size();
+        w.known[b] += static_cast<std::uint32_t>(row.ids.size());
     }
-    p.reader.wake();
+    p.signal();
 }
 
 void PrepareService::seal(Ticket ticket, std::span<const std::uint32_t> valid) {
-    auto& p = *impl_;
-    std::lock_guard lock(p.mutex);
-    auto& w = p.get(ticket);
+    auto& p         = *impl_;
+    const auto lock = p.control_lock();
+    auto& w         = p.get(ticket);
     if (w.sealed || w.cancelled || w.status != PrepareStatus::Preparing ||
         valid.size() != w.logical_rows)
         throw std::invalid_argument("invalid PLE seal");
@@ -369,29 +442,31 @@ void PrepareService::seal(Ticket ticket, std::span<const std::uint32_t> valid) {
         if (valid[b] > w.known[b]) throw std::invalid_argument("PLE seal exceeds known IDs");
     std::copy(valid.begin(), valid.end(), w.valid.begin());
     w.sealed = true;
-    p.reader.wake();
+    p.signal();
 }
 
 void PrepareService::cancel(Ticket ticket) {
-    auto& p = *impl_;
-    std::lock_guard lock(p.mutex);
-    auto& w = p.get(ticket);
+    auto& p         = *impl_;
+    const auto lock = p.control_lock();
+    auto& w         = p.get(ticket);
     if (w.cancelled) return;
     w.cancelled      = true;
     w.status         = w.error ? PrepareStatus::Failed : PrepareStatus::Cancelled;
     w.cancel_applied = bool(p.fatal);
     w.drained        = bool(p.fatal);
-    p.reader.wake();
+    p.notify();
 }
 
 WindowSnapshot PrepareService::poll(Ticket ticket) const {
-    std::lock_guard lock(impl_->mutex);
-    return Impl::snapshot(impl_->get(ticket));
+    const auto lock = impl_->control_lock();
+    const auto& w   = impl_->get(ticket);
+    if (impl_->host_pending) impl_->host_pending = impl_->tick(*impl_->host_reader);
+    return Impl::snapshot(w);
 }
 
 HostEmbedding PrepareService::embedding(Ticket ticket) const {
-    std::lock_guard lock(impl_->mutex);
-    const auto& w = impl_->get(ticket);
+    const auto lock = impl_->control_lock();
+    const auto& w   = impl_->get(ticket);
     if (w.cancelled || w.status != PrepareStatus::HostReady)
         throw std::logic_error("PLE embedding is not HostReady");
     return {
@@ -403,44 +478,52 @@ HostEmbedding PrepareService::embedding(Ticket ticket) const {
 }
 
 void PrepareService::release(Ticket ticket) {
-    auto& p = *impl_;
-    std::lock_guard lock(p.mutex);
-    auto& w = p.get(ticket);
+    auto& p         = *impl_;
+    const auto lock = p.control_lock();
+    auto& w         = p.get(ticket);
     if (w.status == PrepareStatus::Preparing || !w.drained ||
         (w.cancelled && !w.cancel_applied && !p.fatal))
         throw std::logic_error("PLE window still has Host work");
+    if (p.host_reader) {
+        if (w.bound) p.host_reader->release(ticket.slot);
+        w.bound = w.allocated = false;
+        return;
+    }
     w.released = true;
     if (p.fatal) w.allocated = false;
-    p.reader.wake();
+    p.notify();
 }
 
 ReadStats PrepareService::stats() const {
-    std::lock_guard lock(impl_->mutex);
-    return impl_->reader.stats();
+    const auto lock = impl_->control_lock();
+    return impl_->disk_reader ? impl_->disk_reader->stats()
+                              : ReadStats{.rows = impl_->host_reader->requested_rows()};
 }
 
 std::size_t PrepareService::memory_bytes() const noexcept {
-    const auto& p = *impl_;
-    return sizeof(Impl) +
-           p.windows.size() *
-               (sizeof(Impl::Window) + std::size_t(p.options.max_positions) * sizeof(std::int32_t) +
-                std::size_t(p.options.max_rows) *
-                    (sizeof(SequenceIdentity) + 4 * sizeof(std::uint32_t) + sizeof(std::uint8_t))) +
-           p.reader.memory_bytes();
+    const auto& p    = *impl_;
+    const auto slots = static_cast<std::uint32_t>(p.windows.size());
+    const auto reader_bytes =
+        p.host_reader ? host::RowDecoder::dynamic_bytes(slots, p.options.max_positions * kHeads)
+                      : p.disk_reader->memory_bytes();
+    return sizeof(Impl) + slots * sizeof(Impl::Window) + window_arrays(p.options, slots) +
+           reader_bytes;
 }
 
 std::size_t PrepareService::memory_bytes(TableGeometry table, const PrepareOptions& options,
                                          std::uint32_t slots) {
-    if (!options.max_positions || !options.max_rows || options.max_rows > options.max_positions ||
-        options.max_positions > UINT32_MAX / kHeads || !slots)
-        throw std::invalid_argument("invalid PLE preparation capacity");
-    return sizeof(Impl) +
-           std::size_t(slots) *
-               (sizeof(Impl::Window) + std::size_t(options.max_positions) * sizeof(std::int32_t) +
-                std::size_t(options.max_rows) *
-                    (sizeof(SequenceIdentity) + 4 * sizeof(std::uint32_t) + sizeof(std::uint8_t))) +
+    check_capacity(options, slots);
+    return sizeof(Impl) + std::size_t(slots) * sizeof(Impl::Window) +
+           window_arrays(options, slots) +
            RowReader::memory_bytes(table, slots, options.max_positions * kHeads, options.io_depth,
                                    options.cache_bytes);
+}
+
+std::size_t PrepareService::host_memory_bytes(const PrepareOptions& options, std::uint32_t slots) {
+    check_capacity(options, slots);
+    return sizeof(Impl) + std::size_t(slots) * sizeof(Impl::Window) +
+           window_arrays(options, slots) +
+           host::RowDecoder::dynamic_bytes(slots, options.max_positions * kHeads);
 }
 
 } // namespace ninfer::models::qwen4_exp::ple::disk

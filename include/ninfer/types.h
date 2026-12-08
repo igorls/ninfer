@@ -207,6 +207,7 @@ enum class PlePlacement : std::uint8_t {
     Auto,
     Disk,
     Device,
+    Host,
 };
 
 struct MoeOptions {

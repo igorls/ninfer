@@ -2528,3 +2528,39 @@ reference checkpoint.
 
 Open: a Windows GPU run, RTX 5090, the reference comparison at image positions, and a
 reference comparison for Flash-Next.
+
+### Upstream port: Qwen4Exp Host-RAM PLE placement (`a9cebd3b3`, `5e1838029`)
+
+Ported upstream's Host-RAM PLE table placement and SIMD NF4 row decode onto `qwen4_exp` with
+native Windows MSVC and Linux support:
+
+- Added `PlePlacement::Host`, C API `NINFER_PLE_HOST = 3`, CLI `--ple-placement auto|device|host|disk`
+  and TOML `engine.ple_placement`, plus resolved PLE placement reporting in `LoadSummary` and
+  startup logs.
+- Implemented `ple::host::Table` (2 MiB aligned backing via `_aligned_malloc`/`_aligned_free` on
+  Windows and `posix_memalign`/`madvise(MADV_HUGEPAGE)` on POSIX, supporting both `NF4_G16_E4M3FN`
+  and `U4Z8_G16_FP16` shards at widths 128 and 160 with upfront scale validation) and the 8-worker
+  `ple::host::RowDecoder` integrated into `ple::disk::PrepareService`.
+- Added runtime-dispatched AVX-512 BW/VL and AVX2 `decode_nf4_row_validated` on both MSVC x64 and
+  GCC/Clang x86-64 (retaining ARM NEON and scalar fallback).
+- `PlePlacement::Auto` now orders candidates `ResidentDevicePle -> ResidentHostPle -> Resident`
+  (and `HostExpertsHostPle -> HostExperts` when CPU expert offload is supported), enforcing an
+  8 GiB Host RAM reserve (`kHostReserveBytes`) before admitting Host PLE so shared desktops do not
+  swap. DFlash2 and lookup drafts continue to require Resident Device PLE.
+
+Source integration & Windows verification (Windows 11, MSVC 19.51, CUDA 13.3, RTX PRO 6000
+Blackwell):
+
+- CPU unit tests pass: `ninfer_nf4_test`, `ninfer_nf4_exact` (184,912 entries),
+  `ninfer_ple_disk_table_test`, `ninfer_ple_disk_prepare_host_test` (both `nf4` and `u4` across
+  single/split fixtures, inline and 64-token parallel `RowDecoder` batches, and corrupt-scale
+  rejection), `ninfer_qwen4_exp_startup_test`, `ninfer_cli_options_test`,
+  `ninfer_serve_options_test`, and `ninfer_fork_startup_options_test`.
+- Real-artifact CLI smoke test on Qwen4-35B-A3B Turbo NVFP4 (`--spec mtp --draft-tokens 2`,
+  `--temperature 0`, `--no-thinking`, `--no-vision`, `--max-tokens 24`): `--ple-placement host`
+  loads `20.0 GiB` device weights + `10.7 GiB` Host PLE (vs `30.9 GiB` device weights + `10.9 GiB`
+  Device PLE), achieves `15/15` MTP2 acceptance (`2.88 tok/step`), and produces 24/24 bit-identical
+  token IDs against `--ple-placement device`.
+
+Open hardware qualification: Linux build/test pass, RTX 5090 throughput/VRAM qualification under
+`--ple-placement host` (and `auto` fallback), and `U4Z8_G16_FP16` real-artifact Host PLE run.

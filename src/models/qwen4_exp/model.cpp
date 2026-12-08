@@ -31,7 +31,7 @@ require_nf4_ple_shards_72(const ModelDefinition& definition, const PleTable& ple
     const auto* table = std::get_if<DevicePleTable>(&ple);
     if (!table) {
         throw PlePatchUnsupportedError(
-            "PLE row patching requires a GPU-resident DevicePleTable (disk PLE is unsupported)");
+            "PLE row patching requires a GPU-resident DevicePleTable (disk/host PLE is unsupported)");
     }
     const auto* shards = std::get_if<std::vector<ops::Nf4EmbeddingShard>>(&table->shards);
     if (!shards || shards->empty()) {
@@ -115,8 +115,7 @@ struct ModelShard::PlePatchState {
 
 ModelShard::ModelShard(std::shared_ptr<const ModelDefinition> definition,
                        artifact::MaterializedArtifact backing, std::vector<BoundWeight> bound,
-                       std::vector<ExpertBankSource> banks,
-                       std::shared_ptr<const ple::disk::Table> ple)
+                       std::vector<ExpertBankSource> banks, PleTable ple)
     : definition_(std::move(definition)), backing_(std::move(backing)), ple_(std::move(ple)),
       bound_(std::move(bound)), banks_(std::move(banks)) {}
 

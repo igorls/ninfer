@@ -473,6 +473,9 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
     set_runtime_desktop_reserve_floor(options.desktop_reserve_bytes);
     summary.device_object_count = stats.device_object_count;
     summary.host_object_count   = stats.host_object_count + definition_stats.host_object_count;
+    if constexpr (requires { setup.describe_load(summary, *instance->model); }) {
+        setup.describe_load(summary, *instance->model);
+    }
     summary.context_cost        = std::move(context_cost.summary);
     summary.cuda_sync_mode      = device.sync_mode();
     const auto& capacity        = memory.context_capacities.front();

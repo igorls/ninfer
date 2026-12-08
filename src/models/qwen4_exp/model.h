@@ -3,6 +3,7 @@
 #include "models/qwen4_exp/definition.h"
 #include "models/qwen4_exp/overlays.h"
 #include "models/qwen4_exp/ple/disk/table.h"
+#include "models/qwen4_exp/ple/host/table.h"
 #include "models/qwen4_exp/parallel/plan.h"
 #include "ninfer/ops/ple.h"
 
@@ -15,7 +16,9 @@ struct DevicePleTable {
     std::variant<std::vector<ops::Nf4EmbeddingShard>, std::vector<ops::U4z8EmbeddingShard>> shards;
 };
 
-using PleTable = std::variant<std::shared_ptr<const ple::disk::Table>, DevicePleTable>;
+using PleTable =
+    std::variant<std::shared_ptr<const ple::disk::Table>, std::shared_ptr<const ple::host::Table>,
+                 DevicePleTable>;
 
 // Local immutable weight storage. Borrowers finish before its backing is released.
 class ModelShard {
@@ -78,8 +81,7 @@ private:
     friend std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                          const StartupObserver*);
     ModelShard(std::shared_ptr<const ModelDefinition>, artifact::MaterializedArtifact,
-               std::vector<BoundWeight>, std::vector<ExpertBankSource>,
-               std::shared_ptr<const ple::disk::Table>);
+               std::vector<BoundWeight>, std::vector<ExpertBankSource>, PleTable);
 
     std::shared_ptr<const ModelDefinition> definition_;
     artifact::MaterializedArtifact backing_;

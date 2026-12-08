@@ -187,7 +187,8 @@ void hashes(const disk::Table& source, const Input& input) {
     }
 }
 
-void host(const disk::Table& source, const Input& input, bool failure) {
+template <class Table>
+void run_host(const Table& source, const Input& input, bool failure) {
     HostBuffer first(input.bytes()), second(input.bytes());
     const std::array outputs{first.span(), second.span()};
     disk::PrepareService service(source, input.eos,
@@ -286,7 +287,8 @@ void host(const disk::Table& source, const Input& input, bool failure) {
     service.release(*zero);
 }
 
-void padded_host(const disk::Table& source, const Input& input) {
+template <class Table>
+void padded_host(const Table& source, const Input& input) {
     constexpr std::uint32_t capacity = 17, logical_rows = 9, physical_rows = 10;
     HostBuffer output(std::size_t(input.tokens) * capacity * kEmbeddingBytes);
     const std::array outputs{output.span()};
@@ -295,8 +297,13 @@ void padded_host(const disk::Table& source, const Input& input) {
                                        .io_depth      = 4,
                                        .cache_bytes   = 512};
     disk::PrepareService service(source, input.eos, options, outputs);
-    require(service.memory_bytes() ==
-                disk::PrepareService::memory_bytes(source.geometry(), options, 1),
+    const auto expected_bytes = [&] {
+        if constexpr (std::is_same_v<Table, host::Table>)
+            return disk::PrepareService::host_memory_bytes(options, 1);
+        else
+            return disk::PrepareService::memory_bytes(source.geometry(), options, 1);
+    }();
+    require(service.memory_bytes() == expected_bytes,
             "PLE metadata capacity is missing from its resource plan");
     std::vector<InputRow> rows(logical_rows, input.rows[0]);
     for (std::uint32_t row = 0; row < logical_rows; ++row) rows[row].identity.sequence += row;
@@ -367,7 +374,8 @@ Ticket prepare_ragged(disk::PrepareService& service, const Input& input) {
     return *ticket;
 }
 
-void ragged_host(const disk::Table& source, const Input& input) {
+template <class Table>
+void ragged_host(const Table& source, const Input& input) {
     HostBuffer output(ragged_tokens * kEmbeddingBytes);
     const std::array outputs{output.span()};
     disk::PrepareService service(
@@ -377,6 +385,36 @@ void ragged_host(const disk::Table& source, const Input& input) {
     const auto embedding = service.embedding(ticket);
     emit(embedding.values.data, embedding.values.bytes);
     service.release(ticket);
+}
+
+void parallel_host_table(const host::Table& source, const Input& input) {
+    // 64 tokens * 16 heads = 1024 rows >= kParallelRows (256), exercising the worker pool.
+    constexpr std::uint32_t tokens = 64;
+    std::vector<std::int32_t> ids(tokens);
+    for (std::uint32_t t = 0; t < tokens; ++t)
+        ids[t] = (t % 3 == 0) ? input.ids[0][t % input.tokens] : static_cast<std::int32_t>(t + 17);
+    const std::array rows{InputRow{input.rows[0].identity, ids}};
+    HostBuffer output(std::size_t(tokens) * kEmbeddingBytes);
+    const std::array outputs{output.span()};
+    const disk::PrepareOptions options{.max_positions = tokens, .max_rows = 1};
+    disk::PrepareService service(source, input.eos, options, outputs);
+    require(service.memory_bytes() == disk::PrepareService::host_memory_bytes(options, 1),
+            "Host PLE parallel memory_bytes mismatch");
+    const auto ticket = service.prepare_ragged(tokens, rows);
+    require(ticket.has_value(), "Host PLE parallel prepare failed");
+    ready(service, *ticket);
+    const auto e      = service.embedding(*ticket);
+    const auto* words = static_cast<const std::uint16_t*>(e.values.data);
+    std::vector<std::uint32_t> expected_rows(tokens * kHeads);
+    hash_tokens(ids, input.rows[0].identity.raw_tail, input.eos, source.hash(), expected_rows);
+    std::array<std::uint16_t, 160> ref{};
+    for (std::size_t r = 0; r < expected_rows.size(); ++r) {
+        source.decode_row(expected_rows[r], ref);
+        require(std::equal(ref.begin(), ref.end(), words + r * 160),
+                "Host PLE parallel RowDecoder output diverged from decode_row");
+    }
+    require(service.stats().rows == tokens * kHeads, "Host PLE stats row count mismatch");
+    service.release(*ticket);
 }
 
 class StreamGate {
@@ -550,6 +588,43 @@ int main(int argc, char** argv) {
             CUDA_CHECK(status);
         }
         Input input;
+        if (mode == "--host-failure") {
+            bool rejected = false;
+            try {
+                artifact::Reader reader(argv[1]);
+                const auto params = load_lookup_parameters(
+                    reader, reader.directory().bindings.at("text/layers/1/ple/table"),
+                    reader.read_object(reader.directory().component("text").resources.at(
+                        "ple_hash_controls")),
+                    {3, 8});
+                (void)host::Table(reader, params);
+            } catch (const artifact::ArtifactError&) { rejected = true; }
+            require(rejected, "Host PLE table accepted a corrupt scale word");
+            return 0;
+        }
+        if (mode == "--host-table") {
+            auto host_source = [&] {
+                artifact::Reader reader(argv[1]);
+                const auto params = load_lookup_parameters(
+                    reader, reader.directory().bindings.at("text/layers/1/ple/table"),
+                    reader.read_object(reader.directory().component("text").resources.at(
+                        "ple_hash_controls")),
+                    {3, 8});
+                host::Table table(reader, params);
+                require(table.memory_bytes() == host::Table::memory_bytes(params),
+                        "Host PLE table memory_bytes mismatch");
+                require(table.read_bytes() > 0, "Host PLE table did not record read_bytes");
+                return table;
+            }();
+            std::array<std::uint16_t, 160> row44{};
+            host_source.decode_row(44, row44);
+            emit(row44.data(), row44.size() * sizeof(std::uint16_t));
+            run_host(host_source, input, false);
+            padded_host(host_source, input);
+            ragged_host(host_source, input);
+            parallel_host_table(host_source, input);
+            return 0;
+        }
         auto source = [&] {
             artifact::Reader reader(argv[1]);
             return disk::Table(
@@ -560,11 +635,11 @@ int main(int argc, char** argv) {
                             {3, 8}));
         }();
         if (mode == "--failure")
-            host(source, input, true);
+            run_host(source, input, true);
         else if (mode == "--host") {
             row_reads(source);
             hashes(source, input);
-            host(source, input, false);
+            run_host(source, input, false);
             padded_host(source, input);
             ragged_host(source, input);
         } else if (mode == "--gpu")

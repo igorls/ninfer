@@ -101,9 +101,12 @@ def check_representation(executable, mode, representation):
             prefix = struct.pack("<160H", *decoded[44]) * 2
             prefix += struct.pack(f"<{B*T*16}I", *(x for row in hashes for x in row))
             assert run(executable, path, mode) == prefix + expected * 2 + packed
+            host_prefix = struct.pack("<160H", *decoded[44])
+            assert run(executable, path, "--host-table") == host_prefix + expected * 2 + packed
             split = Path(directory) / "split.ninfer"
             resegment(path, split)
             assert run(executable, split, mode) == prefix + expected * 2 + packed
+            assert run(executable, split, "--host-table") == host_prefix + expected * 2 + packed
             # Corrupt one requested row without growing the fixture or creating another artifact.
             with Artifact(path) as artifact:
                 shard = artifact.by_id['shard-0']
@@ -118,6 +121,7 @@ def check_representation(executable, mode, representation):
                 f.seek(offset)
                 f.write(b'\x7f' if representation == 'nf4' else b'\x00\x7e')
             assert run(executable, path, "--failure") == b""
+            assert run(executable, path, "--host-failure") == b""
 
 
 def main():
