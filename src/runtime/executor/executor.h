@@ -3,8 +3,12 @@
 #include "runtime/executor/execution_pool.h"
 #include "runtime/executor/measurement.h"
 #include "runtime/observability/execution.h"
+#include "ninfer/ops/overlay.h"
 #include "ninfer/types.h"
 
+#include <array>
+#include <memory>
+#include <string>
 #include <thread>
 
 #include <algorithm>
@@ -41,6 +45,51 @@ public:
     [[nodiscard]] virtual bool has_pending_work() const noexcept          = 0;
     virtual void measure(MeasurementCommand command)                      = 0;
     virtual void observe_in_flight(std::vector<ExecutionProgress>&) const = 0;
+
+    // Optional in-VRAM PLE scratch patching (supported on local resident NF4 PLE executors).
+    virtual std::size_t patch_ple_rows(std::string_view /*overlay_id*/,
+                                       std::span<const PleRowPatch> /*rows*/) {
+        throw PlePatchUnsupportedError("PLE row patching is not supported by this executor");
+    }
+
+    virtual std::size_t revert_ple_rows(std::string_view /*overlay_id*/) {
+        throw PlePatchUnsupportedError("PLE row patching is not supported by this executor");
+    }
+
+    struct ResolvedOverlayBinding {
+        ops::RowOverlayBinding binding{};
+        std::array<std::uint64_t, 2> signature{0, 0};
+        std::shared_ptr<void> lease;
+    };
+
+    virtual OverlaySlotInfo load_overlay(std::string_view /*id*/, const std::string& /*path*/) {
+        throw OverlayError(OverlayErrorKind::Unsupported,
+                           "runtime overlays are not supported by this executor");
+    }
+
+    virtual void unload_overlay(std::string_view /*id*/) {
+        throw OverlayError(OverlayErrorKind::Unsupported,
+                           "runtime overlays are not supported by this executor");
+    }
+
+    [[nodiscard]] virtual bool needs_overlay_graph_refresh() const { return false; }
+
+    virtual void prepare_overlay_graphs() {}
+
+    virtual void release_overlay_graphs_if_unused() {}
+
+    [[nodiscard]] virtual std::vector<OverlaySlotInfo> list_overlays() const { return {}; }
+
+    [[nodiscard]] virtual std::string artifact_id_hex() const { return {}; }
+
+    [[nodiscard]] virtual ResolvedOverlayBinding
+    resolve_overlays(std::span<const OverlayRequestBinding> requests) const {
+        if (!requests.empty()) {
+            throw OverlayError(OverlayErrorKind::Unsupported,
+                               "runtime overlays are not supported by this executor");
+        }
+        return {};
+    }
 
     void reset_startup_observations() {
         measure({MeasurementAction::ResetStartup});

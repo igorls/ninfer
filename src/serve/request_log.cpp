@@ -204,34 +204,60 @@ Json overrides_json(const ninfer::SamplingOverrides& overrides) {
     return result;
 }
 
+Json overlays_json(const std::vector<ninfer::OverlayRequestBinding>& overlays) {
+    Json list = Json::array();
+    for (const auto& binding : overlays) {
+        list.push_back(Json{{"id", binding.id},
+                            {"scale", binding.scale ? Json(*binding.scale) : Json(nullptr)}});
+    }
+    return list;
+}
+
+const char* overlays_source_name(bool explicit_flag, bool empty) noexcept {
+    if (explicit_flag) { return "client"; }
+    return empty ? "stock" : "server_default";
+}
+
 Json request_json(const RequestLogContext& context) {
     Json thinking_budget = nullptr;
     if (context.thinking_budget) { thinking_budget = *context.thinking_budget; }
-    return Json{{"request_id", context.id},
-                {"engine_request_id", context.engine_request_id},
-                {"http_request_id", context.http_request_id},
-                {"response_id", context.response_id},
-                {"protocol", context.protocol},
-                {"client", context.client},
-                {"tools_digest", context.tools_digest},
-                {"model", context.model},
-                {"stream", context.stream},
-                {"message_count", context.message_count},
-                {"media_item_count", context.media_item_count},
-                {"requested_output_tokens", context.requested_output_tokens},
-                {"requested_output_tokens_source",
-                 context.requested_output_tokens_client_set ? "client" : "server_default"},
-                {"tool_count", context.tool_count},
-                {"tool_choice", tool_choice_name(context.tool_choice)},
-                {"has_tool_history", context.has_tool_history},
-                {"enable_thinking", context.enable_thinking},
-                {"thinking_budget", std::move(thinking_budget)},
-                {"requested_reasoning_effort",
-                 requested_reasoning_effort_json(context.requested_reasoning_effort)},
-                {"preserve_thinking",
-                 context.preserve_thinking ? Json(*context.preserve_thinking) : Json(nullptr)},
-                {"preserve_thinking_semantic_change", context.preserve_thinking_semantic_change},
-                {"sampling", sampler_json(context.sampling)}};
+    Json out{{"request_id", context.id},
+             {"engine_request_id", context.engine_request_id},
+             {"http_request_id", context.http_request_id},
+             {"response_id", context.response_id},
+             {"protocol", context.protocol},
+             {"client", context.client},
+             {"tools_digest", context.tools_digest},
+             {"model", context.model},
+             {"requested_model",
+              context.requested_model.empty() ? context.model : context.requested_model},
+             {"overlays", overlays_json(context.overlays)},
+             {"overlays_source",
+              overlays_source_name(context.overlays_explicit, context.overlays.empty())},
+             {"stream", context.stream},
+             {"message_count", context.message_count},
+             {"media_item_count", context.media_item_count},
+             {"requested_output_tokens", context.requested_output_tokens},
+             {"requested_output_tokens_source",
+              context.requested_output_tokens_client_set ? "client" : "server_default"},
+             {"tool_count", context.tool_count},
+             {"tool_choice", tool_choice_name(context.tool_choice)},
+             {"has_tool_history", context.has_tool_history},
+             {"enable_thinking", context.enable_thinking},
+             {"thinking_budget", std::move(thinking_budget)},
+             {"requested_reasoning_effort",
+              requested_reasoning_effort_json(context.requested_reasoning_effort)},
+             {"preserve_thinking",
+              context.preserve_thinking ? Json(*context.preserve_thinking) : Json(nullptr)},
+             {"preserve_thinking_semantic_change", context.preserve_thinking_semantic_change},
+             {"sampling", sampler_json(context.sampling)}};
+    if (context.kb_cartridge.has_value()) {
+        out["kb_cartridge"] = Json{{"matched_chunks", context.kb_cartridge->matched_chunks},
+                                   {"top_score", context.kb_cartridge->top_score},
+                                   {"injected_chars", context.kb_cartridge->injected_chars},
+                                   {"elapsed_us", context.kb_cartridge->elapsed_us}};
+    }
+    return out;
 }
 
 Json preparation_json(const RequestLogContext& context) {
@@ -260,6 +286,11 @@ Json rejected_request_json(const RequestRejectionLogContext& context) {
                 {"protocol", context.protocol},
                 {"client", context.client},
                 {"model", context.model},
+                {"requested_model",
+                 context.requested_model.empty() ? context.model : context.requested_model},
+                {"overlays", overlays_json(context.overlays)},
+                {"overlays_source",
+                 overlays_source_name(context.overlays_explicit, context.overlays.empty())},
                 {"stream", context.stream},
                 {"message_count", context.message_count},
                 {"media_item_count", context.media_item_count},

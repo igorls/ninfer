@@ -2,6 +2,7 @@
 
 #include "core/transfer.h"
 #include "models/qwen4_exp/program/internal.h"
+#include "ninfer/ops/overlay.h"
 
 #include <algorithm>
 
@@ -18,6 +19,7 @@ void write_values(const Tensor& target, std::span<const T> values, CudaExecution
 
 void GraphInputs::prepare() {
     auto& r            = owner_.resources;
+    r.select_batch(owner_.shape.max_concurrency);
     const auto& images = r.plan.persistent.state.images;
     std::vector<RecordSpec> specs{{images.image_bytes, images.alignment}};
     for (std::uint32_t history = 0; history < r.pool_count(); ++history) {
@@ -86,6 +88,8 @@ void GraphInputs::prepare() {
     const auto target = r.tensor(*buffers.sampling);
     copy_bytes({target.data, target.bytes(), owner_.cuda.device()},
                {configs.data(), configs.size() * sizeof(configs[0]), Device::cpu()}, owner_.cuda);
+    const auto masks_tensor = r.tensor(buffers.overlay_expert_masks);
+    CUDA_CHECK(cudaMemsetAsync(masks_tensor.data, 0, masks_tensor.bytes(), owner_.cuda.stream()));
 }
 
 GraphInputs::~GraphInputs() {
@@ -183,6 +187,16 @@ void GraphInputs::batch(execution::BatchView call, std::uint32_t visible) {
                                owner_.cuda);
     write_values<std::int32_t>(owner_.resources.tensor(io.sampling_positions).slice(0, 0, b),
                                sampling_positions, owner_.cuda);
+    {
+        std::vector<ops::RowOverlayBinding> overlay_bindings(b);
+        const auto overlay_target = owner_.resources.packed(
+            io.row_overlays,
+            {static_cast<std::int32_t>(sizeof(ops::RowOverlayBinding) / 4), b});
+        copy_bytes({overlay_target.data, overlay_target.bytes(), owner_.cuda.device()},
+                   {overlay_bindings.data(),
+                    overlay_bindings.size() * sizeof(ops::RowOverlayBinding), Device::cpu()},
+                   owner_.cuda);
+    }
     const std::int32_t opt_disabled = 0;
     write_values<std::int32_t>(owner_.resources.tensor(buffers.optimistic_commit_enabled),
                                {&opt_disabled, 1}, owner_.cuda);

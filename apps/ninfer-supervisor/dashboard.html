@@ -1054,6 +1054,29 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
   .ro-sub{line-height:1.2}
 }
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
+  .ov-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+  .ov-toolbar input{flex:1 1 260px;min-width:180px}
+  .ov-grid{display:grid;gap:10px;margin-top:12px}
+  .ov-card{border:1px solid var(--s-border);border-radius:var(--s-r);background:var(--s-surface);padding:12px 14px;display:grid;gap:8px}
+  .ov-card.loaded{border-color:color-mix(in srgb,var(--s-accent) 55%,var(--s-border))}
+  .ov-card.incompat{opacity:.68}
+  .ov-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}
+  .ov-title{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-weight:600;font-size:14px}
+  .ov-badge{display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;letter-spacing:.02em;border:1px solid var(--s-border);background:var(--s-bg);color:var(--s-ink-2)}
+  .ov-badge.subspace{border-color:color-mix(in srgb,var(--s-accent) 45%,var(--s-border));color:var(--s-accent)}
+  .ov-badge.engram{border-color:color-mix(in srgb,#2da44e 45%,var(--s-border));color:#2da44e}
+  .ov-badge.lora{border-color:color-mix(in srgb,#d29922 45%,var(--s-border));color:#d29922}
+.ov-badge.kb{border-color:color-mix(in srgb,#8957e5 45%,var(--s-border));color:#8957e5}
+  .ov-badge.live{background:color-mix(in srgb,var(--s-accent) 16%,transparent);border-color:var(--s-accent);color:var(--s-accent)}
+  .ov-badge.warn{border-color:color-mix(in srgb,#cf222e 45%,var(--s-border));color:#cf222e}
+  .ov-meta{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12px;color:var(--s-ink-2);font-variant-numeric:tabular-nums}
+  .ov-meta code{font-size:11.5px;color:var(--s-ink)}
+  .ov-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .ov-default-box{border:1px solid var(--s-border);border-radius:var(--s-r);background:var(--s-surface);padding:12px 14px;display:grid;gap:10px;margin-top:10px}
+  .ov-default-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+  .ov-default-row select{min-width:190px;max-width:100%}
+  .ov-alias-line{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;color:var(--s-ink-2)}
+  .ov-alias-line code{padding:2px 6px;border-radius:4px;background:var(--s-bg);border:1px solid var(--s-border);color:var(--s-ink)}
 </style>
 </head>
 <body>
@@ -1100,7 +1123,7 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
   <div class="fma-col fma-model">
     <span class="fma-label">Model</span>
     <strong id="model-label" class="fma-value">Loading…</strong>
-    <a class="prompt" href="#settings/model">Presets</a>
+    <span class="fma-sub"><a class="prompt" href="#settings/model">Presets</a> · <a class="prompt" href="#settings/overlays" id="fma-overlays-link">Overlays</a></span>
   </div>
   <div class="fma-col fma-plan">
     <span class="fma-label">Running plan</span>
@@ -1542,6 +1565,7 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
       </div>
       <ul class="s-nav" id="set-nav">
         <li><a class="s-link" href="#settings/model" data-section="model"><span class="s-link-name">Model<span class="s-link-dirty" id="dirty-model"></span></span><span class="s-link-sum" id="sum-model">—</span></a></li>
+        <li><a class="s-link" href="#settings/overlays" data-section="overlays"><span class="s-link-name">Overlays<span class="s-link-dirty" id="dirty-overlays"></span></span><span class="s-link-sum" id="sum-overlays">—</span></a></li>
         <li><a class="s-link" href="#settings/memory" data-section="memory"><span class="s-link-name">Memory<span class="s-link-dirty" id="dirty-memory"></span></span><span class="s-link-sum" id="sum-memory">—</span></a></li>
         <li><a class="s-link" href="#settings/requests" data-section="requests"><span class="s-link-name">Requests<span class="s-link-dirty" id="dirty-requests"></span></span><span class="s-link-sum" id="sum-requests">—</span></a></li>
         <li><a class="s-link" href="#settings/access" data-section="access"><span class="s-link-name">Access<span class="s-link-dirty" id="dirty-access"></span></span><span class="s-link-sum" id="sum-access">—</span></a></li>
@@ -1567,6 +1591,59 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
             <p class="s-help" id="catalog-note">Artifact size is disk space, not GPU memory use. A file can be available and still need different launch settings.</p>
           </div>
           <div id="model-fields"></div>
+        </section>
+
+        <section class="s-section" id="set-overlays" aria-labelledby="set-overlays-title">
+          <header class="s-head"><h2 id="set-overlays-title">Runtime Overlays</h2><p class="s-lede">Hot-load subspace behavior profiles, knowledge cartridges, LoRA adapters, and PLE Engram overlays without restarting the model or touching base weights.</p></header>
+          <div class="s-block" id="overlays-panel" data-find="overlays runtime subspace engram ple lora kb cartridge knowledge hot load scale default">
+            <div class="ov-toolbar">
+              <label class="sr-only" for="ov-dir-input">Overlays directory</label>
+              <input id="ov-dir-input" class="s-input" type="text" placeholder="Directory of .ninfer-overlay files (defaults to model folder)" spellcheck="false">
+              <button id="ov-dir-save" class="s-btn s-btn-small" type="button">Set folder</button>
+              <button id="ov-refresh" class="s-btn s-btn-small" type="button">Scan</button>
+            </div>
+            <p id="ov-summary" class="s-help">Checking runtime overlays…</p>
+            <p id="ov-status" class="s-alert" role="status" hidden></p>
+
+            <div class="ov-default-box" id="ov-default-box">
+              <div class="ov-head">
+                <strong style="font-size:13px">Server Default Overlay</strong>
+                <span id="ov-default-live" class="ov-badge">Stock</span>
+              </div>
+              <div class="ov-default-row">
+                <label class="s-help" for="ov-def-subspace" style="margin:0">Subspace:</label>
+                <select id="ov-def-subspace" class="s-input"></select>
+                <label class="s-help" for="ov-def-sub-scale" style="margin:0">Scale:</label>
+                <input id="ov-def-sub-scale" class="s-range" type="range" min="0" max="1.5" step="0.05" value="1" style="width:110px">
+                <code id="ov-def-sub-val" style="min-width:34px">1.00</code>
+              </div>
+              <div class="ov-default-row">
+                <label class="s-help" for="ov-def-engram" style="margin:0">Engram:</label>
+                <select id="ov-def-engram" class="s-input"></select>
+                <label class="s-help" for="ov-def-eng-scale" style="margin:0">Scale:</label>
+                <input id="ov-def-eng-scale" class="s-range" type="range" min="0" max="1" step="0.05" value="1" style="width:110px">
+                <code id="ov-def-eng-val" style="min-width:34px">1.00</code>
+              </div>
+              <div class="ov-default-row">
+                <label class="s-help" for="ov-def-kb" style="margin:0">KB Cartridge:</label>
+                <select id="ov-def-kb" class="s-input"></select>
+                <label class="s-help" for="ov-def-kb-scale" style="margin:0">Scale:</label>
+                <input id="ov-def-kb-scale" class="s-range" type="range" min="0" max="2" step="0.05" value="1" style="width:110px">
+                <code id="ov-def-kb-val" style="min-width:34px">1.00</code>
+              </div>
+              <div class="ov-actions">
+                <button id="ov-def-apply" class="s-btn s-btn-small s-primary" type="button">Apply default (live)</button>
+                <button id="ov-def-stock" class="s-btn s-btn-small" type="button">Reset to Stock</button>
+              </div>
+              <div class="ov-alias-line">
+                <span>OpenAI model string:</span>
+                <code id="ov-alias-preview">—</code>
+                <button id="ov-alias-copy" class="s-btn s-btn-small" type="button">Copy</button>
+              </div>
+            </div>
+
+            <div class="ov-grid" id="ov-list"></div>
+          </div>
         </section>
 
         <section class="s-section" id="set-memory" aria-labelledby="set-memory-title">
@@ -3514,10 +3591,10 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
   // ---------------------------------------------------------------------
   const viewNames = ['overview', 'chat', 'connect', 'api', 'diagnostics', 'settings'];
   const diagPages = ['findings', 'log', 'engine', 'accel', 'experts'];
-  const settingsSections = ['model', 'memory', 'requests', 'access', 'frontends', 'logs'];
+  const settingsSections = ['model', 'overlays', 'memory', 'requests', 'access', 'frontends', 'logs'];
   const viewLabels = {overview:'Monitor', chat:'Chat', connect:'Connect', api:'API test bench', diagnostics:'Diagnose', settings:'Settings'};
   const diagLabels = {findings:'Findings', log:'Engine log', engine:'Engine data', accel:'Acceleration', experts:'Experts'};
-  const sectionLabels = {model:'Model', memory:'Memory', requests:'Requests', access:'Access', frontends:'Web frontends', logs:'Logs and launch'};
+  const sectionLabels = {model:'Model', overlays:'Overlays', memory:'Memory', requests:'Requests', access:'Access', frontends:'Web frontends', logs:'Logs and launch'};
 
   function selectView() {
     if (location.hash === '#main') { $('main').focus(); return; }
@@ -3543,6 +3620,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     if (activeView === 'settings') {
       settingsSection = settingsSections.includes(sub) ? sub : '';
       if (!modelCatalog && !catalogLoading) refreshModelCatalog();
+      if (!overlaysState && !overlaysLoading) refreshOverlays();
       if (settingsSection) title += ' · ' + sectionLabels[settingsSection];
       renderConfig();
       updateTmpy();
@@ -5758,6 +5836,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     };
     const spec = draftParam('spec'), drafts = draftParam('draft_tokens'), lookup = Number(draftParam('lookup_draft')) > 0;
     set('model', [modelDisplayName(eng), flagOn('vision') ? 'vision' : null, spec && spec !== 'none' ? spec + (drafts ? `, ${drafts} drafts` : '') + (lookup ? ', lookup drafts' : '') : 'no speculation'].filter(Boolean).join(' · '));
+    set('overlays', overlayIndexSummary());
     const capacity = String(draftParam('context_capacity') ?? ''), ctx = draftParam('max_context');
     const poolText = capacity === '' || capacity === 'auto' ? 'auto' : window.NInferCapacity.bytesOf(capacity) ? capacity.replace(/^(\d+(?:\.\d+)?)(\w+)$/, '$1 $2') : 'size needs fixing';
     set('memory', [`Pool ${poolText}`, (ctx ? shortTokens(ctx) : '8K') + ' context',
@@ -8020,8 +8099,242 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
   setPendingRestart(pendingRestartPid);
   applyDisplay(document.documentElement.dataset.display || 'auto');
   selectView();
+  // ---------------------------------------------------------------------
+  // Runtime Overlays management (live hot-load/unload/default without restart)
+  // ---------------------------------------------------------------------
+  let overlaysState = null, overlaysLoading = false, overlaysBusy = false;
+  function fmtOverlayBytes(n) {
+    if (!Number.isFinite(n) || n <= 0) return '—';
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB';
+    return (n / 1024).toFixed(1) + ' KB';
+  }
+  function overlayStatusMsg(text, isErr) {
+    const el = $('ov-status');
+    el.hidden = !text;
+    el.textContent = text || '';
+    el.classList.toggle('is-error', !!isErr);
+  }
+  function overlayIndexSummary() {
+    if (!overlaysState) return 'Checking…';
+    const loaded = (overlaysState.loaded || []).length;
+    const def = overlaysState.default_overlays_live || [];
+    const defText = def.length ? 'default: ' + def.map(d => d.id + (d.scale != null ? '@' + d.scale : '')).join('+') : 'default: Stock';
+    return `${loaded} loaded · ${defText}`;
+  }
+  function updateOverlayAliasPreview() {
+    const base = (overlaysState && overlaysState.model_id) || 'default';
+    const subId = $('ov-def-subspace').value;
+    const subScale = Number($('ov-def-sub-scale').value);
+    const engId = $('ov-def-engram').value;
+    const engScale = Number($('ov-def-eng-scale').value);
+    const kbId = $('ov-def-kb').value;
+    const kbScale = Number($('ov-def-kb-scale').value);
+    $('ov-def-sub-val').textContent = subScale.toFixed(2);
+    $('ov-def-eng-val').textContent = engScale.toFixed(2);
+    $('ov-def-kb-val').textContent = kbScale.toFixed(2);
+    const parts = [];
+    if (subId) parts.push(Math.abs(subScale - 1) > 1e-4 ? `${subId}@${Number(subScale.toFixed(2))}` : subId);
+    if (engId) parts.push(Math.abs(engScale - 1) > 1e-4 ? `${engId}@${Number(engScale.toFixed(2))}` : engId);
+    if (kbId) parts.push(Math.abs(kbScale - 1) > 1e-4 ? `${kbId}@${Number(kbScale.toFixed(2))}` : kbId);
+    $('ov-alias-preview').textContent = parts.length ? `${base}:${parts.join('+')}` : `${base}:stock`;
+  }
+  function renderOverlays(data) {
+    overlaysState = data;
+    const dirInput = $('ov-dir-input');
+    if (document.activeElement !== dirInput) dirInput.value = data.overlays_dir || data.effective_overlays_dir || '';
+    const loadedList = data.loaded || [];
+    const loadedById = new Map(loadedList.map(x => [x.id, x]));
+    const loadedByPath = new Map(loadedList.map(x => [(x.path || '').toLowerCase(), x]));
+    const artShort = data.active_artifact_id ? data.active_artifact_id.slice(0, 12) + '…' : 'unknown';
+    $('ov-summary').textContent = (data.engine_reachable
+      ? `Active base artifact ${artShort} · ${loadedList.length} overlay(s) loaded · scanning ${data.effective_overlays_dir || '(no directory)'}`
+      : `Engine not reachable (${data.engine_error || 'stopped'}) · scanning ${data.effective_overlays_dir || '(no directory)'}`);
+
+    const defLive = data.default_overlays_live || [];
+    $('ov-default-live').textContent = defLive.length
+      ? defLive.map(d => d.id + (d.scale != null ? '@' + Number(d.scale).toFixed(2) : '')).join(' + ')
+      : 'Stock';
+
+    const subSel = $('ov-def-subspace'), engSel = $('ov-def-engram'), kbSel = $('ov-def-kb');
+    const prevSub = subSel.value, prevEng = engSel.value, prevKb = kbSel.value;
+    subSel.replaceChildren(new Option('None (Stock)', ''));
+    engSel.replaceChildren(new Option('None (Stock)', ''));
+    kbSel.replaceChildren(new Option('None (Stock)', ''));
+    loadedList.forEach(ov => {
+      if (ov.kind === 'subspace_v1') subSel.append(new Option(`${ov.id} (slot ${ov.slot})`, ov.id));
+      if (ov.kind === 'ple_engram_v1') engSel.append(new Option(`${ov.id} (slot ${ov.slot})`, ov.id));
+      if (ov.kind === 'kb_cartridge_v1') kbSel.append(new Option(`${ov.id} (${ov.chunk_count ?? ov.row_count ?? 0} chunks)`, ov.id));
+    });
+    const liveSub = defLive.find(d => (loadedById.get(d.id) || {}).kind === 'subspace_v1');
+    const liveEng = defLive.find(d => (loadedById.get(d.id) || {}).kind === 'ple_engram_v1');
+    const liveKb = defLive.find(d => (loadedById.get(d.id) || {}).kind === 'kb_cartridge_v1');
+    subSel.value = liveSub ? liveSub.id : (loadedById.has(prevSub) ? prevSub : '');
+    engSel.value = liveEng ? liveEng.id : (loadedById.has(prevEng) ? prevEng : '');
+    kbSel.value = liveKb ? liveKb.id : (loadedById.has(prevKb) ? prevKb : '');
+    $('ov-def-sub-scale').value = liveSub && liveSub.scale != null ? String(liveSub.scale) : '1';
+    $('ov-def-eng-scale').value = liveEng && liveEng.scale != null ? String(liveEng.scale) : '1';
+    $('ov-def-kb-scale').value = liveKb && liveKb.scale != null ? String(liveKb.scale) : '1';
+    $('ov-def-apply').disabled = overlaysBusy || !data.engine_reachable;
+    $('ov-def-stock').disabled = overlaysBusy || !data.engine_reachable;
+    updateOverlayAliasPreview();
+
+    // Merge discovered files + any loaded overlays mounted from outside overlays_dir.
+    const cards = [];
+    const seenLoaded = new Set();
+    (data.discovered || []).forEach(d => {
+      const live = loadedById.get(d.id) || loadedByPath.get((d.path || '').toLowerCase()) || null;
+      if (live) seenLoaded.add(live.id);
+      cards.push({disc: d, live});
+    });
+    loadedList.forEach(live => {
+      if (!seenLoaded.has(live.id)) cards.push({disc: null, live});
+    });
+
+    const listEl = $('ov-list');
+    listEl.replaceChildren();
+    if (!cards.length) {
+      const empty = document.createElement('p');
+      empty.className = 's-help';
+      empty.textContent = 'No .ninfer-overlay files found in this folder and none are loaded.';
+      listEl.append(empty);
+    }
+    const baseModel = data.model_id || 'default';
+    cards.forEach(({disc, live}) => {
+      const id = live ? live.id : disc.id;
+      const kind = live ? live.kind : (disc.kind || 'unknown');
+      const card = document.createElement('div');
+      card.className = 'ov-card' + (live ? ' loaded' : '') + (disc && (!disc.compatible || !disc.supported) && !live ? ' incompat' : '');
+
+      const head = document.createElement('div'); head.className = 'ov-head';
+      const title = document.createElement('div'); title.className = 'ov-title';
+      const nameSpan = document.createElement('span'); nameSpan.textContent = id;
+      const kindBadge = document.createElement('span');
+      kindBadge.className = 'ov-badge ' + (kind === 'subspace_v1' ? 'subspace' : kind === 'ple_engram_v1' ? 'engram' : kind === 'lora_v1' ? 'lora' : kind === 'kb_cartridge_v1' ? 'kb' : '');
+      kindBadge.textContent = kind;
+      title.append(nameSpan, kindBadge);
+      if (live) {
+        const b = document.createElement('span'); b.className = 'ov-badge live';
+        b.textContent = `Loaded · slot ${live.slot}`;
+        title.append(b);
+      } else if (disc && !disc.compatible) {
+        const b = document.createElement('span'); b.className = 'ov-badge warn'; b.textContent = 'Different base artifact';
+        title.append(b);
+      } else if (disc && !disc.supported) {
+        const b = document.createElement('span'); b.className = 'ov-badge warn'; b.textContent = disc.reason || 'Unsupported';
+        title.append(b);
+      }
+      const actions = document.createElement('div'); actions.className = 'ov-actions';
+      if (live) {
+        const copyBtn = document.createElement('button'); copyBtn.type = 'button'; copyBtn.className = 's-btn s-btn-small';
+        copyBtn.textContent = 'Copy alias';
+        copyBtn.onclick = () => { navigator.clipboard.writeText(`${baseModel}:${id}`).then(() => notify(`Copied ${baseModel}:${id}`)); };
+        const unloadBtn = document.createElement('button'); unloadBtn.type = 'button'; unloadBtn.className = 's-btn s-btn-small';
+        unloadBtn.textContent = 'Unload';
+        unloadBtn.disabled = overlaysBusy || !data.engine_reachable || (live.active_requests > 0);
+        unloadBtn.onclick = () => overlayAction('/api/overlays/unload', {id});
+        actions.append(copyBtn, unloadBtn);
+      } else if (disc) {
+        const loadBtn = document.createElement('button'); loadBtn.type = 'button'; loadBtn.className = 's-btn s-btn-small s-primary';
+        loadBtn.textContent = 'Load';
+        loadBtn.disabled = overlaysBusy || !data.engine_reachable || !disc.compatible || !disc.supported;
+        loadBtn.onclick = () => overlayAction('/api/overlays/load', {id: disc.id, path: disc.path, autoload: true});
+        actions.append(loadBtn);
+      }
+      head.append(title, actions);
+
+      const meta = document.createElement('div'); meta.className = 'ov-meta';
+      const bits = [];
+      const sizeBytes = live ? live.file_bytes : (disc ? disc.size_bytes : 0);
+      bits.push(`File ${fmtOverlayBytes(sizeBytes)}`);
+      if (live && live.vram_bytes) bits.push(`VRAM ${fmtOverlayBytes(live.vram_bytes)}`);
+      const layers = live ? live.layer_count : (disc ? disc.layer_count : 0);
+      const maxRank = live ? live.max_rank : (disc ? disc.max_rank : 0);
+      const rows = live ? live.row_count : (disc ? disc.row_count : 0);
+      if (kind === 'subspace_v1') {
+        bits.push(`${layers}L · rank ≤ ${maxRank}`);
+        if ((live && live.has_row_norm_scales) || (disc && disc.has_row_norm_scales)) bits.push('MPOA row-norms');
+        if ((live && live.has_routed_expert_mask) || (disc && disc.has_routed_expert_mask)) bits.push('expert mask');
+      } else if (kind === 'ple_engram_v1') {
+        bits.push(`${rows} PLE rows`);
+      } else if (kind === 'kb_cartridge_v1') {
+        bits.push(`${(live && live.chunk_count != null) ? live.chunk_count : rows} chunks · 0 VRAM (CPU)`);
+      } else if (kind === 'lora_v1') {
+        bits.push(`${layers}L · rank ≤ ${maxRank}`);
+      }
+      if (live && live.sha256) bits.push(`sha256 ${live.sha256.slice(0, 12)}`);
+      if (live) bits.push(`active reqs: ${live.active_requests || 0}`);
+      meta.textContent = bits.join(' · ');
+
+      const pathLine = document.createElement('div'); pathLine.className = 'ov-meta';
+      const code = document.createElement('code'); code.textContent = live ? live.path : disc.path;
+      pathLine.append(code);
+
+      card.append(head, meta, pathLine);
+      listEl.append(card);
+    });
+    const link = $('fma-overlays-link');
+    if (link) link.textContent = loadedList.length ? `Overlays (${loadedList.length})` : 'Overlays';
+    renderSettingsIndex();
+  }
+  async function refreshOverlays() {
+    if (overlaysLoading) return;
+    overlaysLoading = true;
+    try {
+      const r = await fetch('/api/overlays');
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      renderOverlays(await r.json());
+      overlayStatusMsg('', false);
+    } catch (err) {
+      overlayStatusMsg('Could not load overlays: ' + err.message, true);
+    } finally { overlaysLoading = false; }
+  }
+  async function overlayAction(url, payload) {
+    if (overlaysBusy) return;
+    overlaysBusy = true;
+    overlayStatusMsg('Applying overlay change…', false);
+    try {
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-NInfer-Supervisor': '1'},
+        body: JSON.stringify(payload),
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+      renderOverlays(data);
+      overlayStatusMsg('', false);
+      notify('Runtime overlays updated live (no restart needed).');
+    } catch (err) {
+      overlayStatusMsg(err.message, true);
+      notify(err.message, true);
+    } finally {
+      overlaysBusy = false;
+      if (overlaysState) renderOverlays(overlaysState);
+    }
+  }
+  $('ov-refresh').onclick = refreshOverlays;
+  $('ov-dir-save').onclick = () => overlayAction('/api/overlays/config', {overlays_dir: $('ov-dir-input').value.trim()});
+  $('ov-def-subspace').onchange = updateOverlayAliasPreview;
+  $('ov-def-engram').onchange = updateOverlayAliasPreview;
+  $('ov-def-kb').onchange = updateOverlayAliasPreview;
+  $('ov-def-sub-scale').oninput = updateOverlayAliasPreview;
+  $('ov-def-eng-scale').oninput = updateOverlayAliasPreview;
+  $('ov-def-kb-scale').oninput = updateOverlayAliasPreview;
+  $('ov-alias-copy').onclick = () => {
+    const txt = $('ov-alias-preview').textContent;
+    if (txt && txt !== '—') navigator.clipboard.writeText(txt).then(() => notify('Copied ' + txt));
+  };
+  $('ov-def-apply').onclick = () => {
+    const overlays = [];
+    if ($('ov-def-subspace').value) overlays.push({id: $('ov-def-subspace').value, scale: Number($('ov-def-sub-scale').value)});
+    if ($('ov-def-engram').value) overlays.push({id: $('ov-def-engram').value, scale: Number($('ov-def-eng-scale').value)});
+    if ($('ov-def-kb').value) overlays.push({id: $('ov-def-kb').value, scale: Number($('ov-def-kb-scale').value)});
+    overlayAction('/api/overlays/default', {overlays});
+  };
+  $('ov-def-stock').onclick = () => overlayAction('/api/overlays/default', {overlays: []});
+
   // One stream powers every view; transport failures are visible and recover automatically.
   refreshModelCatalog();
+  refreshOverlays();
   const es = new EventSource('/api/events');
   es.onmessage = e => {
     try { const s = JSON.parse(e.data); setConnection(true); if (isDocumentVisible) render(s); }

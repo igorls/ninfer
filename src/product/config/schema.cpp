@@ -163,6 +163,15 @@ constexpr FieldSpec kFields[] = {
      "Maximum documents per rerank request (1..8192).", Scope::Serve, ConfigurationUnit::None},
     {Field::RerankModelId, "rerank.model_id", "--rerank-model-id", "", "ID",
      "Advertised rerank model id.", Scope::Serve, ConfigurationUnit::None},
+    {Field::Overlays, "server.overlays", "--overlay", "", "ID=PATH|PATH",
+     "Pre-mount a runtime overlay on model load; repeat to append.", Scope::Serve,
+     ConfigurationUnit::None},
+    {Field::OverlayDir, "server.overlay_dir", "--overlay-dir", "", "DIR",
+     "Directory of .ninfer-overlay files to scan and auto-mount when compatible.", Scope::Serve,
+     ConfigurationUnit::None},
+    {Field::DefaultOverlay, "server.default_overlay", "--default-overlay", "", "SPEC",
+     "Default overlay spec (id, id@scale, id1+id2) when requests specify none.", Scope::Serve,
+     ConfigurationUnit::None},
     {Field::LogLevel, "logging.level", "--log-level", "", "LEVEL",
      "trace/debug/info/warning/error/critical/off.", Scope::Common},
     {Field::StatsInterval, "logging.stats_interval", "--stats-interval", "", "DURATION",
@@ -570,6 +579,20 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
         return integer(value, command_line, 1, 8192);
     case Field::RerankModelId:
         return text(value, true);
+    case Field::Overlays:
+        return [&]() -> FieldValue {
+            if (command_line) return std::vector<std::string>{text(value, true)};
+            const auto* values = std::get_if<std::vector<std::string>>(&value);
+            if (!values) invalid("expected an array of overlay specifications");
+            if (std::any_of(values->begin(), values->end(),
+                            [](const auto& entry) { return entry.empty(); }))
+                invalid("overlay specifications must be nonempty");
+            return *values;
+        }();
+    case Field::OverlayDir:
+        return text(value);
+    case Field::DefaultOverlay:
+        return text(value);
     case Field::Count:
         break;
     }

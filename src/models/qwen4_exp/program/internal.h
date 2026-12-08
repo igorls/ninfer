@@ -64,7 +64,8 @@ struct ComputeFrame {
     std::optional<VerifyRound> verify;
     std::optional<PackedPrefill> packed;
     std::unique_ptr<execution::TextRun> run;
-    models::TargetGraphBody* graph = nullptr;
+    models::DecodeGraphSuite* active_graphs = nullptr;
+    models::TargetGraphBody* graph          = nullptr;
     std::optional<speculative::RoundRoute> graph_route;
     TargetReplay target_replay;
     execution::BatchView batch;
@@ -107,6 +108,9 @@ public:
 
     GraphPreparationSample initialize_graphs(GraphPreparationMode = GraphPreparationMode::Complete);
     void release_graphs();
+    [[nodiscard]] bool needs_overlay_graph_refresh() const;
+    void prepare_overlay_graphs();
+    void release_overlay_graphs_if_unused();
     void validate_work(const Work&, runtime::FrameKind) const;
     void start(runtime::ExecutionRequest<ExecutionTypes>&&);
     void validate_decision(runtime::ExecutionTicket, const runtime::DecisionInput&) const;
@@ -216,6 +220,8 @@ public:
     PinnedHostBuffer draft_output;
     const ExecutionShape& shape;
     std::unique_ptr<models::DecodeGraphSuite> graphs;
+    std::unique_ptr<models::DecodeGraphSuite> overlay_graphs;
+    std::optional<OverlayGraphPlan> overlay_graph_plan;
     std::unique_ptr<GraphInputs> graph_inputs;
     std::optional<GraphMemorySummary> graph_memory;
     std::size_t workspace_lifetime_peak = 0;

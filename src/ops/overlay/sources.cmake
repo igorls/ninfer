@@ -1,0 +1,3 @@
+target_sources(ninfer_ops PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/lora.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/subspace.cu")

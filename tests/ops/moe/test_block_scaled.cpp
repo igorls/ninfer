@@ -1021,6 +1021,161 @@ int affine_cases(Fixture& f, CudaExecutionView execution) {
     return failures;
 }
 
+int split3_cases(Fixture& f, CudaExecutionView execution) {
+    const int H = f.g.hidden, E = f.g.experts, TopK = f.g.top_k;
+    int failures = 0;
+    if (!ops::topk_softmax_swiglu_moe_supports_split3(f.profile)) {
+        std::cerr << f.name << " split3: expected topk_softmax_swiglu_moe_supports_split3 == true\n";
+        return 1;
+    }
+    const auto routed_criterion = f.a16_only ? kA16 : kA4;
+    const auto shared_criterion = kA16;
+
+    std::array<std::vector<int>, 3> orders;
+    for (int p = 0; p < 3; ++p) {
+        auto& order = orders[p];
+        order.resize(E);
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(),
+                         [&](int a, int b) { return f.logits[p][a] > f.logits[p][b]; });
+        for (int j = 0; j < TopK; ++j) (void)f.expert(p, order[j], false);
+    }
+
+    auto run_one = [&](int tokens, bool graph, bool padded) {
+        std::vector<float> x(std::size_t(tokens) * H);
+        std::vector<int> mask(E, 1);
+        std::vector<int> columns(padded ? (tokens + 1) / 2 : 0, 2);
+
+        auto dx = to_device_bf16(x);
+        auto dm = to_device(mask);
+        DeviceBuffer valid(execution.device(), columns.size() * sizeof(int));
+        const std::size_t scratch_bytes = ops::topk_softmax_swiglu_moe_workspace_capacity_bytes(
+            f.profile, ops::ExpertSubsetKind::All, ops::MoeEpilogue::Write, tokens, tokens);
+        GuardedDeviceBuffer scratch(scratch_bytes);
+        GuardedDeviceBuffer out_sh(x.size() * 2);
+        GuardedDeviceBuffer out_r1(x.size() * 2);
+        GuardedDeviceBuffer out_r0(x.size() * 2);
+        MemoryArena arena(scratch.span());
+        Tensor input(dx.span(), DType::BF16, {H, tokens});
+        Tensor mask_t(dm.span(), DType::I32, {E});
+        ops::MoeSplit3Outputs split_out{
+            Tensor(out_sh.span(), DType::BF16, {H, tokens}),
+            Tensor(out_r1.span(), DType::BF16, {H, tokens}),
+            Tensor(out_r0.span(), DType::BF16, {H, tokens}),
+        };
+        ops::MoeTokenValidity validity{
+            padded ? Tensor(valid.span(), DType::I32, {static_cast<int>(columns.size())}) : Tensor{},
+            padded ? 2 : 1};
+
+        auto invoke = [&] {
+            ops::topk_softmax_swiglu_moe_split3(input, f.profile, f.weights, mask_t, split_out,
+                                                validity, arena, execution);
+        };
+
+        cudaGraph_t captured       = nullptr;
+        cudaGraphExec_t executable = nullptr;
+        if (graph) {
+            cuda_check(cudaStreamBeginCapture(execution.stream(), cudaStreamCaptureModeGlobal),
+                       "split3 capture");
+            invoke();
+            cuda_check(cudaStreamEndCapture(execution.stream(), &captured), "split3 end capture");
+            cuda_check(cudaGraphInstantiate(&executable, captured, nullptr, nullptr, 0),
+                       "split3 instantiate");
+        }
+
+        const int replays = graph ? 3 : 1;
+        for (int replay = 0; replay < replays; ++replay) {
+            if (padded) {
+                for (std::size_t row = 0; row < columns.size(); ++row)
+                    columns[row] = static_cast<int>((row + replay) % 3);
+                valid.copy_from_host(columns.data(), valid.size());
+            }
+            for (int e = 0; e < E; ++e) {
+                mask[e] = replay == 0 ? int((e % 3) != 0) : (replay == 1 ? 1 : 0);
+            }
+            f.publish(mask, ops::ExpertSubsetKind::All, false);
+            dm.copy_from_host(mask.data(), dm.size());
+
+            std::vector<double> ref_sh(x.size(), 0.0);
+            std::vector<double> ref_r1(x.size(), 0.0);
+            std::vector<double> ref_r0(x.size(), 0.0);
+            parallel_rows(tokens, std::uint64_t(tokens) * H * TopK, [&](int first, int last) {
+                for (int t = first; t < last; ++t) {
+                    const int p       = (t + replay) % 3;
+                    const auto offset = std::size_t(t) * H;
+                    std::copy(f.x[p].begin(), f.x[p].end(), x.begin() + offset);
+                    const bool live = !padded || (t % 2) < columns[t / 2];
+                    if (!live) continue;
+                    const auto& order  = orders[p];
+                    const auto& logits = f.logits[p];
+                    double total       = 0.0;
+                    double coeffs[16]{};
+                    for (int j = 0; j < TopK; ++j) {
+                        coeffs[j] = std::exp(logits[order[j]] - logits[order[0]]);
+                        total += coeffs[j];
+                    }
+                    const double beta = 1.0 / (1.0 + std::exp(-logits[E]));
+                    for (int h = 0; h < H; ++h) {
+                        ref_sh[offset + h] = beta * f.shared_values[p][h];
+                    }
+                    for (int j = 0; j < TopK; ++j) {
+                        const int e       = order[j];
+                        const double w    = coeffs[j] / total;
+                        const auto& value = f.expert(p, e, false);
+                        auto& dst         = mask[e] ? ref_r1 : ref_r0;
+                        for (int h = 0; h < H; ++h) dst[offset + h] += w * value[h];
+                    }
+                }
+            });
+            auto x_bf16 = bf16_words(x);
+            dx.copy_from_host(x_bf16.data(), dx.size());
+            scratch.fill(static_cast<std::uint8_t>(0x5a ^ replay));
+            out_sh.fill(static_cast<std::uint8_t>(0xa5 ^ replay));
+            out_r1.fill(static_cast<std::uint8_t>(0xa5 ^ replay));
+            out_r0.fill(static_cast<std::uint8_t>(0xa5 ^ replay));
+            if (graph) {
+                cuda_check(cudaGraphLaunch(executable, execution.stream()), "split3 launch");
+            } else {
+                invoke();
+            }
+            cuda_synchronize(execution.stream());
+
+            const std::string label = f.name + " split3 M=" + std::to_string(tokens) +
+                                      (graph ? " graph" : " eager") + (padded ? " padded" : "") +
+                                      " replay=" + std::to_string(replay);
+            const auto got_sh = from_device_bf16(split_out.shared.data, x.size());
+            const auto got_r1 = from_device_bf16(split_out.routed_ones.data, x.size());
+            const auto got_r0 = from_device_bf16(split_out.routed_zeros.data, x.size());
+            failures += verify_reduction(label + " shared", got_sh, ref_sh, shared_criterion);
+            failures += verify_reduction(label + " ones", got_r1, ref_r1, routed_criterion);
+            failures += verify_reduction(label + " zeros", got_r0, ref_r0, routed_criterion);
+            if (padded) {
+                for (int t = 0; t < tokens; ++t) {
+                    if ((t % 2) < columns[t / 2]) continue;
+                    const auto offset = std::size_t(t) * H;
+                    for (int h = 0; h < H; ++h) {
+                        if (got_sh[offset + h] != 0.0 || got_r1[offset + h] != 0.0 ||
+                            got_r0[offset + h] != 0.0) {
+                            std::cerr << label << ": dead token " << t << " non-zero\n";
+                            ++failures;
+                            break;
+                        }
+                    }
+                }
+            }
+            failures += scratch.verify_guards(label) + out_sh.verify_guards(label) +
+                        out_r1.verify_guards(label) + out_r0.verify_guards(label);
+        }
+        if (executable) cuda_check(cudaGraphExecDestroy(executable), "split3 destroy exec");
+        if (captured) cuda_check(cudaGraphDestroy(captured), "split3 destroy graph");
+    };
+
+    for (int m : {1, 8, 24}) run_one(m, true, false);
+    run_one(8, true, true);
+    for (int m : {16, 64, 129}) run_one(m, false, false);
+    return failures;
+}
+
 } // namespace
 } // namespace ninfer::test::moe_block_scaled
 
@@ -1133,6 +1288,12 @@ int main(int argc, char** argv) {
                 failures += run(fixture, execution, 129, ExpertSubsetKind::MaskOnes, true, false,
                                 DType::BF16, MoeEpilogue::AddResidual, false, false,
                                 Routing::HotMix);
+                if (!fp8 && geometry.hidden == 2048) {
+                    failures += split3_cases(fixture, execution);
+                } else if (ops::topk_softmax_swiglu_moe_supports_split3(fixture.profile)) {
+                    std::cerr << name << ": unexpected split3 support\n";
+                    ++failures;
+                }
             } catch (const std::exception& e) {
                 std::cerr << name << ": " << e.what() << '\n';
                 ++failures;
@@ -1174,6 +1335,7 @@ int main(int argc, char** argv) {
                         a16_failures += run(a16_fixture, execution, 24, subset, true, false,
                                             DType::BF16, MoeEpilogue::Write, true);
                     }
+                    a16_failures += split3_cases(a16_fixture, execution);
                 } catch (const std::exception& e) {
                     std::cerr << a16_name << ": " << e.what() << '\n';
                     ++a16_failures;
@@ -1202,6 +1364,7 @@ int main(int argc, char** argv) {
                                                true, false, DType::BF16, MoeEpilogue::AddResidual,
                                                false);
                         }
+                        sh_failures += split3_cases(sh_fixture, execution);
                     } catch (const std::exception& e) {
                         std::cerr << sh_name << ": " << e.what() << '\n';
                         ++sh_failures;

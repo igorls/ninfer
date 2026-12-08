@@ -1,5 +1,6 @@
 #include "models/qwen4_exp/program/buffers.h"
 #include "models/qwen4_exp/shortlist.h"
+#include "ninfer/ops/overlay.h"
 #include "ninfer/ops/sampling.h"
 #include "models/common/vocabulary.h"
 #include "models/common/qwen/frontend/prepared_prompt.h"
@@ -15,9 +16,10 @@ public:
         if (begin) (void)builder_.add(begin, 1, "control prefix");
     }
 
-    TensorRegion plane(DType dtype, std::initializer_list<std::int32_t> shape) {
+    TensorRegion plane(DType dtype, std::initializer_list<std::int32_t> shape,
+                       std::size_t min_align = alignof(void*)) {
         return builder_.add_tensor(dtype, shape,
-                                   std::max<std::size_t>(dtype_size(dtype), alignof(void*)),
+                                   std::max<std::size_t>(dtype_size(dtype), min_align),
                                    "control metadata");
     }
 
@@ -42,6 +44,9 @@ PackedInputLayout packed_input_layout(std::size_t begin, int tokens, int segment
         out.raw_tail         = controls.plane(DType::I32, {2, segments});
         out.raw_tail_offsets = controls.plane(DType::I64, {segments});
     }
+    out.row_overlays = controls.plane(
+        DType::I32, {static_cast<int>(sizeof(ops::RowOverlayBinding) / 4), segments},
+        alignof(ops::RowOverlayBinding));
     out.ingress = {begin, controls.end() - begin, alignof(void*)};
     return out;
 }
@@ -79,6 +84,9 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     out.batch.raw_tail_offsets    = tensor(DType::I64, {batch}, "PLE token-tail offsets");
     out.batch.count_slots         = rows();
     out.batch.sampling_positions  = rows();
+    out.batch.row_overlays        = tensor(
+        DType::I32, {static_cast<int>(sizeof(ops::RowOverlayBinding) / 4), batch},
+        "row overlay bindings");
     out.batch.max_positions       = positions;
     const bool scoring            = o.purpose == EnginePurpose::CausalScoring;
     if (!scoring)
@@ -103,7 +111,7 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         if (visual) out.visual_indices = tensor(DType::I32, {n}, "MTP visual indices");
         return out;
     };
-    TensorRegion last_ingress = out.sampling ? *out.sampling : out.batch.sampling_positions;
+    TensorRegion last_ingress = out.sampling ? *out.sampling : out.batch.row_overlays;
     if (c.mtp) {
         auto& mtp         = out.mtp.emplace();
         mtp.extents       = rows();
@@ -216,6 +224,10 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     };
     out.main_qsa    = records(c.text.qsa_layers, width);
     out.ple_records = tensor(DType::BF16, {channels, width, batch}, "PLE pending records");
+    out.overlay_expert_masks = tensor(
+        DType::I32,
+        {dimension(c.text.moe.experts), static_cast<std::int32_t>(c.text.layers.size())},
+        "overlay active expert masks");
     if (c.mtp || has_dflash2) {
         out.gdn_records = plan_gdn_replay_records(
             b, {static_cast<std::int32_t>(c.text.gdn_layers), batch, width,
@@ -344,8 +356,9 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
     const auto n     = dimension(rows);
     const auto width = backing.decode.max_positions / backing.batch.live_rows.shape[0];
     ControlLayout layout(backing.ingress.offset);
-    const auto plane = [&](DType dtype, std::initializer_list<std::int32_t> shape) {
-        return layout.plane(dtype, shape);
+    const auto plane = [&](DType dtype, std::initializer_list<std::int32_t> shape,
+                           std::size_t min_align = alignof(void*)) {
+        return layout.plane(dtype, shape, min_align);
     };
     const auto row                = [&] { return plane(DType::I32, {n}); };
     out.anchors                   = row();
@@ -364,6 +377,9 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
     out.batch.raw_tail_offsets    = plane(DType::I64, {n});
     out.batch.count_slots         = row();
     out.batch.sampling_positions  = row();
+    out.batch.row_overlays        = plane(
+        DType::I32, {static_cast<int>(sizeof(ops::RowOverlayBinding) / 4), n},
+        alignof(ops::RowOverlayBinding));
     if (out.sampling)
         out.sampling = plane(DType::I32, {static_cast<int>(sizeof(ops::SamplingConfig) / 4), n});
     if (out.mtp) {

@@ -38,6 +38,8 @@ struct Arguments {
     HashHead heads[kHeads];
     Shard shards[128];
     const std::int32_t *cu_seqlens = nullptr, *token_to_seq = nullptr;
+    const PleEngramDeviceSlot* engram_slots = nullptr;
+    const RowOverlayBinding* row_bindings   = nullptr;
 };
 
 static_assert(sizeof(Arguments) <= 4096);
@@ -57,7 +59,8 @@ Arguments arguments(const Tensor& ids, const Tensor& valid, const NgramTokenTail
                     const NgramHashParameters& hash, int eos,
                     std::span<const ShardDescriptor> shards, Tensor& out,
                     CudaExecutionView execution, int& width_out,
-                    const RaggedSequenceView* ragged = nullptr) {
+                    const RaggedSequenceView* ragged = nullptr,
+                    const PleEngramOverlayView* engram = nullptr) {
     const int width   = resolve_width(out);
     width_out         = width;
     const int tokens  = ids.ne[0], batch = ids.ne[1];
@@ -90,6 +93,10 @@ Arguments arguments(const Tensor& ids, const Tensor& valid, const NgramTokenTail
     if (ragged) {
         a.cu_seqlens   = static_cast<const std::int32_t*>(ragged->cu_seqlens.data);
         a.token_to_seq = static_cast<const std::int32_t*>(ragged->token_to_seq.data);
+    }
+    if (engram && engram->slots && engram->bindings) {
+        a.engram_slots = engram->slots;
+        a.row_bindings = engram->bindings;
     }
     std::copy(hash.multipliers.begin(), hash.multipliers.end(), a.multipliers);
     std::uint64_t previous_end = 0;
@@ -184,9 +191,12 @@ __global__ __launch_bounds__(Warps * 32) void lookup_kernel(const __grid_constan
             b = column / a.tokens;
             t = column % a.tokens;
         }
-        const auto& head  = a.heads[head_index];
-        int owner         = -1;
-        std::uint32_t row = 0;
+        const auto& head    = a.heads[head_index];
+        int owner           = -1;
+        std::uint32_t row   = 0;
+        int engram_row_idx  = -1;
+        int engram_slot     = -1;
+        float engram_scale  = 0.0F;
         if (lane == 0 && head.first < head.last && (Ragged || t < a.valid[b])) {
             const int* ids;
             if constexpr (Ragged) {
@@ -217,13 +227,47 @@ __global__ __launch_bounds__(Warps * 32) void lookup_kernel(const __grid_constan
             }
             const int candidate = first - 1;
             if (candidate >= head.first &&
-                row - a.shards[candidate].begin < a.shards[candidate].rows)
+                row - a.shards[candidate].begin < a.shards[candidate].rows) {
                 owner = candidate;
+                if constexpr (!U4z8 && Width == 128) {
+                    if (a.engram_slots != nullptr && a.row_bindings != nullptr) {
+                        const auto& binding = a.row_bindings[b];
+                        const int eslot     = binding.engram_slot;
+                        const float escale  = binding.engram_scale;
+                        if (eslot >= 0 && eslot < static_cast<int>(kMaxOverlaySlots) &&
+                            escale != 0.0F) {
+                            const auto& tbl = a.engram_slots[eslot];
+                            if (tbl.num_rows > 0 && tbl.keys != nullptr &&
+                                tbl.val_idx != nullptr && tbl.nf4_rows != nullptr) {
+                                std::uint32_t idx =
+                                    ple_engram_hash_slot(static_cast<std::uint64_t>(row), tbl.mask);
+                                for (std::uint32_t probe = 0; probe <= tbl.mask; ++probe) {
+                                    const std::uint64_t k = __ldg(tbl.keys + idx);
+                                    if (k == static_cast<std::uint64_t>(row)) {
+                                        engram_row_idx = static_cast<int>(__ldg(tbl.val_idx + idx));
+                                        engram_slot    = eslot;
+                                        engram_scale   = escale;
+                                        break;
+                                    }
+                                    if (k == 0xFFFFFFFFFFFFFFFFULL) break;
+                                    idx = (idx + 1U) & tbl.mask;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         owner                       = __shfl_sync(0xffffffffU, owner, 0);
         row                         = __shfl_sync(0xffffffffU, row, 0);
-        const std::uint8_t* primary = nullptr;
-        const std::uint16_t* second = nullptr;
+        if constexpr (!U4z8 && Width == 128) {
+            engram_row_idx = __shfl_sync(0xffffffffU, engram_row_idx, 0);
+            engram_slot    = __shfl_sync(0xffffffffU, engram_slot, 0);
+            engram_scale   = __shfl_sync(0xffffffffU, engram_scale, 0);
+        }
+        const std::uint8_t* primary  = nullptr;
+        const std::uint8_t* ov_row   = nullptr;
+        const std::uint16_t* second  = nullptr;
         if (owner >= 0) {
             const auto& shard = a.shards[owner];
             const auto local  = row - shard.begin;
@@ -231,6 +275,17 @@ __global__ __launch_bounds__(Warps * 32) void lookup_kernel(const __grid_constan
                 primary = shard.primary + std::uint64_t(local / kRowsPerPage) * 4096 +
                           (local % kRowsPerPage) * kRowBytes;
                 second = shard.secondary;
+                if constexpr (Width == 128) {
+                    if (engram_row_idx >= 0) {
+                        const auto* replacement = a.engram_slots[engram_slot].nf4_rows +
+                                                  std::uint64_t(engram_row_idx) * 72U;
+                        if (engram_scale == 1.0F) {
+                            primary = replacement;
+                        } else {
+                            ov_row = replacement;
+                        }
+                    }
+                }
             } else {
                 primary = shard.primary + std::uint64_t(local) * kCodeBytes;
                 second  = shard.secondary + std::uint64_t(local) * kScaleCount;
@@ -240,6 +295,40 @@ __global__ __launch_bounds__(Warps * 32) void lookup_kernel(const __grid_constan
             auto* out2 = reinterpret_cast<uint2*>(a.out) + task * 32;
             if (owner < 0) {
                 out2[lane] = make_uint2(0U, 0U);
+            } else if (!U4z8 && ov_row != nullptr) {
+                const auto decode4 = [&](const std::uint8_t* row_ptr, float (&vals)[4]) {
+                    const std::uint16_t packed =
+                        ((reinterpret_cast<std::uintptr_t>(row_ptr) & 1U) == 0U)
+                            ? __ldg(reinterpret_cast<const std::uint16_t*>(row_ptr) + lane)
+                            : static_cast<std::uint16_t>(
+                                  std::uint16_t(row_ptr[2 * lane]) |
+                                  (std::uint16_t(row_ptr[2 * lane + 1]) << 8U));
+                    const unsigned c0     = packed & 15U;
+                    const unsigned c1     = (packed >> 4) & 15U;
+                    const unsigned c2     = (packed >> 8) & 15U;
+                    const unsigned c3     = (packed >> 12) & 15U;
+                    const unsigned s_lane = lane < 8 ? unsigned(__ldg(row_ptr + 64 + lane)) : 0U;
+                    const unsigned s      = __shfl_sync(0xffffffffU, s_lane, lane >> 2) * 16U;
+                    vals[0] = __bfloat162float(__ushort_as_bfloat16(__ldg(second + s + c0)));
+                    vals[1] = __bfloat162float(__ushort_as_bfloat16(__ldg(second + s + c1)));
+                    vals[2] = __bfloat162float(__ushort_as_bfloat16(__ldg(second + s + c2)));
+                    vals[3] = __bfloat162float(__ushort_as_bfloat16(__ldg(second + s + c3)));
+                };
+                float base_v[4], ov_v[4];
+                decode4(primary, base_v);
+                decode4(ov_row, ov_v);
+                const auto w0 = __bfloat16_as_ushort(
+                    __float2bfloat16_rn(fmaf(engram_scale, ov_v[0] - base_v[0], base_v[0])));
+                const auto w1 = __bfloat16_as_ushort(
+                    __float2bfloat16_rn(fmaf(engram_scale, ov_v[1] - base_v[1], base_v[1])));
+                const auto w2 = __bfloat16_as_ushort(
+                    __float2bfloat16_rn(fmaf(engram_scale, ov_v[2] - base_v[2], base_v[2])));
+                const auto w3 = __bfloat16_as_ushort(
+                    __float2bfloat16_rn(fmaf(engram_scale, ov_v[3] - base_v[3], base_v[3])));
+                uint2 vec;
+                vec.x      = std::uint32_t(w0) | (std::uint32_t(w1) << 16);
+                vec.y      = std::uint32_t(w2) | (std::uint32_t(w3) << 16);
+                out2[lane] = vec;
             } else if ((reinterpret_cast<std::uintptr_t>(primary) & 1U) == 0U) {
                 const std::uint16_t packed =
                     __ldg(reinterpret_cast<const std::uint16_t*>(primary) + lane);
@@ -337,10 +426,10 @@ template <class ShardDescriptor>
 void dispatch_dense(const Tensor& token_ids, const Tensor& valid_columns,
                     const NgramTokenTailView& before, const NgramHashParameters& hash,
                     std::int32_t eos, std::span<const ShardDescriptor> shards, Tensor& embedding,
-                    CudaExecutionView execution) {
+                    CudaExecutionView execution, const PleEngramOverlayView* engram = nullptr) {
     int width = 0;
-    const auto a =
-        arguments(token_ids, valid_columns, before, hash, eos, shards, embedding, execution, width);
+    const auto a = arguments(token_ids, valid_columns, before, hash, eos, shards, embedding,
+                             execution, width, nullptr, engram);
     launch_lookup<std::is_same_v<ShardDescriptor, U4z8EmbeddingShard>, false>(width, a, execution);
 }
 
@@ -348,7 +437,7 @@ template <class ShardDescriptor>
 void dispatch_ragged(const Tensor& token_ids, const RaggedSequenceView& ragged,
                      const NgramTokenTailView& before, const NgramHashParameters& hash,
                      std::int32_t eos, std::span<const ShardDescriptor> shards, Tensor& embedding,
-                     CudaExecutionView execution) {
+                     CudaExecutionView execution, const PleEngramOverlayView* engram = nullptr) {
     const auto device = execution.device();
     operand::ragged_sequence(ragged, kOp, device);
     const int width = resolve_width(embedding);
@@ -361,14 +450,49 @@ void dispatch_ragged(const Tensor& token_ids, const RaggedSequenceView& ragged,
     const auto ids = token_ids.view({n, 1});
     if (rows == 1) {
         auto out = embedding.view({kHeads * width, n, 1});
-        dispatch_dense(ids, ragged.seq_lengths, before, hash, eos, shards, out, execution);
+        dispatch_dense(ids, ragged.seq_lengths, before, hash, eos, shards, out, execution, engram);
         return;
     }
     int resolved = 0;
     const auto a = arguments(ids, ragged.seq_lengths, before, hash, eos, shards, embedding,
-                             execution, resolved, &ragged);
+                             execution, resolved, &ragged, engram);
     launch_lookup<std::is_same_v<ShardDescriptor, U4z8EmbeddingShard>, true>(resolved, a,
                                                                              execution);
+}
+
+template <bool Scatter>
+__global__ void ple_copy_rows_72_kernel(const std::uint64_t* __restrict__ row_ptrs,
+                                        std::uint64_t* __restrict__ packed, std::uint32_t count) {
+    const std::uint64_t idx   = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::uint64_t total = std::uint64_t(count) * 9ULL;
+    if (idx >= total) return;
+    const std::uint64_t row  = idx / 9ULL;
+    const std::uint32_t word = static_cast<std::uint32_t>(idx - row * 9ULL);
+    auto* remote             = reinterpret_cast<std::uint64_t*>(row_ptrs[row]);
+    if constexpr (Scatter) {
+        remote[word] = packed[idx];
+    } else {
+        packed[idx] = remote[word];
+    }
+}
+
+void validate_copy_rows_72(ConstMemorySpan device_pointers, ConstMemorySpan packed_rows,
+                           std::uint32_t count, CudaExecutionView execution, const char* op) {
+    const auto device    = execution.device();
+    const auto ptr_bytes = std::size_t(count) * sizeof(std::uint64_t);
+    const auto row_bytes = std::size_t(count) * 72U;
+    operand::device(device_pointers.device, device, op, "device_pointers");
+    operand::device(packed_rows.device, device, op, "packed_rows");
+    if (!device_pointers.data || device_pointers.bytes < ptr_bytes ||
+        !operand::aligned(device_pointers.data, 8)) {
+        throw std::invalid_argument(std::string(op) + ": invalid device_pointers span");
+    }
+    if (!packed_rows.data || packed_rows.bytes < row_bytes ||
+        !operand::aligned(packed_rows.data, 8)) {
+        throw std::invalid_argument(std::string(op) + ": invalid packed_rows span");
+    }
+    operand::disjoint(operand::range(device_pointers.data, ptr_bytes, op),
+                      operand::range(packed_rows.data, row_bytes, op), op);
 }
 
 } // namespace
@@ -376,8 +500,10 @@ void dispatch_ragged(const Tensor& token_ids, const RaggedSequenceView& ragged,
 void ngram_embedding_lookup(const Tensor& token_ids, const Tensor& valid_columns,
                             const NgramTokenTailView& before, const NgramHashParameters& hash,
                             std::int32_t eos, std::span<const Nf4EmbeddingShard> shards,
-                            Tensor& embedding, CudaExecutionView execution) {
-    dispatch_dense(token_ids, valid_columns, before, hash, eos, shards, embedding, execution);
+                            Tensor& embedding, CudaExecutionView execution,
+                            const PleEngramOverlayView* engram) {
+    dispatch_dense(token_ids, valid_columns, before, hash, eos, shards, embedding, execution,
+                   engram);
 }
 
 void ngram_embedding_lookup(const Tensor& token_ids, const Tensor& valid_columns,
@@ -390,8 +516,9 @@ void ngram_embedding_lookup(const Tensor& token_ids, const Tensor& valid_columns
 void ngram_embedding_lookup(const Tensor& token_ids, const RaggedSequenceView& ragged,
                             const NgramTokenTailView& before, const NgramHashParameters& hash,
                             std::int32_t eos, std::span<const Nf4EmbeddingShard> shards,
-                            Tensor& embedding, CudaExecutionView execution) {
-    dispatch_ragged(token_ids, ragged, before, hash, eos, shards, embedding, execution);
+                            Tensor& embedding, CudaExecutionView execution,
+                            const PleEngramOverlayView* engram) {
+    dispatch_ragged(token_ids, ragged, before, hash, eos, shards, embedding, execution, engram);
 }
 
 void ngram_embedding_lookup(const Tensor& token_ids, const RaggedSequenceView& ragged,
@@ -399,6 +526,32 @@ void ngram_embedding_lookup(const Tensor& token_ids, const RaggedSequenceView& r
                             std::int32_t eos, std::span<const U4z8EmbeddingShard> shards,
                             Tensor& embedding, CudaExecutionView execution) {
     dispatch_ragged(token_ids, ragged, before, hash, eos, shards, embedding, execution);
+}
+
+void ple_gather_rows_72(ConstMemorySpan device_pointers, MemorySpan packed_rows,
+                        std::uint32_t count, CudaExecutionView execution) {
+    if (count == 0) return;
+    validate_copy_rows_72(device_pointers, packed_rows, count, execution, "ple_gather_rows_72");
+    constexpr std::uint64_t kThreads = 128;
+    const auto blocks =
+        static_cast<unsigned>((std::uint64_t(count) * 9ULL + kThreads - 1) / kThreads);
+    ple_copy_rows_72_kernel<false><<<blocks, kThreads, 0, execution.stream()>>>(
+        static_cast<const std::uint64_t*>(device_pointers.data),
+        static_cast<std::uint64_t*>(packed_rows.data), count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_scatter_rows_72(ConstMemorySpan device_pointers, ConstMemorySpan packed_rows,
+                         std::uint32_t count, CudaExecutionView execution) {
+    if (count == 0) return;
+    validate_copy_rows_72(device_pointers, packed_rows, count, execution, "ple_scatter_rows_72");
+    constexpr std::uint64_t kThreads = 128;
+    const auto blocks =
+        static_cast<unsigned>((std::uint64_t(count) * 9ULL + kThreads - 1) / kThreads);
+    ple_copy_rows_72_kernel<true><<<blocks, kThreads, 0, execution.stream()>>>(
+        static_cast<const std::uint64_t*>(device_pointers.data),
+        const_cast<std::uint64_t*>(static_cast<const std::uint64_t*>(packed_rows.data)), count);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops

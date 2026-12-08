@@ -133,7 +133,7 @@ CommandLine read_arguments(int argc, char** argv, EntryPoint entry,
 
 bool list_field(Field field) {
     return field == Field::StopIds || field == Field::Stop || field == Field::ReasoningStop ||
-           field == Field::Choices || field == Field::ModelAliases;
+           field == Field::Choices || field == Field::ModelAliases || field == Field::Overlays;
 }
 
 void select_constraint(StartupPatch& patch, std::string kind, ConfigSource source) {
@@ -648,6 +648,15 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
             break;
         case Field::RerankModelId:
             parsed.serve.rerank_model_id = string();
+            break;
+        case Field::Overlays:
+            parsed.serve.overlays = std::get<std::vector<std::string>>(value);
+            break;
+        case Field::OverlayDir:
+            parsed.serve.overlay_dir = path();
+            break;
+        case Field::DefaultOverlay:
+            parsed.serve.default_overlay = string();
             break;
         case Field::Count:
             break;

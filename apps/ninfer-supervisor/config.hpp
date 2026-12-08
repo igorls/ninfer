@@ -2,12 +2,18 @@
 
 #include "frontends.hpp"
 #include "logic.hpp"
+#include "product/config/options.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <array>
+#include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <filesystem>
@@ -73,6 +79,271 @@ inline nlohmann::json artifact_directory(const std::string& path) {
         auto json = nlohmann::json::parse(directory);
         return json.is_object() ? json : nlohmann::json(nullptr);
     } catch (const std::exception&) { return nullptr; }
+}
+
+// The artifact's 16-byte v3 artifact_id formatted as 32 lowercase hex characters, or empty.
+inline std::string artifact_id_hex(const std::string& path) {
+    try {
+        std::ifstream in(std::filesystem::path(path), std::ios::binary);
+        unsigned char header[32]{};
+        in.read(reinterpret_cast<char*>(header), sizeof(header));
+        if (!in || std::memcmp(header, kNinferV3Magic, 8) != 0) { return {}; }
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string hex(32, '0');
+        for (int i = 0; i < 16; ++i) {
+            hex[static_cast<std::size_t>(i * 2)]     = kHex[header[16 + i] >> 4U];
+            hex[static_cast<std::size_t>(i * 2 + 1)] = kHex[header[16 + i] & 0x0FU];
+        }
+        return hex;
+    } catch (const std::exception&) { return {}; }
+}
+
+struct OverlayFileEntry {
+    std::string id;
+    std::string path;
+    std::string filename;
+    std::string kind;
+    std::string name;
+    std::string architecture;
+    std::string base_artifact_id;
+    float default_scale         = 1.0F;
+    std::uint64_t size_bytes    = 0;
+    std::uint32_t layer_count   = 0;
+    std::uint32_t max_rank      = 0;
+    std::uint32_t row_count     = 0;
+    bool has_row_norm_scales    = false;
+    bool has_routed_expert_mask = false;
+    bool compatible             = false;
+    bool supported              = false;
+    std::string reason;
+};
+
+inline std::string derive_supervisor_overlay_id(const std::filesystem::path& path) {
+    std::string stem        = path.filename().string();
+    const auto strip_suffix = [&](std::string_view suffix) {
+        if (stem.size() > suffix.size() &&
+            stem.compare(stem.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            stem.resize(stem.size() - suffix.size());
+        }
+    };
+    strip_suffix(".ninfer-overlay");
+    strip_suffix(".subspace");
+    strip_suffix(".ple-engram");
+    strip_suffix(".lora");
+    strip_suffix(".kb-cartridge");
+    strip_suffix(".kb");
+    std::string out;
+    out.reserve(stem.size());
+    for (const unsigned char c : stem) {
+        if (c <= 0x20U || c >= 0x7FU || c == ':' || c == '+' || c == '@' || c == '/' ||
+            c == '\\' || c == '?') {
+            out.push_back('-');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out.empty() ? std::string("overlay") : out;
+}
+
+// Reads ONLY the safetensors JSON header (never tensor payloads) to classify a `.ninfer-overlay`
+// file and check compatibility against the active base artifact ID.
+inline OverlayFileEntry inspect_overlay_file(const std::filesystem::path& path,
+                                             const std::string& active_artifact_id) {
+    OverlayFileEntry out;
+    out.path     = path.string();
+    out.filename = path.filename().string();
+    out.id       = derive_supervisor_overlay_id(path);
+    std::error_code ec;
+    out.size_bytes = static_cast<std::uint64_t>(std::filesystem::file_size(path, ec));
+    if (ec) {
+        out.size_bytes = 0;
+        out.reason     = "file unreadable";
+        return out;
+    }
+    try {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            out.reason = "cannot open file";
+            return out;
+        }
+        unsigned char len_buf[8]{};
+        in.read(reinterpret_cast<char*>(len_buf), 8);
+        if (!in) {
+            out.reason = "truncated header";
+            return out;
+        }
+        std::uint64_t hdr_len = 0;
+        for (int i = 0; i < 8; ++i) hdr_len |= (std::uint64_t(len_buf[i]) << (8 * i));
+        if (hdr_len == 0 || hdr_len > 16ULL * 1024ULL * 1024ULL) {
+            out.reason = "invalid safetensors header length";
+            return out;
+        }
+        std::string hdr_str(static_cast<std::size_t>(hdr_len), '\0');
+        in.read(hdr_str.data(), static_cast<std::streamsize>(hdr_len));
+        if (!in) {
+            out.reason = "truncated safetensors header";
+            return out;
+        }
+        const auto hdr = nlohmann::json::parse(hdr_str);
+        if (!hdr.is_object() || !hdr.contains("__metadata__") || !hdr.at("__metadata__").is_object()) {
+            out.reason = "missing __metadata__";
+            return out;
+        }
+        const auto& meta     = hdr.at("__metadata__");
+        const std::string fmt = meta.value("format", "");
+        if (fmt != "ninfer_overlay_v1") {
+            out.reason = "unsupported format '" + fmt + "'";
+            return out;
+        }
+        out.kind             = meta.value("kind", "");
+        out.name             = meta.value("name", out.id);
+        out.architecture     = meta.value("architecture", "");
+        out.base_artifact_id = meta.value("base_artifact_id", "");
+        if (meta.contains("default_scale")) {
+            if (meta.at("default_scale").is_string()) {
+                try {
+                    out.default_scale = std::stof(meta.at("default_scale").get<std::string>());
+                } catch (...) {}
+            } else if (meta.at("default_scale").is_number()) {
+                out.default_scale = meta.at("default_scale").get<float>();
+            }
+        }
+        std::set<std::string> lora_layers;
+        bool lora_has_supported_target   = false;
+        bool lora_has_unsupported_target = false;
+        bool kb_has_manifest             = false;
+        for (auto it = hdr.begin(); it != hdr.end(); ++it) {
+            const std::string& key = it.key();
+            if (key == "__metadata__" || !it.value().is_object()) continue;
+            if (key.ends_with(".Q")) {
+                ++out.layer_count;
+                if (it.value().contains("shape") && it.value().at("shape").is_array() &&
+                    it.value().at("shape").size() == 2) {
+                    const auto rank = it.value().at("shape")[1].get<std::uint32_t>();
+                    if (rank > out.max_rank) out.max_rank = rank;
+                }
+            } else if (key.ends_with(".attn_row_norm_scale") ||
+                       key.ends_with(".shared_mlp_row_norm_scale")) {
+                out.has_row_norm_scales = true;
+            } else if (key.ends_with(".routed_expert_mask")) {
+                out.has_routed_expert_mask = true;
+            } else if (key == "ple.global_rows" || key == "layers.1.ple.global_rows") {
+                if (it.value().contains("shape") && it.value().at("shape").is_array() &&
+                    !it.value().at("shape").empty()) {
+                    out.row_count = it.value().at("shape")[0].get<std::uint32_t>();
+                }
+            } else if (key == "kb.manifest_json") {
+                kb_has_manifest = true;
+            } else if (out.kind == "lora_v1") {
+                const auto record_layer = [&]() {
+                    const auto dot = key.find('.', 7);
+                    if (key.starts_with("layers.") && dot != std::string::npos) {
+                        lora_layers.insert(key.substr(0, dot));
+                    }
+                };
+                if (key.ends_with(".attn_in_out.lora_A") || key.ends_with(".mlp_in_out.lora_A") ||
+                    key.ends_with(".attn_out.lora_A") || key.ends_with(".shared_mlp_down.lora_A")) {
+                    lora_has_supported_target = true;
+                    record_layer();
+                    if (it.value().contains("shape") && it.value().at("shape").is_array() &&
+                        it.value().at("shape").size() == 2) {
+                        const auto rank = it.value().at("shape")[0].get<std::uint32_t>();
+                        if (rank > out.max_rank) out.max_rank = rank;
+                    }
+                } else if (key.ends_with(".routed_mlp_down.lora_A")) {
+                    lora_has_supported_target  = true;
+                    out.has_routed_expert_mask = true;
+                    record_layer();
+                    if (it.value().contains("shape") && it.value().at("shape").is_array() &&
+                        it.value().at("shape").size() == 3) {
+                        const auto rank = it.value().at("shape")[1].get<std::uint32_t>();
+                        if (rank > out.max_rank) out.max_rank = rank;
+                    }
+                } else if (key.ends_with(".attn_out.row_norm_scale") ||
+                           key.ends_with(".shared_mlp_down.row_norm_scale")) {
+                    lora_has_supported_target = true;
+                    out.has_row_norm_scales   = true;
+                } else if (key.ends_with(".attn_in_out.lora_B") ||
+                           key.ends_with(".attn_in_out.lora_bias") ||
+                           key.ends_with(".mlp_in_out.lora_B") ||
+                           key.ends_with(".mlp_in_out.lora_bias") ||
+                           key.ends_with(".attn_out.lora_B") ||
+                           key.ends_with(".attn_out.lora_bias") ||
+                           key.ends_with(".shared_mlp_down.lora_B") ||
+                           key.ends_with(".shared_mlp_down.lora_bias") ||
+                           key.ends_with(".routed_mlp_down.lora_B_shared") ||
+                           key.ends_with(".routed_mlp_down.expert_indices")) {
+                    lora_has_supported_target = true;
+                    if (key.ends_with(".routed_mlp_down.expert_indices")) {
+                        out.has_routed_expert_mask = true;
+                    }
+                } else {
+                    lora_has_unsupported_target = true;
+                }
+            }
+        }
+        if (out.kind == "lora_v1") {
+            out.layer_count = static_cast<std::uint32_t>(lora_layers.size());
+        } else if (out.kind == "kb_cartridge_v1" && meta.contains("spec_json") &&
+                   meta.at("spec_json").is_string()) {
+            try {
+                const auto spec = nlohmann::json::parse(meta.at("spec_json").get<std::string>());
+                if (spec.is_object() && spec.contains("num_chunks") &&
+                    spec.at("num_chunks").is_number_unsigned()) {
+                    out.row_count = spec.at("num_chunks").get<std::uint32_t>();
+                }
+            } catch (...) {}
+        }
+        auto lower = [](std::string s) {
+            for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return s;
+        };
+        const bool lora_supported =
+            (out.kind == "lora_v1") && lora_has_supported_target && !lora_has_unsupported_target;
+        const bool kb_supported = (out.kind == "kb_cartridge_v1") && kb_has_manifest;
+        const bool any_arch =
+            (out.kind == "kb_cartridge_v1") || lower(out.architecture) == "any";
+        out.supported = (out.kind == "subspace_v1" || out.kind == "ple_engram_v1" ||
+                         lora_supported || kb_supported);
+        if (!any_arch && !active_artifact_id.empty() && !out.base_artifact_id.empty() &&
+            lower(out.base_artifact_id) != lower(active_artifact_id)) {
+            out.compatible = false;
+            out.reason     = "built for a different base artifact";
+        } else if (!out.supported) {
+            out.compatible = true;
+            out.reason     = out.kind == "lora_v1"
+                                 ? "lora_v1 overlay uses unsupported tensor targets"
+                                 : (out.kind == "kb_cartridge_v1"
+                                        ? "kb_cartridge_v1 missing kb.manifest_json tensor"
+                                        : "unsupported overlay kind '" + out.kind + "'");
+        } else {
+            out.compatible = true;
+        }
+    } catch (const std::exception& ex) {
+        out.reason = ex.what();
+    }
+    return out;
+}
+
+inline std::vector<OverlayFileEntry> scan_overlays_dir(const std::string& dir,
+                                                       const std::string& active_artifact_id) {
+    std::vector<OverlayFileEntry> entries;
+    if (dir.empty()) return entries;
+    std::error_code ec;
+    const std::filesystem::path root(dir);
+    if (!std::filesystem::is_directory(root, ec) || ec) return entries;
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        if (entry.path().extension() == ".ninfer-overlay") { files.push_back(entry.path()); }
+    }
+    std::sort(files.begin(), files.end());
+    entries.reserve(files.size());
+    for (const auto& file : files) {
+        entries.push_back(inspect_overlay_file(file, active_artifact_id));
+    }
+    return entries;
 }
 
 // The artifact's public model name (`metadata.name`), or empty when it has none or is not v3.
@@ -193,7 +464,27 @@ struct SupervisorConfig {
     std::string logs_dir;
     bool run_at_login = false;
     RestartPolicy restart;
+    // Runtime overlays persisted across engine restarts (hot-loaded without restarting when running).
+    std::string overlays_dir;
+    std::vector<std::string> autoload_overlays; // "id=path" entries
+    std::string default_overlay;                // spec string ("" = Stock)
 };
+
+// Synchronizes `--overlay` and `--default-overlay` flags in engine launch args so restarts
+// restore the exact overlays and default selected in the dashboard.
+inline void sync_overlay_engine_args(std::vector<std::string>& args, const SupervisorConfig& cfg) {
+    args = product::remove_serve_argument(std::move(args), "server.overlays");
+    args = product::remove_serve_argument(std::move(args), "server.default_overlay");
+    for (const auto& entry : cfg.autoload_overlays) {
+        if (entry.empty()) continue;
+        args.push_back("--overlay");
+        args.push_back(entry);
+    }
+    if (!cfg.default_overlay.empty()) {
+        args.push_back("--default-overlay");
+        args.push_back(cfg.default_overlay);
+    }
+}
 
 inline bool manages_engine_process(const SupervisorConfig& cfg) noexcept {
     return !cfg.monitor_only && !cfg.engine.unmanaged;
@@ -261,6 +552,12 @@ inline nlohmann::json config_to_json(const SupervisorConfig& cfg) {
         if (!cfg.active_model.empty()) { out["active_model"] = cfg.active_model; }
     }
     if (!cfg.frontends.empty()) { out["frontends"] = frontends_to_json(cfg.frontends); }
+    if (!cfg.overlays_dir.empty() || !cfg.autoload_overlays.empty() ||
+        !cfg.default_overlay.empty()) {
+        out["overlays"] = {{"overlays_dir", cfg.overlays_dir},
+                           {"autoload_overlays", cfg.autoload_overlays},
+                           {"default_overlay", cfg.default_overlay}};
+    }
     return out;
 }
 
@@ -401,6 +698,18 @@ inline SupervisorConfig load_config_json(const std::string& json_text,
         }
     }
     cfg.active_model = body.value("active_model", "");
+    if (body.contains("overlays") && body.at("overlays").is_object()) {
+        const auto& ov   = body.at("overlays");
+        cfg.overlays_dir = ov.value("overlays_dir", "");
+        cfg.default_overlay = ov.value("default_overlay", "");
+        if (ov.contains("autoload_overlays") && ov.at("autoload_overlays").is_array()) {
+            for (const auto& a : ov.at("autoload_overlays")) {
+                if (a.is_string() && !a.get_ref<const std::string&>().empty()) {
+                    cfg.autoload_overlays.push_back(a.get<std::string>());
+                }
+            }
+        }
+    }
     if (body.contains("frontends")) { cfg.frontends = parse_frontends(body.at("frontends")); }
     if (body.contains("supervisor") && body.at("supervisor").is_object()) {
         const auto& s = body.at("supervisor");

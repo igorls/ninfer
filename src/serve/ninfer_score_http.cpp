@@ -2,6 +2,7 @@
 
 #include "serve/branch_fanout.h"
 #include "serve/http_transport.h"
+#include "serve/ninfer_overlays.h"
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 
@@ -130,6 +131,7 @@ void HttpServer::handle_score(const httplib::Request& req, httplib::Response& re
     std::vector<ScoreQuestion> questions;
     std::vector<ScoreBranch> branches;
     std::string model;
+    std::string requested_model;
     std::shared_ptr<GenerationResidency::Lease> resident;
     try {
         const Json body = parse_json_body(req);
@@ -139,8 +141,11 @@ void HttpServer::handle_score(const httplib::Request& req, httplib::Response& re
         if (!body.contains("model") || !body.at("model").is_string()) {
             score_bad_request("model must be a string", "model");
         }
-        model = resolve_openai_model(body.at("model").get_ref<const std::string&>(),
-                                     served_model_names_);
+        requested_model = body.at("model").get<std::string>();
+        const auto json_overlays = parse_ninfer_overlays_json(body);
+        const auto resolved_model = resolve_model_and_overlays(
+            requested_model, served_model_names_, json_overlays);
+        model = resolved_model.public_model;
         if (!body.contains("messages") || !body.at("messages").is_array() ||
             body.at("messages").empty()) {
             score_bad_request("messages must be a nonempty array holding the shared prefix",
@@ -161,7 +166,9 @@ void HttpServer::handle_score(const httplib::Request& req, httplib::Response& re
         limits.default_max_tokens = options_.launch.generation.max_tokens;
         const auto parse_branch   = [&](const ScoreQuestion& question, Json chat_body) {
             try {
-                return parse_chat_completion_request(chat_body, limits);
+                auto parsed = parse_chat_completion_request(chat_body, limits);
+                apply_request_overlays(parsed.generation, resolved_model.explicit_overlays);
+                return parsed;
             } catch (const ApiException& exception) {
                 ApiError error = exception.error();
                 error.message  = "question \"" + question.id + "\": " + error.message;
@@ -319,6 +326,7 @@ void HttpServer::handle_score(const httplib::Request& req, httplib::Response& re
         const std::uint64_t req_id       = ++request_seq_;
         const RequestLogMetadata metadata{.http_request_id        = request_id_header,
                                           .model                  = request.model,
+                                          .requested_model        = requested_model,
                                           .stream                 = false,
                                           .output_tokens_explicit = true};
         const auto is_cancelled = [&req, &disconnect_mutex, aborted] {
@@ -407,6 +415,7 @@ void HttpServer::handle_score(const httplib::Request& req, httplib::Response& re
                     slot.metadata                    = RequestLogMetadata{
                                            .http_request_id        = request_id_header,
                                            .model                  = request.model,
+                                           .requested_model        = requested_model,
                                            .stream                 = false,
                                            .output_tokens_explicit = true};
                     try {

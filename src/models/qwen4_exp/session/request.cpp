@@ -81,11 +81,15 @@ RequestBasePlan Session::plan_request(qwen::PreparedPrompt&& prompt,
     plan->allow_packed_prefill = options.allow_packed_prefill;
     plan->reasoning_feature_position = options.reasoning_feature_position;
     if (options.capture_prompt_hidden_states) {
-        plan->hidden_layers = options.hidden_states_layers;
-        if (plan->hidden_layers.empty()) plan->hidden_layers = {kHiddenStateTapFinalNorm};
-        validate_prompt_hidden_layers(plan->hidden_layers);
-    } else if (!options.hidden_states_layers.empty()) {
-        throw std::invalid_argument("hidden_states_layers requires capture_prompt_hidden_states");
+        plan->hidden_tap_point = options.hidden_states_tap_point;
+        plan->hidden_layers    = options.hidden_states_layers;
+        if (plan->hidden_layers.empty() && plan->hidden_tap_point == HiddenStateTapPoint::PostLayer)
+            plan->hidden_layers = {kHiddenStateTapFinalNorm};
+        validate_prompt_hidden_layers(plan->hidden_layers, plan->hidden_tap_point);
+    } else if (!options.hidden_states_layers.empty() ||
+               options.hidden_states_tap_point != HiddenStateTapPoint::PostLayer) {
+        throw std::invalid_argument(
+            "hidden_states_layers and hidden_states_tap_point require capture_prompt_hidden_states");
     }
     for (auto id : plan->logprobs.candidates)
         if (id < 0 || std::uint32_t(id) >= p.definition->resources().text.public_token_count)
@@ -112,8 +116,27 @@ RequestBasePlan Session::plan_request(qwen::PreparedPrompt&& prompt,
     // Every prompt token is read, so no prefix may be skipped.
     if (!plan->hidden_layers.empty()) plan->maximum_reuse = 0;
     plan->summary.publish_continuation &= options.allow_prefix_publication;
-    plan->domain   = (static_cast<std::uint32_t>(p.shape.kv_storage) << 16U) |
-                     (static_cast<std::uint32_t>(p.shape.linear_state_dtype) << 24U);
+    plan->overlay_binding   = options.overlay_binding;
+    plan->overlay_signature = options.overlay_signature;
+    plan->overlay_lease     = options.overlay_lease;
+    const std::uint32_t base_domain =
+        (static_cast<std::uint32_t>(p.shape.kv_storage) << 16U) |
+        (static_cast<std::uint32_t>(p.shape.linear_state_dtype) << 24U);
+    if (plan->overlay_signature[0] == 0 && plan->overlay_signature[1] == 0) {
+        plan->domain = base_domain;
+    } else {
+        std::lock_guard lock(p.overlay_domains_mutex);
+        auto [it, inserted] = p.overlay_domains.emplace(plan->overlay_signature, 0U);
+        if (inserted) {
+            const std::uint32_t tag = p.next_overlay_domain++;
+            if (tag == 0 || tag > 0xFFFFU) {
+                p.overlay_domains.erase(it);
+                throw std::runtime_error("overlay prefix-cache domain table exhausted");
+            }
+            it->second = base_domain | tag;
+        }
+        plan->domain = it->second;
+    }
     for (const auto& item : input.vision_items) plan->media.push_back({&item});
     plan->query = context::PrefixQuery(p.prefixes, plan->domain, plan->identity_view());
     if (plan->reuse) {

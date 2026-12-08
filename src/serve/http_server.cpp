@@ -5,6 +5,7 @@
 #include "serve/http_transport.h"
 #include "serve/llamacpp_props.h"
 #include "serve/openai_common.h"
+#include "serve/ninfer_overlays.h"
 #include "serve/request_log.h"
 #include "serve/ninfer_rerank.h"
 #include "serve/typesafe_systemone.h"
@@ -143,6 +144,10 @@ bool report_has_activity(const ThroughputReport& report) {
 const char* endpoint_name(std::string_view path) noexcept {
     if (path == "/v1/chat/completions") { return "openai_chat_completions"; }
     if (path == "/v1/hidden_states") { return "ninfer_hidden_states"; }
+    if (path == "/v1/overlays/patch-ple") { return "ninfer_overlays_patch_ple"; }
+    if (path == "/admin/overlays" || path.starts_with("/admin/overlays/")) {
+        return "ninfer_admin_overlays";
+    }
     if (path == "/v1/score") { return "ninfer_score"; }
     if (path == "/v1/rerank") { return "ninfer_rerank"; }
     if (path == "/v1/systemone" || path == "/systemone") { return "typesafe_systemone"; }
@@ -624,6 +629,7 @@ void HttpServer::register_routes() {
     };
     post("/v1/chat/completions", &HttpServer::handle_chat_completions);
     post("/v1/hidden_states", &HttpServer::handle_hidden_states);
+    post("/v1/overlays/patch-ple", &HttpServer::handle_patch_ple);
     post("/v1/score", &HttpServer::handle_score);
     post("/v1/rerank", &HttpServer::handle_rerank);
     post("/v1/systemone", &HttpServer::handle_systemone);
@@ -672,6 +678,15 @@ void HttpServer::register_routes() {
         handle_admin_residency_get(req, res);
     });
     post("/admin/residency", &HttpServer::handle_admin_residency_set);
+    server_.Get("/admin/overlays", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_admin_overlays_get(req, res);
+    });
+    post("/admin/overlays", &HttpServer::handle_admin_overlays_load);
+    post("/admin/overlays/default", &HttpServer::handle_admin_overlays_default);
+    server_.Delete(R"(/admin/overlays/([^/]+))",
+                   [this](const httplib::Request& req, httplib::Response& res) {
+                       handle_admin_overlays_unload(req, res);
+                   });
 }
 
 bool HttpServer::reject_unauthenticated(const httplib::Request& req, httplib::Response& res) const {
@@ -977,17 +992,61 @@ void HttpServer::handle_admin_quiesce(const httplib::Request& req, httplib::Resp
 void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) const {
     // One body serves OpenAI clients (`data`) and TypeSafe SDKs (`models`), which both request
     // this path and ignore the other's key. `data` also lists the advertised rerank id.
-    const nlohmann::ordered_json payload =
+    nlohmann::ordered_json payload =
         make_service_models_list(served_model_names_, options_.rerank_model_id, unix_time_now(),
                                  loaded_unix_seconds_, options_.launch.engine.max_context);
+    if (const auto resident = residency_->peek()) {
+        const auto overlays = list_all_overlays();
+        bool has_default_overlays = false;
+        {
+            std::lock_guard lock(overlays_mutex_);
+            has_default_overlays = !default_overlays_.empty();
+        }
+        const auto alias_ids =
+            overlay_model_alias_ids(served_model_names_.id, overlays, has_default_overlays);
+        if (!alias_ids.empty() && payload.contains("data") && payload["data"].is_array() &&
+            !payload["data"].empty()) {
+            const nlohmann::ordered_json base_entry = payload["data"].front();
+            for (const auto& alias_id : alias_ids) {
+                nlohmann::ordered_json alias_entry = base_entry;
+                alias_entry["id"]                  = alias_id;
+                payload["data"].push_back(std::move(alias_entry));
+            }
+        }
+    }
     res.set_content(payload.dump(), "application/json");
 }
 
 void HttpServer::handle_model(const httplib::Request& req, httplib::Response& res) const {
     const std::string id = req.matches.size() > 1 ? req.matches[1].str() : std::string();
-    // Any accepted name resolves, including the reserved `default`, so a client can retrieve
-    // the model it is configured with before using it.
-    if (!served_model_names_.accepts(id) && id != options_.rerank_model_id) {
+    // Any accepted name resolves, including the reserved `default` and loaded overlay aliases,
+    // so a client can retrieve the model it is configured with before using it.
+    bool accepted = served_model_names_.accepts(id) || id == options_.rerank_model_id;
+    if (!accepted) {
+        try {
+            const auto resolved = resolve_model_and_overlays(id, served_model_names_);
+            if (resolved.explicit_overlays.has_value()) {
+                accepted = true;
+                if (!resolved.explicit_overlays->empty()) {
+                    if (const auto resident = residency_->peek()) {
+                        const auto loaded = list_all_overlays();
+                        for (const auto& req_ov : *resolved.explicit_overlays) {
+                            const bool found = std::any_of(
+                                loaded.begin(), loaded.end(),
+                                [&](const auto& info) { return info.id == req_ov.id; });
+                            if (!found) {
+                                accepted = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        accepted = false;
+                    }
+                }
+            }
+        } catch (const ApiException&) { accepted = false; }
+    }
+    if (!accepted) {
         ApiError error;
         error.status  = 404;
         error.type    = "invalid_request_error";
@@ -1084,6 +1143,7 @@ void HttpServer::attach_service(GenerationService& service, LoadCause cause) {
         recorder->configure(request_jsonl_.server_instance_id(), served_model_names_.id,
                             options_.launch.engine.artifact_path.string());
     }
+    mount_configured_overlays(service, cause);
 }
 
 void HttpServer::detach_service(GenerationService&) { service_ = nullptr; }

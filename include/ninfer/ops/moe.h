@@ -288,4 +288,47 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
                              CudaExecutionView execution, const MoeExecutionHints& hints = {},
                              Tensor* selected_ids = nullptr);
 
+struct LoraOverlayDeviceSlot;
+struct RowOverlayBinding;
+
+// Optional Phase 3b lora_v1 hook invoked inside single-weight-read MoE execution while
+// shared and routed SwiGLU intermediates remain live in L2/workspace.
+struct MoeLoraOverlayHook {
+    const LoraOverlayDeviceSlot* device_slots = nullptr;
+    const RowOverlayBinding* row_bindings     = nullptr;
+    const std::int32_t* token_to_row          = nullptr;
+    std::int32_t tokens_per_row               = 1;
+    std::uint32_t layer                       = 0;
+};
+
+// Single-weight-read split-3 complete MoE output buffers (each contiguous BF16 [H,T], disjoint):
+//   shared       = sigmoid(l[E]) * F_shared(x)
+//   routed_ones  = sum_{j: mask[ids[j]] != 0} coeff[j] * F_{ids[j]}(x)
+//   routed_zeros = sum_{j: mask[ids[j]] == 0} coeff[j] * F_{ids[j]}(x)
+struct MoeSplit3Outputs {
+    Tensor shared;
+    Tensor routed_ones;
+    Tensor routed_zeros;
+};
+
+[[nodiscard]] bool topk_softmax_swiglu_moe_supports_split3(const MoeProfile& profile) noexcept;
+
+void topk_softmax_swiglu_moe_split3(const Tensor& x, const MoeProfile& profile,
+                                    const MoeWeights& weights, const Tensor& expert_mask,
+                                    MoeSplit3Outputs outputs, MoeTokenValidity validity,
+                                    MemoryArena& workspace, CudaExecutionView execution,
+                                    Tensor* selected_ids = nullptr,
+                                    const MoeLoraOverlayHook* lora_hook = nullptr);
+
+// Single-weight-read complete MoE with Phase 3b `shared_mlp_down` / `routed_mlp_down` lora_v1.
+// When `shared_scratch` and `routed_scratch` are non-empty (disjoint BF16 [H,T]), runs Split2
+// so `shared_mlp_down.row_norm_scale` scales only the shared branch before FP32 combine into
+// `destination`. Otherwise runs standard fused MoE into `destination` and applies LoRA in-place.
+void topk_softmax_swiglu_moe_lora_down(const Tensor& x, const MoeProfile& profile,
+                                       const MoeWeights& weights, Tensor& destination,
+                                       const MoeLoraOverlayHook& lora_hook, Tensor shared_scratch,
+                                       Tensor routed_scratch, MoeTokenValidity validity,
+                                       MemoryArena& workspace, CudaExecutionView execution,
+                                       Tensor* selected_ids = nullptr);
+
 } // namespace ninfer::ops

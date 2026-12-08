@@ -401,6 +401,75 @@ public:
         return done;
     }
 
+    [[nodiscard]] PlePatchResult patch_ple_rows(std::string_view overlay_id,
+                                                std::span<const PleRowPatch> rows,
+                                                bool invalidate_prefix_cache) {
+        PlePatchResult result{};
+        auto pending =
+            run_at_quiescence([this, overlay_id, rows, invalidate_prefix_cache, &result] {
+                const auto started  = Clock::now();
+                result.rows_patched = instance_.executor->patch_ple_rows(overlay_id, rows);
+                if (invalidate_prefix_cache) {
+                    resources_.release_all(*instance_.session);
+                    publish_runtime_stats();
+                }
+                const auto elapsed =
+                    std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started);
+                result.elapsed_us =
+                    static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed.count()));
+            });
+        (void)pending.get();
+        return result;
+    }
+
+    [[nodiscard]] PlePatchResult revert_ple_rows(std::string_view overlay_id,
+                                                 bool invalidate_prefix_cache) {
+        PlePatchResult result{};
+        auto pending = run_at_quiescence([this, overlay_id, invalidate_prefix_cache, &result] {
+            const auto started  = Clock::now();
+            result.rows_patched = instance_.executor->revert_ple_rows(overlay_id);
+            if (invalidate_prefix_cache) {
+                resources_.release_all(*instance_.session);
+                publish_runtime_stats();
+            }
+            const auto elapsed =
+                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started);
+            result.elapsed_us =
+                static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed.count()));
+        });
+        (void)pending.get();
+        return result;
+    }
+
+    [[nodiscard]] OverlaySlotInfo load_overlay(std::string_view id, const std::string& path) {
+        OverlaySlotInfo result{};
+        auto pending = run_at_quiescence([this, id, &path, &result] {
+            result = instance_.executor->load_overlay(id, path);
+            if (instance_.executor->needs_overlay_graph_refresh()) {
+                resources_.release_all(*instance_.session);
+                publish_runtime_stats();
+                try {
+                    instance_.executor->prepare_overlay_graphs();
+                } catch (...) {
+                    try {
+                        instance_.executor->unload_overlay(id);
+                    } catch (...) {}
+                    throw;
+                }
+            }
+        });
+        (void)pending.get();
+        return result;
+    }
+
+    void unload_overlay(std::string_view id) {
+        auto pending = run_at_quiescence([this, id] {
+            instance_.executor->unload_overlay(id);
+            instance_.executor->release_overlay_graphs_if_unused();
+        });
+        (void)pending.get();
+    }
+
 private:
     struct MeasurementRequest {
         MeasurementCommand command{};

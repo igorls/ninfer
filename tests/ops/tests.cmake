@@ -136,6 +136,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/hyper_connection/tests.cmake")
 
 include("${CMAKE_CURRENT_LIST_DIR}/gdn_input_proj/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/ple/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/overlay/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_attention/gated_delta_net/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/rmsnorm/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/gdn_control/tests.cmake")

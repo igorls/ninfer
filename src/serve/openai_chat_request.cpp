@@ -1,4 +1,5 @@
 #include "serve/openai_chat.h"
+#include "serve/ninfer_overlays.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
 
@@ -936,6 +937,10 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
         parse_json_output_format(body["response_format"], output.generation, "response_format",
                                  JsonFormatProtocol::Chat);
     parse_structured_outputs(body, output.generation);
+    if (auto overlays = parse_ninfer_overlays_json(body)) {
+        output.generation.overlays          = std::move(*overlays);
+        output.generation.overlays_explicit = true;
+    }
     apply_openai_prompt_cache_policy(output.generation, cache_policy);
     return output;
 }

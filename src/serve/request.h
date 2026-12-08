@@ -185,6 +185,13 @@ struct LogprobCandidate {
     std::optional<std::int64_t> token_id;
 };
 
+struct KbCartridgeStats {
+    std::uint32_t matched_chunks = 0;
+    double top_score             = 0.0;
+    std::size_t injected_chars   = 0;
+    std::uint64_t elapsed_us     = 0;
+};
+
 struct GenerationRequest {
     std::optional<OutputConstraint> constraint;
     std::string constraint_param;
@@ -199,8 +206,9 @@ struct GenerationRequest {
     // Ascending prompt token positions whose next-token distribution is read during prefill.
     std::vector<std::uint32_t> logprob_prompt_positions;
     // Prompt-wide BF16 hidden-state readout for external encoders (empty defaults to {-1} final norm).
-    bool capture_prompt_hidden_states = false;
+    bool capture_prompt_hidden_states           = false;
     std::vector<std::int32_t> hidden_states_layers;
+    ninfer::HiddenStateTapPoint hidden_states_tap_point = ninfer::HiddenStateTapPoint::PostLayer;
     std::vector<ChatTurn> messages;
     std::vector<ToolDefinition> tools;
     std::size_t tool_name_max_length = 64;
@@ -216,6 +224,16 @@ struct GenerationRequest {
     ninfer::PromptContinuationMode continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
     bool allow_engine_automatic_shared_prefixes = true;
     SamplingParams sampling;
+    // Per-request GPU runtime overlays (subspace_v1, lora_v1, ple_engram_v1) passed to Engine.
+    // Empty with overlays_explicit=true forces Stock even when a default overlay is configured.
+    std::vector<ninfer::OverlayRequestBinding> overlays;
+    // All bound overlays (GPU + host-CPU kb_cartridge_v1) preserved for observability logging.
+    std::vector<ninfer::OverlayRequestBinding> logged_overlays;
+    // Host-CPU kb_cartridge_v1 bindings resolved in serve layer (never sent to GPU Engine).
+    std::vector<ninfer::OverlayRequestBinding> kb_cartridge_overlays;
+    // Retrieval telemetry populated when >= 1 kb_cartridge_v1 overlay is bound on this request.
+    std::optional<KbCartridgeStats> kb_cartridge;
+    bool overlays_explicit = false;
 
     [[nodiscard]] bool uses_tools() const noexcept {
         return !tools.empty() && tool_choice.mode != ToolChoiceMode::None &&

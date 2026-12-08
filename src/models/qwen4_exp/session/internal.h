@@ -9,10 +9,14 @@
 #include "models/qwen4_exp/definition.h"
 #include "models/common/context/snapshot.h"
 #include "models/common/context/prefix.h"
+#include "ninfer/ops/overlay.h"
 #include "models/common/qwen/vision/control.h"
 
+#include <array>
 #include <deque>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <unordered_map>
 
 namespace ninfer::models::qwen4_exp::detail {
@@ -45,6 +49,10 @@ struct RequestPlan {
     std::optional<std::uint32_t> reasoning_feature_position;
     // Requested hidden taps in output order; empty requests no capture.
     std::vector<std::int32_t> hidden_layers;
+    HiddenStateTapPoint hidden_tap_point = HiddenStateTapPoint::PostLayer;
+    ops::RowOverlayBinding overlay_binding{};
+    std::array<std::uint64_t, 2> overlay_signature{0, 0};
+    std::shared_ptr<void> overlay_lease;
     std::uint32_t maximum_reuse = std::numeric_limits<std::uint32_t>::max();
     bool reuse                  = true;
     bool allow_packed_prefill   = false;
@@ -399,6 +407,9 @@ public:
     std::optional<runtime::ExecutionTicket> release_ticket;
     std::uint64_t next_sequence       = 1;
     std::uint64_t identity_generation = 0;
+    mutable std::mutex overlay_domains_mutex;
+    std::map<std::array<std::uint64_t, 2>, std::uint32_t> overlay_domains;
+    std::uint32_t next_overlay_domain = 1;
 };
 
 } // namespace ninfer::models::qwen4_exp::detail

@@ -183,9 +183,10 @@ Session::start_prefill(std::span<const SequenceHandle> members,
             // Fork prompt readouts; readout-bearing requests are exclusive, so at most one.
             if (!s.request->logprobs.prompt_positions.empty() ||
                 s.request->reasoning_feature_position || !s.request->hidden_layers.empty()) {
-                auto& readout         = forward.readout.emplace();
-                readout.hidden_layers = s.request->hidden_layers;
-                readout.options       = s.request->logprobs;
+                auto& readout            = forward.readout.emplace();
+                readout.hidden_layers    = s.request->hidden_layers;
+                readout.hidden_tap_point = s.request->hidden_tap_point;
+                readout.options          = s.request->logprobs;
                 readout.options.prompt_positions.clear();
                 for (auto position : s.request->logprobs.prompt_positions) {
                     if (position < begin || position >= end) continue;

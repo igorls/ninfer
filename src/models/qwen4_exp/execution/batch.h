@@ -19,6 +19,7 @@ struct BatchView {
     std::uint32_t max_visible_tokens;
     Tensor live_rows;
     std::uint32_t active_tokens = 0;
+    Tensor row_overlays         = {};
 };
 
 struct SequenceState {

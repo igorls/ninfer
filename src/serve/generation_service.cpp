@@ -1,6 +1,7 @@
 #include "serve/generation_service.h"
 
 #include "product/media_acquire/acquire.h"
+#include "serve/ninfer_overlays.h"
 #include "serve/translate.h"
 
 #include <limits>
@@ -519,7 +520,9 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
                                                   : ninfer::OutputConsumerMode::Aggregate,
                                               std::move(observation), prepared.lifetime->deadline);
         prepared.sampling   = prepared.generation.resolved_sampling();
-    } catch (const ApiException&) { throw; } catch (const ninfer::RequestError& exception) {
+    } catch (const ApiException&) { throw; } catch (const ninfer::OverlayError& exception) {
+        throw ApiException(overlay_error_to_api_error(exception));
+    } catch (const ninfer::RequestError& exception) {
         throw_request_error(exception, request.constraint_param, prepared.tool_schema_params);
     } catch (const std::invalid_argument& exception) {
         throw_invalid_input(exception, "invalid_prompt");
@@ -625,7 +628,9 @@ PreparedRequest GenerationService::submit_prepared_prompt(
                                                   : ninfer::OutputConsumerMode::Aggregate,
                                               std::move(observation), prepared.lifetime->deadline);
         prepared.sampling   = prepared.generation.resolved_sampling();
-    } catch (const ApiException&) { throw; } catch (const ninfer::RequestError& exception) {
+    } catch (const ApiException&) { throw; } catch (const ninfer::OverlayError& exception) {
+        throw ApiException(overlay_error_to_api_error(exception));
+    } catch (const ninfer::RequestError& exception) {
         throw_request_error(exception, request.constraint_param, prepared.tool_schema_params);
     } catch (const std::invalid_argument& exception) {
         throw_invalid_input(exception, "invalid_prompt");

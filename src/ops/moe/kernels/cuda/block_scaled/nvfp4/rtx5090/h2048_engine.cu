@@ -671,4 +671,167 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
     }
 }
 
+void launch_split3(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExperts& experts,
+                   const ExpertRoutes& routes, const Tensor& expert_mask,
+                   const ScaledSwiGLUTerm& shared, MoeSplit3Outputs outputs, const Storage& s,
+                   TokenValidity validity, CudaExecutionView execution, bool programmatic_input,
+                   bool shared_prepared, bool small_groups_prepared, bool small_input_prepared) {
+    const int tokens  = x.ne[1];
+    const auto stream = execution.stream();
+    const int sms     = execution.multiprocessor_count();
+    const auto* ids   = static_cast<const int*>(routes.ids.data);
+    const auto* alpha = static_cast<const float*>(routes.coefficients.data);
+    const auto* mask  = static_cast<const int*>(expert_mask.data);
+    const Split3BfloatResult split_out{
+        static_cast<__nv_bfloat16*>(outputs.shared.data),
+        static_cast<__nv_bfloat16*>(outputs.routed_ones.data),
+        static_cast<__nv_bfloat16*>(outputs.routed_zeros.data),
+        ids,
+        mask,
+        validity,
+    };
+
+    // Regime 1: T = 1 (single-token decode)
+    if (tokens <= kDecode) {
+        with_shared_matrix(shared.weights.gate_up.weight, [&](auto matrix) {
+            dispatch_decode_gate_kernel(x, experts.bank.gate_up, ids, ExpertSubsetKind::All,
+                                        nullptr, s, matrix, programmatic_input, stream);
+        });
+        with_shared_matrix(shared.weights.down.weight, [&](auto matrix) {
+            const decode::SharedDownReader<decltype(matrix)> reader{
+                matrix, s.shared_activation_f32,
+                static_cast<const float*>(shared.coefficients.data)};
+            decode::launch_decode_down(s.vector_product, experts.bank.down, ids, alpha,
+                                       ExpertSubsetKind::All, nullptr, split_out, execution,
+                                       reader);
+        });
+        return;
+    }
+
+    // Regime 2: T = 2..16 (B=1/B=2 DFlash2 verify M=8..16)
+    if (tokens <= kSmallBatch) {
+        const bool is_a4 = allow_a4(profile);
+        const float gu_div =
+            is_a4 ? experts.activation_calibration.gate_up.scalar_divisor() : 1.0F;
+        const float dn_div =
+            is_a4 ? experts.activation_calibration.down.scalar_divisor() : 1.0F;
+        if (is_a4 && !small_input_prepared) {
+            small_batch::quantize_small_input<<<tokens, H / 16, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data), s.small_input, gu_div);
+            CUDA_CHECK(cudaGetLastError());
+            programmatic_input = true;
+        }
+        if (!small_groups_prepared) {
+            small_batch::group_routes<<<1, E, 0, stream>>>(ids, tokens, s.small_groups);
+            CUDA_CHECK(cudaGetLastError());
+            programmatic_input = true;
+        }
+        const auto run_small = [&]<bool Packed>() {
+            constexpr int kRows = Packed ? 16 : 8;
+            const int max_tiles = std::min(tokens * K, E) * (I / kRows);
+            const int gate_grid = std::min(max_tiles, 4 * sms);
+            with_shared_matrix(shared.weights.gate_up.weight, [&](auto matrix) {
+                dispatch_small_gate_kernel<Packed>(x, experts.bank.gate_up, s,
+                                                   ExpertSubsetKind::All, nullptr, gu_div, dn_div,
+                                                   gate_grid, matrix, programmatic_input, stream);
+            });
+            with_shared_matrix(shared.weights.down.weight, [&](auto matrix) {
+                const decode::SharedDownReader<decltype(matrix)> reader{
+                    matrix, s.shared_activation_f32,
+                    static_cast<const float*>(shared.coefficients.data)};
+                dispatch_small_down_shared<Packed>(s, experts.bank.down, alpha,
+                                                   ExpertSubsetKind::All, nullptr, tokens, dn_div,
+                                                   split_out, reader, stream);
+            });
+        };
+        if (is_a4) {
+            run_small.template operator()<true>();
+        } else {
+            run_small.template operator()<false>();
+        }
+        return;
+    }
+
+    // Regime 3: T >= 17 (B=3..8 DFlash2 verify & prefill)
+    const int assignments   = tokens * K;
+    const bool is_a4        = allow_a4(profile);
+    const bool use_tma      = is_a4 && tma::supports_bank(experts.bank);
+    const int columns       = use_tma ? tma_columns(tokens) : job_columns(tokens);
+    bool prep_pdl_dependent = programmatic_input;
+    if (tokens <= kSingleBlock) {
+        if (!shared_prepared) {
+            wide::group_small_h2048<<<1, E, 0, stream>>>(ids, ExpertSubsetKind::All, nullptr,
+                                                         s.groups, s.gate_work_cursor,
+                                                         s.down_work_cursor, assignments, columns);
+            CUDA_CHECK(cudaGetLastError());
+            prep_pdl_dependent = true;
+        }
+    } else {
+        const int tiles = histogram_tiles(assignments);
+        wide::count_tiles<<<tiles, E, 0, stream>>>(ids, ExpertSubsetKind::All, nullptr,
+                                                   s.histograms, assignments);
+        CUDA_CHECK(cudaGetLastError());
+        wide::scan_tiles<<<1, E, 0, stream>>>(s.groups, s.gate_work_cursor, s.down_work_cursor,
+                                              s.histograms, tiles, columns);
+        CUDA_CHECK(cudaGetLastError());
+        wide::index_routes<<<(assignments + 255) / 256, 256, 0, stream>>>(
+            ids, ExpertSubsetKind::All, nullptr, s.groups, assignments);
+        CUDA_CHECK(cudaGetLastError());
+        prep_pdl_dependent = true;
+    }
+
+    if (is_a4) {
+        if (use_tma) {
+            const float gu_div = experts.activation_calibration.gate_up.scalar_divisor();
+            const float dn_div = experts.activation_calibration.down.scalar_divisor();
+            const int max_jobs = std::min(assignments, E) + assignments / columns;
+            if (prep_pdl_dependent) {
+                CUDA_CHECK(pdl::launch_dependent(
+                    {dim3(tokens), dim3(H / 16), 0, stream}, wide::prepare_tma_a4_input,
+                    static_cast<const __nv_bfloat16*>(x.data), s.input_codes, s.input_scales,
+                    s.groups, gu_div, tokens));
+            } else {
+                wide::prepare_tma_a4_input<<<tokens, H / 16, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(x.data), s.input_codes, s.input_scales,
+                    s.groups, gu_div, tokens);
+                CUDA_CHECK(cudaGetLastError());
+            }
+            tma::launch_contract(true, columns, experts.bank.gate_up, gu_div, dn_div, s, max_jobs,
+                                 tokens, true, execution);
+            tma::launch_contract(false, columns, experts.bank.down, gu_div, dn_div, s, max_jobs,
+                                 tokens, true, execution);
+        } else {
+            launch_indexed_grouped_mma(x, experts, routes, s, columns, execution);
+        }
+    } else {
+        const int max_jobs    = std::min(assignments, E) + assignments / columns;
+        const int gate_blocks = std::min(max_jobs * (I / 8), 4 * sms);
+        const int down_blocks = std::min(max_jobs * (H / 16), 4 * sms);
+        wide::grouped_a16_gate<<<gate_blocks, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), experts.bank.gate_up, s.groups,
+            s.vector_product, columns);
+        CUDA_CHECK(cudaGetLastError());
+        wide::grouped_a16_down<<<down_blocks, 256, 0, stream>>>(
+            s.vector_product, experts.bank.down, s.groups, s.contributions, columns);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    if (!shared_prepared) {
+        launch_wide_shared_gate(x, shared, s, nullptr, nullptr, nullptr, false, validity,
+                                execution);
+    }
+    const auto* input = static_cast<const __nv_bfloat16*>(x.data);
+    const auto* beta  = static_cast<const float*>(shared.coefficients.data);
+    const bool pdl_dep = shared_prepared && use_tma;
+    with_shared_matrix(shared.weights.down.weight, [&](auto matrix) {
+        if (tokens <= kSingleBlock) {
+            dispatch_wide_shared_down<32, 16, 64, 3>(input, matrix, s, alpha, beta, split_out,
+                                                     tokens, pdl_dep, stream);
+        } else {
+            dispatch_wide_shared_down<64, 64, 64, 2>(input, matrix, s, alpha, beta, split_out,
+                                                     tokens, pdl_dep, stream);
+        }
+    });
+}
+
 } // namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048

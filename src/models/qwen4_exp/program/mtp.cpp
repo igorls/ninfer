@@ -760,8 +760,8 @@ void RankProgramImpl::prepare_mtp() {
     {
         const nvtx::ScopedRange range(nvtx::Name::DecodeMtpDraft, nvtx::Category::Mtp);
         if (f.graph_route) {
-            graphs->launch_proposal(*f.graph_route,
-                                    {.buckets = f.draft_buckets, .slot = f.ple->slot});
+            f.active_graphs->launch_proposal(*f.graph_route,
+                                             {.buckets = f.draft_buckets, .slot = f.ple->slot});
             for (std::uint32_t step = 0; step < steps; ++step)
                 host_ple->append_submitted(*f.ple, round.extents, step);
         } else {

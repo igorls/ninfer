@@ -46,12 +46,14 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
     };
     const auto batch = frame.sequence ? 1U : frame.physical.rows;
     std::memset(resources.ingress().data, 0, buffers.ingress.bytes);
+    auto* overlay_dst = static_cast<ops::RowOverlayBinding*>(host_tensor(io.row_overlays).data);
     for (std::size_t b = 0; b < batch; ++b) {
         offsets(io.source_offsets)[b]      = -1;
         offsets(io.destination_offsets)[b] = -1;
         offsets(io.raw_tail_offsets)[b]    = -1;
         host(io.main_tables)[b]            = -1;
         host(io.count_slots)[b]            = -1;
+        overlay_dst[b]                     = ops::RowOverlayBinding{};
     }
     frame.visible               = 1;
     std::uint32_t active_tokens = 0;
@@ -73,6 +75,7 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
         host(io.base_positions)[b]     = row.main_frontier;
         host(io.record_offsets)[b]     = 0;
         host(io.sampling_positions)[b] = row.sampling_position;
+        overlay_dst[b]                 = row.overlay;
         if (!frame.sequence) host(buffers.anchors)[b] = row.ids.front();
         if (buffers.mtp && !frame.sequence) {
             host(buffers.mtp->extents)[b]   = frame.verify ? frame.verify->extents[b] : 0;
@@ -108,8 +111,8 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
         upload(io.ids, tokens * batch * sizeof(TokenId));
         upload(io.positions, tokens * batch * sizeof(std::int32_t));
         upload(io.rope_positions, tokens * batch * 3 * sizeof(std::int32_t));
-        upload(io.live_rows, io.sampling_positions.region.offset +
-                                 io.sampling_positions.region.bytes - io.live_rows.region.offset);
+        upload(io.live_rows, io.row_overlays.region.offset + io.row_overlays.region.bytes -
+                                 io.live_rows.region.offset);
     }
     if (buffers.sampling) {
         auto* configs = static_cast<ops::SamplingConfig*>(host_tensor(*buffers.sampling).data);
@@ -156,11 +159,13 @@ execution::BatchView RankProgramImpl::prepare_packed_inputs(const PackedInputLay
     auto table_rows       = i32(io.table_rows);
     auto sources          = host.operator()<std::int64_t>(io.source_offsets);
     auto destinations     = host.operator()<std::int64_t>(io.destination_offsets);
+    auto* overlay_dst     = static_cast<ops::RowOverlayBinding*>(host_tensor(io.row_overlays).data);
     const auto rank       = parameters.profile->local.rank;
     std::uint32_t visible = 1;
     std::int32_t column   = 0;
     for (std::size_t s = 0; s < members.size(); ++s) {
         const auto& row   = f.rows[members[s]];
+        overlay_dst[s]    = row.overlay;
         const auto skip   = history && row.main_frontier == 0 ? 1U : 0U;
         const auto first  = history ? row.mtp_frontier : row.main_frontier;
         const auto length = static_cast<std::uint32_t>(row.ids.size()) - skip;
@@ -210,7 +215,8 @@ execution::BatchView RankProgramImpl::prepare_packed_inputs(const PackedInputLay
             .record_offsets      = ragged.cu_seqlens.slice(0, 0, 1),
             .max_visible_tokens  = visible,
             .live_rows           = {},
-            .active_tokens       = static_cast<std::uint32_t>(tokens)};
+            .active_tokens       = static_cast<std::uint32_t>(tokens),
+            .row_overlays        = device_tensor(io.row_overlays)};
 }
 
 void RankProgramImpl::prepare_packed_prefill() {
@@ -383,7 +389,7 @@ void RankProgramImpl::prepare_main() {
     if (f.graph_route && !f.sequence) {
         const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
         const auto& route   = *f.graph_route;
-        f.graph             = &graphs->target(route);
+        f.graph             = &f.active_graphs->target(route);
         f.target_replay     = {.bucket        = ops::select_context_bucket(f.visible),
                                .head          = f.verify || forward->sample != SampleKind::None,
                                .active_tokens = dimension(f.batch.active_tokens)};
@@ -408,12 +414,12 @@ void RankProgramImpl::prepare_main() {
                     parameters.mtp.has_value() &&
                     !std::get<MtpWork>(f.request.work.operation).lookup_drafts.empty();
                 const ProposalReplay proposal{.buckets = f.draft_buckets, .lookup = mtp_lookup};
-                if (graphs->topology() == ProposalTopology::SplitProposal)
-                    graphs->launch_proposal(route, proposal);
+                if (f.active_graphs->topology() == ProposalTopology::SplitProposal)
+                    f.active_graphs->launch_proposal(route, proposal);
                 else
                     f.target_replay.proposal = proposal;
             }
-            (void)graphs->start_target(route, f.target_replay);
+            (void)f.active_graphs->start_target(route, f.target_replay);
             request_decision();
             f.graph_main = true;
             f.phase      = ComputePhase::AfterMain;
@@ -443,6 +449,28 @@ void RankProgramImpl::prepare_main() {
                                     : packed_tensor(layout.dflash2->pending_features,
                                                     {feat_width, t * batch});
     }
+    const bool any_subspace = std::ranges::any_of(f.rows, [](const WorkRow& r) {
+        return r.overlay.subspace_slot >= 0 && r.overlay.subspace_scale != 0.0F;
+    });
+    const bool any_lora = std::ranges::any_of(f.rows, [](const WorkRow& r) {
+        return r.overlay.lora_slot >= 0 && r.overlay.lora_scale != 0.0F;
+    });
+    const auto* subspace_slots =
+        parameters.model.overlays() ? parameters.model.overlays()->subspace_device_slots() : nullptr;
+    const auto* lora_slots =
+        parameters.model.overlays() ? parameters.model.overlays()->lora_device_slots() : nullptr;
+    const SubspaceLayerPlan subspace_plan =
+        any_subspace && parameters.model.overlays()
+            ? parameters.model.overlays()->subspace_layer_plan()
+            : SubspaceLayerPlan{};
+    const LoraLayerPlan lora_plan =
+        any_lora && parameters.model.overlays()
+            ? parameters.model.overlays()->lora_layer_plan()
+            : LoraLayerPlan{};
+    const HiddenStateTapPoint tap_point =
+        (forward && forward->readout) ? forward->readout->hidden_tap_point
+                                      : HiddenStateTapPoint::PostLayer;
+    const Tensor overlay_masks = device_tensor(layout.overlay_expert_masks);
     const execution::TextExecution execution{resources.workspace,
                                              *resources.states,
                                              *resources.main,
@@ -454,7 +482,15 @@ void RankProgramImpl::prepare_main() {
                                              parallel ? &*parallel : nullptr,
                                              parallel && !host_ple ? &ple_ready : nullptr,
                                              f.hidden_taps,
-                                             dflash2_features};
+                                             tap_point,
+                                             dflash2_features,
+                                             subspace_slots,
+                                             overlay_masks,
+                                             any_subspace,
+                                             subspace_plan,
+                                             lora_slots,
+                                             any_lora,
+                                             lora_plan};
     execution::StateUpdate update = execution::StepUpdate{};
     if (f.verify)
         update.emplace<execution::VerifyRecords>(resources.replay(t).records);
@@ -689,7 +725,7 @@ void RankProgramImpl::prepare_decision() {
                           : f.sequence ? 1
                                        : dimension(f.physical.rows);
     if (f.graph && !f.first_sample) {
-        if (!f.target_replay.decision) graphs->decide(*f.graph_route);
+        if (!f.target_replay.decision) f.active_graphs->decide(*f.graph_route);
     } else {
         if (f.verify) {
             accept_forward(batch, f.verify->width);

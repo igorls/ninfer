@@ -186,6 +186,16 @@ OperationalRecord render_request_start(const RequestLogContext& context) {
     }
     if (context.tool_count != 0) { append_counted_clause(out, "tools", context.tool_count); }
     if (context.preserve_thinking == true) { append_clause(out, "preserve thinking"); }
+    if (!context.overlays.empty()) {
+        out << " | overlays ";
+        for (std::size_t i = 0; i < context.overlays.size(); ++i) {
+            if (i != 0) { out << ", "; }
+            out << context.overlays[i].id;
+            if (context.overlays[i].scale.has_value()) {
+                out << '@' << *context.overlays[i].scale;
+            }
+        }
+    }
     return {.severity = OperationalSeverity::Info, .message = out.str()};
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "serve/generation_service.h"
+#include "serve/kb_cartridge.h"
 #include "serve/metrics.h"
 #include "serve/model_residency.h"
 #include "serve/openai_common.h"
@@ -137,6 +138,17 @@ private:
     void register_monitor_routes();
     void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
     void handle_hidden_states(const httplib::Request& req, httplib::Response& res);
+    void handle_patch_ple(const httplib::Request& req, httplib::Response& res);
+    void handle_admin_overlays_get(const httplib::Request& req, httplib::Response& res) const;
+    void handle_admin_overlays_load(const httplib::Request& req, httplib::Response& res);
+    void handle_admin_overlays_unload(const httplib::Request& req, httplib::Response& res);
+    void handle_admin_overlays_default(const httplib::Request& req, httplib::Response& res);
+    void apply_request_overlays(
+        GenerationRequest& request,
+        const std::optional<std::vector<ninfer::OverlayRequestBinding>>& explicit_overlays) const;
+    void apply_kb_cartridges(GenerationRequest& request) const;
+    [[nodiscard]] std::vector<ninfer::OverlaySlotInfo> list_all_overlays() const;
+    void mount_configured_overlays(GenerationService& service, LoadCause cause);
     void handle_score(const httplib::Request& req, httplib::Response& res);
     void handle_systemone(const httplib::Request& req, httplib::Response& res);
     void handle_rerank(const httplib::Request& req, httplib::Response& res);
@@ -209,6 +221,10 @@ private:
     std::condition_variable stats_cv_;
     std::thread stats_thread_;
     bool stats_stopping_ = false;
+    mutable std::mutex overlays_mutex_;
+    KbCartridgeStore kb_cartridges_;
+    std::vector<ninfer::OverlayRequestBinding> default_overlays_;
+    std::vector<std::pair<std::string, std::string>> mounted_overlay_specs_;
 };
 
 } // namespace ninfer::serve

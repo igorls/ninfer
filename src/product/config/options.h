@@ -120,6 +120,13 @@ struct ServeOptions {
     // Idle time after which the model is unloaded while the server keeps listening; 0 keeps
     // it loaded. The next request that needs the model reloads it with these same options.
     std::uint32_t idle_unload_ms = 0;
+    // Runtime overlays pre-mounted on model load/reload (`id=path` or `path`, repeatable).
+    std::vector<std::string> overlays;
+    // Optional directory of `.ninfer-overlay` files to scan and auto-mount when compatible.
+    std::filesystem::path overlay_dir;
+    // Optional default overlay spec (`id`, `id@scale`, `id1+id2`) applied to requests with no
+    // explicit overlay selection.
+    std::string default_overlay;
 };
 
 [[nodiscard]] CliOptions parse_cli_options(int argc, char** argv);

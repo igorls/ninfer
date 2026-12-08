@@ -520,12 +520,27 @@ __global__ __launch_bounds__(256, Packed ? 4 : 2) void small_vector_down(
         const int r            = i % Rows;
         const std::int64_t idx = std::int64_t(t) * H + first + r;
         const bool live        = out.is_live(t);
-        float v                = out.initial(idx, live);
-        if constexpr (has_shared) v += dense[t][r];
-        // Deterministic fixed expert-rank reduction order j = 0..7.
+        if constexpr (std::is_same_v<Output, Split3BfloatResult>) {
+            const float sh = has_shared ? dense[t][r] : 0.0F;
+            float r1 = 0.0F, r0 = 0.0F;
 #pragma unroll
-        for (int j = 0; j < K; ++j) v += partial[t * K + j][r];
-        out.store(idx, v, live);
+            for (int j = 0; j < K; ++j) {
+                const float p = partial[t * K + j][r];
+                if (out.expert_is_one(out.ids[t * K + j])) {
+                    r1 += p;
+                } else {
+                    r0 += p;
+                }
+            }
+            out.store3(idx, sh, r1, r0, live);
+        } else {
+            float v = out.initial(idx, live);
+            if constexpr (has_shared) v += dense[t][r];
+            // Deterministic fixed expert-rank reduction order j = 0..7.
+#pragma unroll
+            for (int j = 0; j < K; ++j) v += partial[t * K + j][r];
+            out.store(idx, v, live);
+        }
     }
 }
 

@@ -33,6 +33,10 @@ struct RequestLogContext {
     // than merely detectable.
     std::string tools_digest;
     std::string model;
+    std::string requested_model;
+    std::vector<ninfer::OverlayRequestBinding> overlays;
+    bool overlays_explicit                  = false;
+    std::optional<KbCartridgeStats> kb_cartridge;
     bool stream                             = false;
     std::size_t message_count               = 0;
     std::size_t media_item_count            = 0;
@@ -55,6 +59,7 @@ struct RequestLogMetadata {
     std::string http_request_id;
     std::string response_id;
     std::string model;
+    std::string requested_model;
     bool stream                            = false;
     bool output_tokens_explicit            = false;
     bool preserve_thinking_semantic_change = false;
@@ -71,6 +76,10 @@ struct RequestRejectionLogContext {
     // still that app's request: without it, queue-full rejections read as an unknown caller.
     std::string client;
     std::string model;
+    std::string requested_model;
+    std::vector<ninfer::OverlayRequestBinding> overlays;
+    bool overlays_explicit                  = false;
+    std::optional<KbCartridgeStats> kb_cartridge;
     bool stream                             = false;
     std::size_t message_count               = 0;
     std::size_t media_item_count            = 0;

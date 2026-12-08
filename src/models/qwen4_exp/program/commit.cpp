@@ -106,7 +106,7 @@ bool RankProgramImpl::commit_mtp(const Commit& commit) {
                                     buffers.commit_ingress.bytes),
         cuda);
     if (compute->graph)
-        graphs->commit(*compute->graph_route, rebuild_history, count_tokens);
+        compute->active_graphs->commit(*compute->graph_route, rebuild_history, count_tokens);
     else
         execute_mtp_commit(batch, width, rebuild_history, count_tokens);
     return true;
@@ -506,7 +506,7 @@ bool RankProgramImpl::commit_dflash2(const Commit& commit) {
                                     buffers.commit_ingress.bytes),
         cuda);
     if (compute->graph)
-        graphs->commit(*compute->graph_route, false, count_tokens);
+        compute->active_graphs->commit(*compute->graph_route, false, count_tokens);
     else
         execute_dflash2_commit(batch, width, count_tokens);
     return true;

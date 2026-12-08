@@ -1,6 +1,7 @@
 #include "serve/http_server.h"
 
 #include "serve/http_transport.h"
+#include "serve/ninfer_overlays.h"
 #include "serve/openai_common.h"
 #include "serve/openai_responses.h"
 #include "serve/request_validation.h"
@@ -241,14 +242,25 @@ Json paginated_input_items(const httplib::Request& request, const std::vector<Js
 void HttpServer::handle_responses(const httplib::Request& req, httplib::Response& res) {
     OpenAIResponsesCreateRequest request;
     OpenAIResponsesResolvedPrompt resolved;
+    std::string requested_model;
     const std::string id = new_openai_response_id();
     try {
         RequestLimits limits;
         limits.default_max_tokens = options_.launch.generation.max_tokens;
-        request = parse_openai_responses_create_request(parse_json_body(req), limits);
-        request.prompt.model = resolve_openai_model(request.prompt.model, served_model_names_);
+        request         = parse_openai_responses_create_request(parse_json_body(req), limits);
+        requested_model = request.prompt.model;
+        const std::optional<std::vector<ninfer::OverlayRequestBinding>> json_overlays =
+            request.prompt.generation.overlays_explicit
+                ? std::optional<std::vector<ninfer::OverlayRequestBinding>>(
+                      request.prompt.generation.overlays)
+                : std::nullopt;
+        const auto resolved_model =
+            resolve_model_and_overlays(request.prompt.model, served_model_names_, json_overlays);
+        request.prompt.model = resolved_model.public_model;
+        apply_request_overlays(request.prompt.generation, resolved_model.explicit_overlays);
         resolved = resolve_openai_responses_prompt(request.prompt, openai_responses_store_, id,
                                                    request.store);
+        apply_kb_cartridges(resolved.generation);
     } catch (const ApiException& exception) {
         write_openai_error(res, responses_error(exception.error()));
         return;
@@ -266,6 +278,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         .http_request_id                   = res.get_header_value("x-request-id"),
         .response_id                       = id,
         .model                             = request.prompt.model,
+        .requested_model                   = requested_model,
         .stream                            = request.stream,
         .output_tokens_explicit            = request.requested_max_output_tokens.has_value(),
         .preserve_thinking_semantic_change = resolved.preserve_thinking_semantic_change,

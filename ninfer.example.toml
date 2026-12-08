@@ -74,6 +74,9 @@ model_aliases = []
 cors = false
 max_request_size = "384MiB"
 idle_unload = "0ms" # Unload the model after this long without requests; the port stays up and the next request reloads it.
+overlays = [] # Pre-mount runtime overlays on model load, e.g. ["style=overlays/style.subspace.ninfer-overlay"].
+overlay_dir = "" # Directory of .ninfer-overlay files to scan and auto-mount when base_artifact_id matches.
+default_overlay = "" # Default overlay spec (id, id@scale, id1+id2) when requests specify none.
 
 [server.responses]
 max_records = 1024

@@ -93,6 +93,9 @@ enum class Field {
     RerankMaxDocuments,
     RerankModelId,
     YarnFactor,
+    Overlays,
+    OverlayDir,
+    DefaultOverlay,
     Count,
 };
 

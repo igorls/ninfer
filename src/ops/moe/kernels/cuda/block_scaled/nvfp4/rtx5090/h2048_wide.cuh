@@ -609,12 +609,16 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
                 // Load this token's K=8 route indices & coefficients ONCE across all owned rows.
                 int inv[K];
                 float coeff[K];
+                unsigned mask_bits = 0U;
                 if (storage.contributions) {
 #pragma unroll
                     for (int j = 0; j < K; ++j) {
                         const int a = token * K + j;
                         inv[j]      = storage.groups.inverse[a];
                         coeff[j]    = coefficients[a];
+                        if constexpr (std::is_same_v<Output, Split3BfloatResult>) {
+                            if (output.expert_is_one(output.ids[a])) mask_bits |= (1U << j);
+                        }
                     }
                 }
 #pragma unroll
@@ -625,21 +629,42 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
                         const int row =
                             row0 + wm * (MPerWarp * 16) + m * 16 + (lane >> 2) + half * 8;
                         const std::int64_t i = std::int64_t(token) * H + row;
-                        float routed         = 0.0F;
-                        if (storage.contributions) {
+                        const float sc       = half ? scale_hi[m] : scale_lo[m];
+                        if constexpr (std::is_same_v<Output, Split3BfloatResult>) {
+                            float r1 = 0.0F, r0 = 0.0F;
+                            if (storage.contributions) {
 #pragma unroll
-                            for (int j = 0; j < K; ++j) {
-                                if (inv[j] >= 0) {
-                                    routed = fmaf(
-                                        coeff[j],
-                                        storage.contributions[std::int64_t(inv[j]) * H + row],
-                                        routed);
+                                for (int j = 0; j < K; ++j) {
+                                    if (inv[j] >= 0) {
+                                        const float contrib =
+                                            storage.contributions[std::int64_t(inv[j]) * H + row];
+                                        if ((mask_bits >> j) & 1U) {
+                                            r1 = fmaf(coeff[j], contrib, r1);
+                                        } else {
+                                            r0 = fmaf(coeff[j], contrib, r0);
+                                        }
+                                    }
                                 }
                             }
+                            output.store3(i, bt * (acc[m][n][v] * sc), r1, r0, live);
+                        } else {
+                            float routed = 0.0F;
+                            if (storage.contributions) {
+#pragma unroll
+                                for (int j = 0; j < K; ++j) {
+                                    if (inv[j] >= 0) {
+                                        routed = fmaf(
+                                            coeff[j],
+                                            storage.contributions[std::int64_t(inv[j]) * H + row],
+                                            routed);
+                                    }
+                                }
+                            }
+                            output.store(i,
+                                         output.initial(i, live) + routed +
+                                             bt * (acc[m][n][v] * sc),
+                                         live);
                         }
-                        const float sc = half ? scale_hi[m] : scale_lo[m];
-                        output.store(i, output.initial(i, live) + routed + bt * (acc[m][n][v] * sc),
-                                     live);
                     }
                 }
             }

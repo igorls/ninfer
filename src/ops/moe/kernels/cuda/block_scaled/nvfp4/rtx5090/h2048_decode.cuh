@@ -634,10 +634,25 @@ __global__ __launch_bounds__((K + !std::is_same_v<Shared, NoShared>) * 32, 2) vo
         if (threadIdx.x < Rows) {
             const int index = first_row + threadIdx.x;
             const bool live = output.is_live(0);
-            float value     = 0.0F;
+            if constexpr (std::is_same_v<Output, Split3BfloatResult>) {
+                float r1 = 0.0F, r0 = 0.0F;
 #pragma unroll
-            for (int j = 0; j < K + has_shared; ++j) value += partials[j][threadIdx.x];
-            output.store(index, output.initial(index, live) + value, live);
+                for (int j = 0; j < K; ++j) {
+                    const float p = partials[j][threadIdx.x];
+                    if (output.expert_is_one(ids[j])) {
+                        r1 += p;
+                    } else {
+                        r0 += p;
+                    }
+                }
+                const float sh = has_shared ? partials[K][threadIdx.x] : 0.0F;
+                output.store3(index, sh, r1, r0, live);
+            } else {
+                float value = 0.0F;
+#pragma unroll
+                for (int j = 0; j < K + has_shared; ++j) value += partials[j][threadIdx.x];
+                output.store(index, output.initial(index, live) + value, live);
+            }
         }
         __syncthreads();
     }

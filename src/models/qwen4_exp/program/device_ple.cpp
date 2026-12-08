@@ -52,11 +52,25 @@ void RankProgramImpl::prepare_device_ple(const execution::BatchView& batch, bool
             draft_copied.record(producer.stream());
         }
     }
+    const ops::PleEngramOverlayView engram_view{
+        parameters.model.overlays() ? parameters.model.overlays()->engram_device_slots() : nullptr,
+        batch.row_overlays.data
+            ? static_cast<const ops::RowOverlayBinding*>(batch.row_overlays.data)
+            : nullptr};
+    const ops::PleEngramOverlayView* engram_ptr =
+        (engram_view.slots && engram_view.bindings) ? &engram_view : nullptr;
     std::visit(
         [&](const auto& shards) {
-            ops::ngram_embedding_lookup(batch.ids, batch.valid_columns, {tail_field}, hash,
-                                        parameters.profile->config.text.ple.eos, shards, embedding,
-                                        producer);
+            if constexpr (std::is_same_v<std::decay_t<decltype(shards)>,
+                                         std::vector<ops::Nf4EmbeddingShard>>) {
+                ops::ngram_embedding_lookup(batch.ids, batch.valid_columns, {tail_field}, hash,
+                                            parameters.profile->config.text.ple.eos, shards,
+                                            embedding, producer, engram_ptr);
+            } else {
+                ops::ngram_embedding_lookup(batch.ids, batch.valid_columns, {tail_field}, hash,
+                                            parameters.profile->config.text.ple.eos, shards,
+                                            embedding, producer);
+            }
         },
         table.shards);
     if (parallel) parallel->merge_unique(embedding, producer);
@@ -74,11 +88,25 @@ void RankProgramImpl::prepare_packed_device_ple(const PackedInputLayout& io) {
     const auto producer = resources.ple_transfer();
     ple_inputs.record(cuda.stream());
     ple_inputs.wait(producer.stream());
+    const ops::PleEngramOverlayView engram_view{
+        parameters.model.overlays() ? parameters.model.overlays()->engram_device_slots() : nullptr,
+        f.batch.row_overlays.data
+            ? static_cast<const ops::RowOverlayBinding*>(f.batch.row_overlays.data)
+            : nullptr};
+    const ops::PleEngramOverlayView* engram_ptr =
+        (engram_view.slots && engram_view.bindings) ? &engram_view : nullptr;
     std::visit(
         [&](const auto& shards) {
-            ops::ngram_embedding_lookup(f.batch.ids, f.packed->ragged, {tail}, hash,
-                                        parameters.profile->config.text.ple.eos, shards, embedding,
-                                        producer);
+            if constexpr (std::is_same_v<std::decay_t<decltype(shards)>,
+                                         std::vector<ops::Nf4EmbeddingShard>>) {
+                ops::ngram_embedding_lookup(f.batch.ids, f.packed->ragged, {tail}, hash,
+                                            parameters.profile->config.text.ple.eos, shards,
+                                            embedding, producer, engram_ptr);
+            } else {
+                ops::ngram_embedding_lookup(f.batch.ids, f.packed->ragged, {tail}, hash,
+                                            parameters.profile->config.text.ple.eos, shards,
+                                            embedding, producer);
+            }
         },
         table.shards);
     if (parallel) parallel->merge_unique(embedding, producer);

@@ -1,4 +1,5 @@
 #include "serve/openai_responses.h"
+#include "serve/ninfer_overlays.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
 
@@ -1130,6 +1131,7 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "metadata",
                                                                   "model",
                                                                   "moderation",
+                                                                  "ninfer_overlays",
                                                                   "parallel_tool_calls",
                                                                   "previous_response_id",
                                                                   "preserve_thinking",
@@ -1188,6 +1190,10 @@ OpenAIResponsesCreateRequest parse_openai_responses_create_request(const Json& b
     parsed.prompt.cache_policy = cache_policy;
     OpenAIResponsesCreateRequest out;
     out.prompt = std::move(parsed.prompt);
+    if (auto overlays = parse_ninfer_overlays_json(body)) {
+        out.prompt.generation.overlays          = std::move(*overlays);
+        out.prompt.generation.overlays_explicit = true;
+    }
     if (body.contains("text") && body["text"].is_object() && body["text"].contains("format") &&
         !body["text"]["format"].is_null())
         out.text_format = body["text"]["format"];

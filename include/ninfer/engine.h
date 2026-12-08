@@ -181,6 +181,23 @@ public:
     // refusal, not a failed engine.
     QuiescenceReport run_at_quiescence(std::function<void()> work);
 
+    // In-VRAM sparse 72-byte NF4 PLE scratch patching at an engine quiescence boundary.
+    // On patch, newly touched rows are snapshotted once into a host revert table before scattering
+    // into resident DevicePleTable pages; on revert, all rows owned by overlay_id are restored.
+    [[nodiscard]] PlePatchResult patch_ple_rows(std::string_view overlay_id,
+                                                std::span<const PleRowPatch> rows,
+                                                bool invalidate_prefix_cache = true);
+    [[nodiscard]] PlePatchResult revert_ple_rows(std::string_view overlay_id,
+                                                 bool invalidate_prefix_cache = true);
+
+    // Dynamic per-request runtime overlay registry (subspace_v1, ple_engram_v1).
+    // Load/unload synchronize at an engine quiescence boundary without restarting or touching
+    // base weights or captured CUDA Graphs.
+    [[nodiscard]] OverlaySlotInfo load_overlay(std::string_view id, const std::string& path);
+    void unload_overlay(std::string_view id);
+    [[nodiscard]] std::vector<OverlaySlotInfo> list_overlays() const;
+    [[nodiscard]] std::string artifact_id_hex() const;
+
 private:
     class Impl;
     std::shared_ptr<Impl> impl_;

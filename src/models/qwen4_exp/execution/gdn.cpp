@@ -13,7 +13,8 @@ namespace ninfer::models::qwen4_exp::execution {
 
 void gdn(const Tensor& input, const GdnConfig& c, const GdnParameters& p, const BatchView& batch,
          const LinearAttentionStateView& states, std::uint32_t layer, const StateUpdate& update,
-         float epsilon, Tensor& output, MemoryArena& arena, CudaExecutionView cuda) {
+         float epsilon, Tensor& output, MemoryArena& arena, CudaExecutionView cuda,
+         const LoraAttnOutHook* lora_attn_out) {
     const auto kd = dimension(c.key_dim), vd = dimension(c.value_dim);
     const auto kh = dimension(c.key_heads), vh = dimension(c.value_heads);
     const auto kw = dimension(c.key_width()), vw = dimension(c.value_width());
@@ -100,6 +101,13 @@ void gdn(const Tensor& input, const GdnConfig& c, const GdnParameters& p, const 
     ops::gated_rmsnorm_linear(b.recurrent.view({vd, vh, m}), p.norm, b.z.view({vd, vh, m}),
                               epsilon, ops::GatedRmsNormGate::Sigmoid, p.output.weight, output,
                               p.output.policy, arena, cuda);
+    if (lora_attn_out && lora_attn_out->device_slots && lora_attn_out->row_bindings) {
+        ops::lora_gdn_attn_out_add(b.recurrent.view({vd, vh, m}), p.norm, b.z.view({vd, vh, m}),
+                                   epsilon, output, lora_attn_out->layer,
+                                   lora_attn_out->device_slots, lora_attn_out->row_bindings,
+                                   lora_attn_out->tokens_per_row, lora_attn_out->token_to_row,
+                                   cuda);
+    }
 }
 
 } // namespace ninfer::models::qwen4_exp::execution

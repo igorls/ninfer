@@ -118,7 +118,8 @@ ProposalCapture bind_proposal(RankProgramImpl& p, ops::ContextBucketRange bucket
 }
 
 execution::TextRun main_run(RankProgramImpl& p, execution::BatchView batch, CudaExecutionView cuda,
-                            moe::Schedule* experts = nullptr) {
+                            moe::Schedule* experts = nullptr,
+                            const OverlayGraphPlan* overlay_plan = nullptr) {
     auto& r            = p.resources;
     const auto records = r.main_records(batch.tokens, batch.batch);
     Tensor dflash2_features;
@@ -128,6 +129,18 @@ execution::TextRun main_run(RankProgramImpl& p, execution::BatchView batch, Cuda
                      {dimension(p.parameters.dflash2_drafter->config().feature_width()),
                       batch.tokens * batch.batch});
     }
+    const bool with_subspace = overlay_plan && overlay_plan->subspace.any_loaded;
+    const bool with_lora     = overlay_plan && overlay_plan->lora.any_loaded;
+    const auto* subspace_slots =
+        with_subspace && p.parameters.model.overlays()
+            ? p.parameters.model.overlays()->subspace_device_slots()
+            : nullptr;
+    const auto* lora_slots =
+        with_lora && p.parameters.model.overlays()
+            ? p.parameters.model.overlays()->lora_device_slots()
+            : nullptr;
+    const Tensor overlay_masks =
+        with_subspace ? r.tensor(r.buffers().overlay_expert_masks) : Tensor{};
     const execution::TextExecution execution{r.workspace,
                                              *r.states,
                                              *r.main,
@@ -139,7 +152,16 @@ execution::TextRun main_run(RankProgramImpl& p, execution::BatchView batch, Cuda
                                              p.parallel ? &*p.parallel : nullptr,
                                              p.parallel && !p.host_ple ? &p.ple_ready : nullptr,
                                              {},
-                                             dflash2_features};
+                                             HiddenStateTapPoint::PostLayer,
+                                             dflash2_features,
+                                             subspace_slots,
+                                             overlay_masks,
+                                             with_subspace,
+                                             with_subspace ? overlay_plan->subspace
+                                                           : SubspaceLayerPlan{},
+                                             lora_slots,
+                                             with_lora,
+                                             with_lora ? overlay_plan->lora : LoraLayerPlan{}};
     execution::StateUpdate update = execution::StepUpdate{};
     if (batch.tokens > 1) update.emplace<execution::VerifyRecords>(r.replay(batch.tokens).records);
     return execution::TextRun(p.parameters, execution, batch, update, cuda);
@@ -201,18 +223,21 @@ void forward_resident(RankProgramImpl& p, execution::TextRun& run, execution::Ba
 }
 
 ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange buckets,
-                                    execution::BatchView batch) {
+                                    execution::BatchView batch,
+                                    const OverlayGraphPlan* overlay_plan = nullptr) {
     ResidentTargetCapture capture;
     // Do not mutate captured kernel nodes via cudaGraphExecUpdate at replay time: on Windows WDDM
     // CUDA 13.3 updating graphs that contain switchable sections / conditional nodes breaks
     // batch<=2 replay (egress stops updating). Stream-level L2 persistence is still applied in
     // prepare_main() via apply_gdn_l2_persistence().
     auto gdn_policy = std::make_shared<SectionRecorder>();
+    const std::optional<OverlayGraphPlan> plan =
+        overlay_plan ? std::optional<OverlayGraphPlan>{*overlay_plan} : std::nullopt;
     std::vector<execution::QsaReadout> expected;
     {
         // The fused proposal and target reuse workspace. Bind the target without holding its
         // arena scope while the suite records the proposal.
-        auto run = main_run(p, batch, p.cuda);
+        auto run = main_run(p, batch, p.cuda, nullptr, plan ? &*plan : nullptr);
         for (std::uint32_t layer = 0; layer < p.parameters.text.layers.size(); ++layer) {
             if (!std::holds_alternative<execution::QsaParameters>(
                     p.parameters.text.layers[layer].mixer))
@@ -223,13 +248,13 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
         }
     }
     if (p.host_ple)
-        capture.handoff = [&p, batch](std::uint32_t slot, CudaExecutionView cuda) {
-            auto run = main_run(p, batch, cuda);
+        capture.handoff = [&p, batch, plan](std::uint32_t slot, CudaExecutionView cuda) {
+            auto run = main_run(p, batch, cuda, nullptr, plan ? &*plan : nullptr);
             consume_host_ple(p, run, batch, slot, cuda.stream());
         };
     const auto output = main_outputs(p, batch);
     capture.head      = bind_head(p, batch, output.sample);
-    capture.body      = [&p, batch, output, gdn_policy, expected = std::move(expected)](
+    capture.body      = [&p, batch, output, gdn_policy, plan, expected = std::move(expected)](
                        const ReadoutRecorder& record, const GraphBody& handoff,
                        const GraphBody& head, const StreamSectionRecorder& readback) {
         const bool verify = batch.tokens > 1;
@@ -238,7 +263,7 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
             p.gpu_timer.begin_target(true);
             p.prepare_device_ple(batch, verify, readback);
         }
-        auto run         = main_run(p, batch, p.cuda);
+        auto run         = main_run(p, batch, p.cuda, nullptr, plan ? &*plan : nullptr);
         std::size_t next = 0;
         forward_resident(
             p, run, batch, output,
@@ -327,14 +352,15 @@ void warmup_readouts(RankProgramImpl& p, GraphInputs& inputs, ops::ContextBucket
     });
 }
 
-void warmup_target(RankProgramImpl& p, execution::BatchView batch) {
+void warmup_target(RankProgramImpl& p, execution::BatchView batch,
+                   const OverlayGraphPlan* overlay_plan = nullptr) {
     const bool verify = batch.tokens > 1;
     if (!verify) p.install_decode(batch.batch);
     if (!p.host_ple) {
         p.gpu_timer.begin_target();
         p.prepare_device_ple(batch, verify);
     }
-    auto run          = main_run(p, batch, p.cuda, p.resources.experts.get());
+    auto run = main_run(p, batch, p.cuda, p.resources.experts.get(), overlay_plan);
     const auto output = main_outputs(p, batch);
     const auto head   = bind_head(p, batch, output.sample);
     const auto ple    = [&] {
@@ -359,6 +385,171 @@ void warmup_target(RankProgramImpl& p, execution::BatchView batch) {
     if (!p.host_ple) p.gpu_timer.end_target();
 }
 
+GraphPreparationSample prepare_graph_suite(RankProgramImpl& p,
+                                           std::unique_ptr<models::DecodeGraphSuite>& suite,
+                                           GraphPreparationMode mode,
+                                           const OverlayGraphPlan* overlay_plan) {
+    nvtx::ScopedRange range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
+    p.apply_gdn_l2_persistence(std::nullopt);
+    GraphPreparation observation(p.device, mode);
+    p.graph_inputs = std::make_unique<GraphInputs>(p);
+    p.graph_inputs->prepare();
+    const auto speculative =
+        p.shape.draft_tokens
+            ? (p.parameters.dflash2_drafter ? SpeculativeBackend::DFlash2
+               : p.parameters.mtp           ? SpeculativeBackend::Mtp
+                                            : SpeculativeBackend::None)
+            : SpeculativeBackend::None;
+
+    // Warm up overlay kernels (subspace/Split3 and lora_residual_add) across active MoE token
+    // regimes before CUDA Graph capture so lazy module loading / TMA descriptors are initialized
+    // outside stream capture.
+    if (overlay_plan && overlay_plan->any_loaded() && observation.capturing()) {
+        const auto warmup_shape = [&](std::uint32_t rows, std::uint32_t width,
+                                      std::uint32_t depth) {
+            p.resources.select_batch(rows);
+            auto b            = p.resources.main_batch(width, rows, p.shape.max_context);
+            const auto active = p.resources.plan.batches->minimum_rows(rows);
+            if (width > 1) {
+                p.graph_inputs->stage_proposal(rows, width, depth, p.shape.max_context);
+                b.active_tokens = active * (std::min(depth, p.shape.max_context - 1) + 1);
+                prepare_verify_ids(p, b.batch, b.tokens);
+            } else {
+                p.graph_inputs->batch(b, p.shape.max_context);
+                p.graph_inputs->stage();
+                b.active_tokens = active;
+            }
+            warmup_target(p, b, overlay_plan);
+        };
+        const auto& shapes = p.resources.plan.batches->graph_shapes();
+        if (!shapes.empty()) {
+            const auto first_rows = shapes.front().rows;
+            warmup_shape(first_rows, 1, 0);
+            if (speculative != SpeculativeBackend::None) {
+                const auto warmup_widest = [&](PhysicalBatchShape shape_entry) {
+                    const auto entries = p.resources.plan.decode_routes->at(shape_entry);
+                    const speculative::RoundRoute* best = nullptr;
+                    for (const auto& entry : entries) {
+                        if (entry.width > 1 && (!best || entry.width > best->width)) best = &entry;
+                    }
+                    if (best) {
+                        const auto depth =
+                            best->mtp_steps ? best->mtp_steps : best->head_columns;
+                        warmup_shape(shape_entry.rows, best->width, depth);
+                    }
+                };
+                warmup_widest(shapes.front());
+                if (shapes.back().rows != first_rows) warmup_widest(shapes.back());
+            }
+            p.resources.synchronize();
+        }
+    }
+
+    suite = std::make_unique<models::DecodeGraphSuite>(
+        p.device, p.resources.workspace, speculative, p.host_ple != nullptr,
+        p.parallel ? &*p.parallel : nullptr, p.resources.experts.get());
+
+    const auto buckets = ops::ContextBucketRange::through(p.shape.max_context);
+    execution::BatchView main;
+    std::vector<ops::ContextBucket> draft_buckets;
+    DecodeGraphBindings bindings;
+    bindings.stage = [&](const speculative::RoundRoute& route) {
+        const auto rows   = route.shape.rows, width = route.width;
+        const bool verify = width > 1;
+        const auto depth  = route.mtp_steps ? route.mtp_steps : route.head_columns;
+        p.resources.select_batch(rows);
+        if (!observation.capturing() && (!verify || depth + 1 == width))
+            warmup_readouts(p, *p.graph_inputs, buckets, route);
+        main              = p.resources.main_batch(width, rows, p.shape.max_context);
+        const auto active = p.resources.plan.batches->minimum_rows(rows);
+        if (verify) {
+            p.graph_inputs->stage_proposal(rows, width, depth, p.shape.max_context);
+            main.active_tokens = active * (std::min(depth, p.shape.max_context - 1) + 1);
+        } else {
+            if (speculative == SpeculativeBackend::Mtp)
+                p.graph_inputs->batch(
+                    p.resources.mtp_batch(p.resources.buffers().mtp->draft_steps[0], 1, rows,
+                                          p.shape.max_context),
+                    p.shape.max_context);
+            p.graph_inputs->batch(main, p.shape.max_context);
+            p.graph_inputs->stage();
+            main.active_tokens = active;
+        }
+        if (speculative != SpeculativeBackend::None && (!verify || depth + 1 == width))
+            p.graph_inputs->stage_commit(rows, width);
+        if (speculative == SpeculativeBackend::DFlash2)
+            draft_buckets.assign(verify ? 1U : 0U, ops::ContextBucket::K2);
+        else
+            draft_buckets.assign(route.mtp_steps, buckets.last);
+        const auto slot = p.host_ple ? std::optional<std::uint32_t>{0} : std::nullopt;
+        return TargetReplay{.bucket        = buckets.last,
+                            .slot          = slot,
+                            .readback      = verify && !p.host_ple,
+                            .active_tokens = dimension(main.active_tokens),
+                            .proposal      = {.buckets = draft_buckets, .slot = slot}};
+    };
+    bindings.warmup_proposal = [&](const speculative::RoundRoute& route) {
+        p.install_decode(main.batch);
+        if (!p.host_ple) p.gpu_timer.begin_draft();
+        if (speculative == SpeculativeBackend::DFlash2) {
+            if (p.shape.lookup_min_match) p.dflash2_lookup_bypass(main.batch, main.tokens);
+            p.dflash2_propose(main.batch, main.tokens, ops::ContextBucket::K2);
+        } else {
+            for (std::uint32_t step = 0; step < route.mtp_steps; ++step)
+                p.draft_forward(step, main.batch, p.shape.max_context);
+        }
+        if (!p.host_ple) p.gpu_timer.end_draft();
+        prepare_verify_ids(p, main.batch, main.tokens);
+    };
+    bindings.warmup_target = [&](const speculative::RoundRoute&) {
+        warmup_target(p, main, overlay_plan);
+    };
+    bindings.proposal = [&](const speculative::RoundRoute& route) {
+        return bind_proposal(p, buckets, route);
+    };
+    bindings.decision = [&](const speculative::RoundRoute& route) {
+        const bool verify = route.width > 1;
+        if (verify)
+            p.accept_forward(main.batch, main.tokens);
+        else
+            p.sample_forward(main.batch, false);
+        p.copy_sample_result(main.batch, verify);
+    };
+    bindings.target = [&](const speculative::RoundRoute& route) -> TargetCapture {
+        if (p.resources.experts) return bind_offloaded(p, buckets, main);
+        auto capture = bind_resident(p, buckets, main, overlay_plan);
+        if (!p.host_ple && !p.parallel) {
+            capture.decision = [&, route] { bindings.decision(route); };
+            if (speculative == SpeculativeBackend::Mtp) {
+                capture.optimistic_commit = [&p, b = main.batch, w = main.tokens] {
+                    p.execute_optimistic_mtp_commit(b, w);
+                };
+            } else if (speculative == SpeculativeBackend::DFlash2) {
+                capture.optimistic_commit = [&p, b = main.batch, w = main.tokens] {
+                    p.execute_optimistic_dflash2_commit(b, w);
+                };
+            }
+        }
+        return capture;
+    };
+    if (speculative == SpeculativeBackend::Mtp)
+        bindings.commit = [&](const speculative::RoundRoute&, const SectionRecorder& repair,
+                              const SectionRecorder& counts) {
+            p.execute_mtp_commit(main.batch, main.tokens, true, true, repair, counts);
+        };
+    else if (speculative == SpeculativeBackend::DFlash2)
+        bindings.commit = [&](const speculative::RoundRoute&, const SectionRecorder&,
+                              const SectionRecorder& counts) {
+            p.execute_dflash2_commit(main.batch, main.tokens, true, counts);
+        };
+    suite->prepare(*p.resources.plan.batches, *p.resources.plan.decode_routes, observation,
+                   bindings);
+    observation.checkpoint();
+    p.graph_inputs.reset();
+    p.initialize_shortlist();
+    return observation.sample();
+}
+
 } // namespace
 
 GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode mode) {
@@ -368,118 +559,9 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
         initialize_graphs(GraphPreparationMode::Warmup);
         return initialize_graphs(GraphPreparationMode::Capture);
     }
-    nvtx::ScopedRange range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
-    apply_gdn_l2_persistence(std::nullopt);
-    GraphPreparation observation(device, mode);
-    graph_inputs = std::make_unique<GraphInputs>(*this);
-    graph_inputs->prepare();
-    const auto speculative =
-        shape.draft_tokens
-            ? (parameters.dflash2_drafter ? SpeculativeBackend::DFlash2
-               : parameters.mtp           ? SpeculativeBackend::Mtp
-                                          : SpeculativeBackend::None)
-            : SpeculativeBackend::None;
-    graphs = std::make_unique<models::DecodeGraphSuite>(
-        device, resources.workspace, speculative, host_ple != nullptr,
-        parallel ? &*parallel : nullptr, resources.experts.get());
-
-    const auto buckets = ops::ContextBucketRange::through(shape.max_context);
-    execution::BatchView main;
-    std::vector<ops::ContextBucket> draft_buckets;
-    DecodeGraphBindings bindings;
-    bindings.stage = [&](const speculative::RoundRoute& route) {
-        const auto rows   = route.shape.rows, width = route.width;
-        const bool verify = width > 1;
-        const auto depth  = route.mtp_steps ? route.mtp_steps : route.head_columns;
-        resources.select_batch(rows);
-        if (!observation.capturing() && (!verify || depth + 1 == width))
-            warmup_readouts(*this, *graph_inputs, buckets, route);
-        main              = resources.main_batch(width, rows, shape.max_context);
-        const auto active = resources.plan.batches->minimum_rows(rows);
-        if (verify) {
-            graph_inputs->stage_proposal(rows, width, depth, shape.max_context);
-            main.active_tokens = active * (std::min(depth, shape.max_context - 1) + 1);
-        } else {
-            if (speculative == SpeculativeBackend::Mtp)
-                graph_inputs->batch(resources.mtp_batch(resources.buffers().mtp->draft_steps[0], 1,
-                                                        rows, shape.max_context),
-                                    shape.max_context);
-            graph_inputs->batch(main, shape.max_context);
-            graph_inputs->stage();
-            main.active_tokens = active;
-        }
-        if (speculative != SpeculativeBackend::None && (!verify || depth + 1 == width))
-            graph_inputs->stage_commit(rows, width);
-        if (speculative == SpeculativeBackend::DFlash2)
-            draft_buckets.assign(verify ? 1U : 0U, ops::ContextBucket::K2);
-        else
-            draft_buckets.assign(route.mtp_steps, buckets.last);
-        const auto slot = host_ple ? std::optional<std::uint32_t>{0} : std::nullopt;
-        return TargetReplay{.bucket        = buckets.last,
-                            .slot          = slot,
-                            .readback      = verify && !host_ple,
-                            .active_tokens = dimension(main.active_tokens),
-                            .proposal      = {.buckets = draft_buckets, .slot = slot}};
-    };
-    bindings.warmup_proposal = [&](const speculative::RoundRoute& route) {
-        install_decode(main.batch);
-        if (!host_ple) gpu_timer.begin_draft();
-        if (speculative == SpeculativeBackend::DFlash2) {
-            if (shape.lookup_min_match) dflash2_lookup_bypass(main.batch, main.tokens);
-            dflash2_propose(main.batch, main.tokens, ops::ContextBucket::K2);
-        } else {
-            for (std::uint32_t step = 0; step < route.mtp_steps; ++step)
-                draft_forward(step, main.batch, shape.max_context);
-        }
-        if (!host_ple) gpu_timer.end_draft();
-        prepare_verify_ids(*this, main.batch, main.tokens);
-    };
-    bindings.warmup_target = [&](const speculative::RoundRoute&) { warmup_target(*this, main); };
-    bindings.proposal      = [&](const speculative::RoundRoute& route) {
-        return bind_proposal(*this, buckets, route);
-    };
-    bindings.decision = [&](const speculative::RoundRoute& route) {
-        const bool verify = route.width > 1;
-        if (verify)
-            accept_forward(main.batch, main.tokens);
-        else
-            sample_forward(main.batch, false);
-        copy_sample_result(main.batch, verify);
-    };
-    bindings.target = [&](const speculative::RoundRoute& route) -> TargetCapture {
-        if (resources.experts) return bind_offloaded(*this, buckets, main);
-        auto capture = bind_resident(*this, buckets, main);
-        if (!host_ple && !parallel) {
-            capture.decision = [&, route] { bindings.decision(route); };
-            if (speculative == SpeculativeBackend::Mtp) {
-                capture.optimistic_commit = [this, b = main.batch, w = main.tokens] {
-                    execute_optimistic_mtp_commit(b, w);
-                };
-            } else if (speculative == SpeculativeBackend::DFlash2) {
-                capture.optimistic_commit = [this, b = main.batch, w = main.tokens] {
-                    execute_optimistic_dflash2_commit(b, w);
-                };
-            }
-        }
-        return capture;
-    };
-    if (speculative == SpeculativeBackend::Mtp)
-        bindings.commit = [&](const speculative::RoundRoute&, const SectionRecorder& repair,
-                              const SectionRecorder& counts) {
-            execute_mtp_commit(main.batch, main.tokens, true, true, repair, counts);
-        };
-    else if (speculative == SpeculativeBackend::DFlash2)
-        bindings.commit = [&](const speculative::RoundRoute&, const SectionRecorder&,
-                              const SectionRecorder& counts) {
-            execute_dflash2_commit(main.batch, main.tokens, true, counts);
-        };
-    graphs->prepare(*resources.plan.batches, *resources.plan.decode_routes, observation, bindings);
-    observation.checkpoint();
-    graph_inputs.reset();
-    initialize_shortlist();
-    const auto result = observation.sample();
+    const auto result = prepare_graph_suite(*this, graphs, mode, nullptr);
     if (!graph_memory) graph_memory.emplace();
-    if (observation.capturing()) {
+    if (mode == GraphPreparationMode::Capture) {
         graph_memory->preparation_increment_bytes = result.increment_bytes;
         graph_memory->preparation_peak_bytes      = result.peak_bytes;
     } else {
@@ -489,8 +571,48 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     return result;
 }
 
+bool RankProgramImpl::needs_overlay_graph_refresh() const {
+    if (!shape.cuda_graph || !graphs || resources.experts || !parameters.model.overlays())
+        return false;
+    const auto required = parameters.model.overlays()->overlay_graph_plan();
+    if (!required.any_loaded()) return false;
+    return !overlay_graphs || !overlay_graph_plan || !overlay_graph_plan->covers(required);
+}
+
+void RankProgramImpl::prepare_overlay_graphs() {
+    if (!needs_overlay_graph_refresh()) return;
+    const auto required = parameters.model.overlays()->overlay_graph_plan();
+    resources.synchronize();
+    overlay_graphs.reset();
+    overlay_graph_plan.reset();
+    try {
+        (void)prepare_graph_suite(*this, overlay_graphs, GraphPreparationMode::Capture, &required);
+        overlay_graph_plan = required;
+    } catch (...) {
+        resources.synchronize();
+        overlay_graphs.reset();
+        overlay_graph_plan.reset();
+        graph_inputs.reset();
+        initialize_shortlist();
+        throw;
+    }
+}
+
+void RankProgramImpl::release_overlay_graphs_if_unused() {
+    if (!overlay_graphs) return;
+    const auto required = parameters.model.overlays()
+                              ? parameters.model.overlays()->overlay_graph_plan()
+                              : OverlayGraphPlan{};
+    if (required.any_loaded()) return;
+    resources.synchronize();
+    overlay_graphs.reset();
+    overlay_graph_plan.reset();
+}
+
 void RankProgramImpl::release_graphs() {
     resources.synchronize();
+    overlay_graphs.reset();
+    overlay_graph_plan.reset();
     graphs.reset();
     graph_inputs.reset();
 }

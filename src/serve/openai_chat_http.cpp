@@ -1,6 +1,7 @@
 #include "serve/http_server.h"
 
 #include "serve/http_transport.h"
+#include "serve/ninfer_overlays.h"
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 
@@ -24,15 +25,24 @@ std::string sse_error_event(const ApiError& error) {
 
 void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::Response& res) {
     OpenAIChatRequest request;
+    std::string requested_model;
     try {
         RequestLimits limits;
         limits.default_max_tokens = options_.launch.generation.max_tokens;
         limits.max_context        = options_.launch.engine.max_context;
         request                   = parse_chat_completion_request(parse_json_body(req), limits);
+        requested_model           = request.model;
+        const std::optional<std::vector<ninfer::OverlayRequestBinding>> json_overlays =
+            request.generation.overlays_explicit
+                ? std::optional<std::vector<ninfer::OverlayRequestBinding>>(
+                      request.generation.overlays)
+                : std::nullopt;
         // An omitted model selects the served one, as llama.cpp does.
-        request.model = request.model.empty()
-                            ? served_model_names_.id
-                            : resolve_openai_model(request.model, served_model_names_);
+        const auto resolved_model =
+            resolve_model_and_overlays(request.model, served_model_names_, json_overlays);
+        request.model = resolved_model.public_model;
+        apply_request_overlays(request.generation, resolved_model.explicit_overlays);
+        apply_kb_cartridges(request.generation);
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());
         return;
@@ -42,6 +52,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     const std::uint64_t req_id = ++request_seq_;
     RequestLogMetadata metadata{.http_request_id        = res.get_header_value("x-request-id"),
                                 .model                  = request.model,
+                                .requested_model        = requested_model,
                                 .stream                 = request.stream,
                                 .output_tokens_explicit = request.output_tokens_explicit};
     observations_.preparing(req_id, "openai_chat_completions", metadata);

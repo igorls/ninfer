@@ -383,6 +383,8 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     options.execution.allow_packed_prefill     = request.allow_packed_prefill;
     options.execution.capture_prompt_hidden_states = request.capture_prompt_hidden_states;
     options.execution.hidden_states_layers         = request.hidden_states_layers;
+    options.execution.hidden_states_tap_point      = request.hidden_states_tap_point;
+    options.execution.overlays                     = request.overlays;
     if (semantics.enable_thinking != false) {
         options.execution.thinking.budget = request.thinking_budget
                                                 ? request.thinking_budget

@@ -240,6 +240,7 @@ WorkRow SessionImpl::work_row(const Sequence& s, std::uint32_t tokens) const {
     row.ple_raw_tail      = m.ple_raw_tail;
     row.sampling          = s.request->sampling;
     row.logprobs          = s.request->logprobs;
+    row.overlay           = s.request->overlay_binding;
     row.sampling_position = m.main_frontier;
     const auto start      = m.main_frontier;
     if (start > s.ledger.size() || tokens > s.ledger.size() - start)
@@ -568,12 +569,27 @@ std::span<const float> Session::reasoning_features(std::uint32_t lane) const {
 std::uint32_t Session::prompt_hidden_layer_count() const noexcept {
     return static_cast<std::uint32_t>(impl_->definition->config().text.layers.size());
 }
-void Session::validate_prompt_hidden_layers(std::span<const std::int32_t> layers) const {
+void Session::validate_prompt_hidden_layers(std::span<const std::int32_t> layers,
+                                            HiddenStateTapPoint tap_point) const {
     const auto& text = impl_->definition->config().text;
     if (impl_->plan.context.ranks.size() != 1)
         throw std::invalid_argument("prompt hidden-state readout requires single-device execution");
     if (layers.size() > kMaximumHiddenStateTapLayers)
         throw std::invalid_argument("hidden_states_layers exceeds kMaximumHiddenStateTapLayers");
+    if (tap_point != HiddenStateTapPoint::PostLayer) {
+        if (layers.empty())
+            throw std::invalid_argument(
+                "block-level hidden_states_tap_point requires explicit layer indices [0, " +
+                std::to_string(text.layers.size()) + ")");
+        for (const auto layer : layers) {
+            if (layer < 0 || static_cast<std::size_t>(layer) >= text.layers.size()) {
+                throw std::invalid_argument(
+                    "block-level hidden_states_tap_point requires layer indices in [0, " +
+                    std::to_string(text.layers.size()) + ")");
+            }
+        }
+        return;
+    }
     for (const auto layer : layers) {
         if (layer == kHiddenStateTapFinalNorm) {
             if (layers.size() != 1)
