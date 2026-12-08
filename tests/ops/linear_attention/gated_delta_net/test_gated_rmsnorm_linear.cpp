@@ -3,6 +3,8 @@
 #include "core/weight.h"
 #include "cuda_fixture.h"
 #include "ninfer/ops/gated_rmsnorm_linear.h"
+#include "ninfer/ops/linear.h"
+#include "ninfer/ops/rmsnorm.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -165,7 +167,7 @@ int run_suite(QType qtype, ops::GatedRmsNormGate gtype, ops::LinearPolicy policy
     const float eps = 1e-6F;
     int failed      = 0;
 
-    for (int m : {1, 2, 3, 4, 8, 9, 24, 33, 64, 129}) {
+    for (int m : {1, 2, 3, 4, 8, 9, 16, 24, 33, 48, 49, 64, 129, 155}) {
         std::vector<float> x(std::size_t(kK) * m);
         std::vector<float> gate(std::size_t(kK) * m);
         std::vector<float> nw(kHeadDim);
@@ -221,7 +223,7 @@ int run_suite(QType qtype, ops::GatedRmsNormGate gtype, ops::LinearPolicy policy
         cuda_synchronize(exec.stream());
 
         auto got = from_device_bf16(d_out.data(), ref.size());
-        const bool uses_a8 = (policy == ops::LinearPolicy::AllowA8 && m > 8);
+        const bool uses_a8 = (policy == ops::LinearPolicy::AllowA8 && m > 48);
         // Repo-standard FP8 A8 criterion (matches kFp8GdnInputProjA8Tolerance).
         const ReductionCriterion crit =
             uses_a8 ? ReductionCriterion{0.04, 1.0 / 256.0, 0.06}
@@ -232,6 +234,42 @@ int run_suite(QType qtype, ops::GatedRmsNormGate gtype, ops::LinearPolicy policy
             (gtype == ops::GatedRmsNormGate::SiLU ? "SiLU " : "Sigmoid ") +
             (policy == ops::LinearPolicy::AllowA8 ? "A8 " : "A16 ") + "M=" + std::to_string(m);
         failed += verify_reduction(tag, got, ref, crit);
+
+        // Verify BF16 semantic boundary parity against unfused gated_rmsnorm + linear at
+        // M=48 (A16 boundary) and M=155 (rerank A8 TMA width).
+        if (qtype == QType::FP8_E4M3FN_ROW_FP32 && gtype == ops::GatedRmsNormGate::Sigmoid &&
+            policy == ops::LinearPolicy::AllowA8 && (m == 48 || m == 155)) {
+            const std::size_t lin_ws = ops::linear_workspace_capacity_bytes(
+                qtype, kN, kK, policy, m, m);
+            GuardedDeviceBuffer d_norm(std::size_t(kK) * m * 2);
+            GuardedDeviceBuffer d_unfused(std::size_t(kN) * m * 2);
+            GuardedDeviceBuffer d_lin_ws(std::max<std::size_t>(lin_ws, 256));
+            MemoryArena lin_arena(d_lin_ws.span());
+            Tensor t_norm(d_norm.data(), exec.device(), DType::BF16, {kHeadDim, kHeads, m});
+            Tensor t_unfused(d_unfused.data(), exec.device(), DType::BF16, {kN, m});
+            ops::sigmoid_gated_rmsnorm(t_x, t_nw, t_g, eps, t_norm, exec);
+            ops::linear(t_norm.view({kK, m}), fixture.weight, t_unfused, policy, lin_arena, exec);
+            cuda_synchronize(exec.stream());
+            const auto fused_bits   = from_device<std::uint16_t>(d_out.data(), ref.size());
+            const auto unfused_bits = from_device<std::uint16_t>(d_unfused.data(), ref.size());
+            std::size_t diffs       = 0;
+            double max_abs_diff     = 0.0;
+            for (std::size_t i = 0; i < ref.size(); ++i) {
+                if (fused_bits[i] != unfused_bits[i]) {
+                    ++diffs;
+                    const double d = std::abs(bf16_to_f32(fused_bits[i]) -
+                                              bf16_to_f32(unfused_bits[i]));
+                    if (d > max_abs_diff) max_abs_diff = d;
+                }
+            }
+            std::cout << tag << " vs unfused: " << diffs << "/" << ref.size()
+                      << " words differ (max |d|=" << max_abs_diff << ")\n";
+            if (diffs != 0) {
+                std::cerr << tag << ": expected bit-exact parity with unfused BF16->FP8 boundary ("
+                          << diffs << "/" << ref.size() << ")\n";
+                ++failed;
+            }
+        }
         failed += d_x.verify_guards("x") + d_g.verify_guards("g") + d_nw.verify_guards("nw") +
                   d_out.verify_guards("out") + d_ws.verify_guards("ws");
     }

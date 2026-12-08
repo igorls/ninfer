@@ -592,9 +592,16 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
             " padded=" + std::to_string(padded) +
             " routing=" + (routing == Routing::HotMix ? "hotmix" : "spread") +
             " replay=" + std::to_string(replay);
+        const bool uncalibrated_a4 =
+            !f.fp8 && !f.a16_only &&
+            f.weights.routed.activation_calibration.gate_up.scalar_divisor() == 1.0F &&
+            f.weights.routed.activation_calibration.down.scalar_divisor() == 1.0F;
         const bool a16_route =
             kind == ops::ExpertSubsetKind::None ||
-            (!f.fp8 && (f.a16_only || (f.g.hidden == 2048 ? tokens == 1 : tokens <= 48))) ||
+            (!f.fp8 &&
+             (f.a16_only ||
+              (f.g.hidden == 2048 ? (tokens == 1 || (uncalibrated_a4 && tokens <= 48))
+                                  : tokens <= 48))) ||
             (f.fp8 && tokens <= 2);
         failures += verify_reduction(label, actual, ref,
                                      a16_route ? kA16 : (f.fp8 ? kA8 : kA4));
@@ -636,7 +643,7 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
         }
         // Above the small-width routes the prefill chunk selects the launch width. Tile widths
         // and grouping follow it; a row's public output must not, or chunking changes scores.
-        const int wide_parity_min = f.g.hidden == 2048 ? 24 : 400;
+        const int wide_parity_min = f.g.hidden == 2048 ? (uncalibrated_a4 ? 49 : 24) : 400;
         if (!f.fp8 && !padded && complete && shared && kind == ops::ExpertSubsetKind::All &&
             mode == ops::MoeEpilogue::Write && dtype == DType::BF16 && tokens >= wide_parity_min) {
             const auto row = from_device<std::uint8_t>(output.data, output.bytes() / tokens);
@@ -997,7 +1004,8 @@ int affine_cases(Fixture& f, CudaExecutionView execution) {
                         ops::MoeEpilogue::AddResidual, true, true);
         failures += run(f, execution, 24, ops::ExpertSubsetKind::All, true, true, DType::BF16,
                         ops::MoeEpilogue::Write, true, true);
-        // Uncalibrated AllowA4 (unit divisor = 1.0, matching existing .33 NVFP4 artifacts).
+        // Uncalibrated AllowA4 (unit divisor = 1.0, matching standard NVFP4 artifacts):
+        // stays exact A16 through T<=48 and switches to TMA W4A4 at T>=49.
         if (!f.a16_only) {
             auto saved_cal = f.weights.routed.activation_calibration;
             f.weights.routed.activation_calibration = {
@@ -1006,7 +1014,7 @@ int affine_cases(Fixture& f, CudaExecutionView execution) {
                 ops::ActivationCalibrationView::broadcast(ops::ActivationScaleOperation::Divide,
                                                           1.0F)};
             f.wide_rows = {};
-            for (int m : {1, 3, 8, 16, 24, 64}) {
+            for (int m : {1, 3, 8, 16, 24, 48, 49, 64}) {
                 failures += run(f, execution, m, ops::ExpertSubsetKind::All, true, true,
                                 DType::BF16, ops::MoeEpilogue::Write, false);
             }

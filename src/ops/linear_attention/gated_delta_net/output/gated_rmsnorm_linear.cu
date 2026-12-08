@@ -35,7 +35,7 @@ inline constexpr int kGdnHeads   = 32;
 inline constexpr int kGdnK       = kGdnHeadDim * kGdnHeads; // 4096
 inline constexpr int kGdnN       = 2048;
 inline constexpr int kDecodeMaxM    = 3;
-inline constexpr int kA16SlicedMaxM = 8;
+inline constexpr int kA16SlicedMaxM = 48;
 
 bool valid_gate(GatedRmsNormGate g) {
     return g == GatedRmsNormGate::SiLU || g == GatedRmsNormGate::Sigmoid;
@@ -312,37 +312,45 @@ __device__ float compute_gated_heads(const __nv_bfloat16* x, const __nv_bfloat16
     constexpr int kWarps = 8;
     const int lane       = static_cast<int>(threadIdx.x) & 31;
     const int warp       = static_cast<int>(threadIdx.x) >> 5;
+    const int pair0      = lane;
+    const int pair1      = lane + 32;
     const auto base      = std::int64_t(blockIdx.x) * kGdnK;
-    const auto gain      = common::load_vec<uint2>(weight + lane * 4);
-    const auto* w        = reinterpret_cast<const __nv_bfloat16*>(&gain);
+    const auto* w2       = reinterpret_cast<const __nv_bfloat162*>(weight);
+    const float2 w0      = __bfloat1622float2(w2[pair0]);
+    const float2 w1      = __bfloat1622float2(w2[pair1]);
     float maximum        = 0.0F;
 #pragma unroll
     for (int slot = 0; slot < 4; ++slot) {
-        const int head    = slot * kWarps + warp;
-        const int feature = head * kGdnHeadDim + lane * 4;
-        const uint2 xp    = common::load_vec<uint2>(x + base + feature);
-        const uint2 zp    = common::load_vec<uint2>(gate + base + feature);
-        const auto* xv    = reinterpret_cast<const __nv_bfloat16*>(&xp);
-        const auto* zv    = reinterpret_cast<const __nv_bfloat16*>(&zp);
-        float sum         = 0.0F;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float a = __bfloat162float(xv[i]);
-            sum           = fmaf(a, a, sum);
+        const int head           = slot * kWarps + warp;
+        const std::int64_t hbase = base + std::int64_t(head) * kGdnHeadDim;
+        const auto* x2           = reinterpret_cast<const __nv_bfloat162*>(x + hbase);
+        const auto* z2           = reinterpret_cast<const __nv_bfloat162*>(gate + hbase);
+        const float2 x0          = __bfloat1622float2(x2[pair0]);
+        const float2 x1          = __bfloat1622float2(x2[pair1]);
+        float sum                = x0.x * x0.x + x0.y * x0.y;
+        if constexpr (Gate == Epilogue::SiluGated) {
+            sum += x1.x * x1.x + x1.y * x1.y;
+        } else {
+            sum = sum + x1.x * x1.x + x1.y * x1.y;
         }
-        const float inv = rsqrtf(common::warp_sum(sum) * (1.0F / 128.0F) + eps);
+        sum       = common::warp_reduce_sum(sum);
+        float inv = lane == 0 ? rsqrtf(sum * (1.0F / 128.0F) + eps) : 0.0F;
+        inv       = __shfl_sync(common::kFullWarpMask, inv, 0);
+
+        const float2 z0 = __bfloat1622float2(z2[pair0]);
+        const float2 z1 = __bfloat1622float2(z2[pair1]);
+        const __nv_bfloat162 p0 =
+            __floats2bfloat162_rn(apply_epilogue<Gate>(x0.x, inv, w0.x, z0.x),
+                                  apply_epilogue<Gate>(x0.y, inv, w0.y, z0.y));
+        const __nv_bfloat162 p1 =
+            __floats2bfloat162_rn(apply_epilogue<Gate>(x1.x, inv, w1.x, z1.x),
+                                  apply_epilogue<Gate>(x1.y, inv, w1.y, z1.y));
+        const float2 r0 = __bfloat1622float2(p0);
+        const float2 r1 = __bfloat1622float2(p1);
+        const float raw[4]{r0.x, r0.y, r1.x, r1.y};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float input = __bfloat162float(xv[i]);
-            const float z     = __bfloat162float(zv[i]);
-            const float wv    = __bfloat162float(w[i]);
-            float val;
-            if constexpr (Rescale) {
-                const float g = apply_epilogue<Gate>(input, inv, 1.0F, z);
-                val           = static_cast<float>(static_cast<double>(g) * wv * 0x1p64);
-            } else {
-                val = apply_epilogue<Gate>(input, inv, wv, z);
-            }
+            const float val = Rescale ? (raw[i] * 0x1p64F) : raw[i];
             values[slot][i] = val;
             maximum         = fmaxf(maximum, fabsf(val));
         }
@@ -350,7 +358,8 @@ __device__ float compute_gated_heads(const __nv_bfloat16* x, const __nv_bfloat16
     return maximum;
 }
 
-// Direct per-head gated RMSNorm -> per-token FP8 E4M3 A8 quantization (zero BF16 intermediate).
+// Direct per-head gated RMSNorm (rounded to BF16 to match the unfused semantic boundary) ->
+// per-token FP8 E4M3 A8 quantization (zero BF16 DRAM intermediate).
 template <Epilogue Gate>
 __global__ __launch_bounds__(256) void gated_rmsnorm_fp8_a8_quantize_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
@@ -377,18 +386,20 @@ __global__ __launch_bounds__(256) void gated_rmsnorm_fp8_a8_quantize_kernel(
     if (threadIdx.x == 0) scales[blockIdx.x] = scale;
 #pragma unroll
     for (int slot = 0; slot < 4; ++slot) {
-        const int head    = slot * kWarps + warp;
-        const auto* v     = values[slot];
-        const unsigned lo = __nv_cvt_float2_to_fp8x2(make_float2(v[0] * inv, v[1] * inv),
-                                                     __NV_SATFINITE, __NV_E4M3);
-        const unsigned hi = __nv_cvt_float2_to_fp8x2(make_float2(v[2] * inv, v[3] * inv),
-                                                     __NV_SATFINITE, __NV_E4M3);
-        common::store_vec(codes + base + head * kGdnHeadDim + lane * 4, lo | (hi << 16));
+        const int head     = slot * kWarps + warp;
+        const auto* v      = values[slot];
+        auto* out_pairs    = reinterpret_cast<std::uint16_t*>(
+            codes + base + std::int64_t(head) * kGdnHeadDim);
+        out_pairs[lane]      = __nv_cvt_float2_to_fp8x2(make_float2(v[0] * inv, v[1] * inv),
+                                                       __NV_SATFINITE, __NV_E4M3);
+        out_pairs[lane + 32] = __nv_cvt_float2_to_fp8x2(make_float2(v[2] * inv, v[3] * inv),
+                                                       __NV_SATFINITE, __NV_E4M3);
     }
 }
 
-// Fast 1-warp-per-head BF16 gated RMSNorm for M=4..8: zero SMEM, zero barriers, feeds exact A16
-// Tensor Core sliced-K MMA without A8 activation quantization or 16-token padding.
+// Fast 1-warp-per-head BF16 gated RMSNorm for M=4..48: zero SMEM, zero barriers, feeds exact A16
+// Tensor Core sliced-K MMA (matching n2048_k4096.cu's A8 crossover at M>48 and
+// rmsnorm_d128_bf16x2_kernel's exact pair reduction order).
 template <Epilogue Gate>
 __global__ __launch_bounds__(128, 4) void gated_rmsnorm_bf16_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ norm_weight,
@@ -399,40 +410,46 @@ __global__ __launch_bounds__(128, 4) void gated_rmsnorm_bf16_kernel(
     const int lane  = tid & 31;
     const int head  = static_cast<int>(blockIdx.x) * 4 + warp;
     const int token = static_cast<int>(blockIdx.y);
-    const std::int64_t offset =
-        std::int64_t(token) * kGdnK + head * kGdnHeadDim + lane * 4;
+    const std::int64_t hbase = std::int64_t(token) * kGdnK + std::int64_t(head) * kGdnHeadDim;
+    const int pair0          = lane;
+    const int pair1          = lane + 32;
 
-    const uint2 gain_vec = common::load_vec<uint2>(norm_weight + lane * 4);
-    const uint2 xp       = common::load_ldg<uint2>(x + offset);
-    const uint2 zp       = common::load_ldg<uint2>(gate + offset);
-    const auto* wv       = reinterpret_cast<const __nv_bfloat16*>(&gain_vec);
-    const auto* xv       = reinterpret_cast<const __nv_bfloat16*>(&xp);
-    const auto* zv       = reinterpret_cast<const __nv_bfloat16*>(&zp);
+    const auto* x2 = reinterpret_cast<const __nv_bfloat162*>(x + hbase);
+    const auto* w2 = reinterpret_cast<const __nv_bfloat162*>(norm_weight);
+    const auto* z2 = reinterpret_cast<const __nv_bfloat162*>(gate + hbase);
+    auto* out2     = reinterpret_cast<__nv_bfloat162*>(out + hbase);
 
-    float xf[4];
-    float sq = 0.0F;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        xf[i] = __bfloat162float(xv[i]);
-        sq    = fmaf(xf[i], xf[i], sq);
+    const float2 x0 = __bfloat1622float2(x2[pair0]);
+    const float2 x1 = __bfloat1622float2(x2[pair1]);
+    float sum       = x0.x * x0.x + x0.y * x0.y;
+    if constexpr (Gate == Epilogue::SiluGated) {
+        sum += x1.x * x1.x + x1.y * x1.y;
+    } else {
+        sum = sum + x1.x * x1.x + x1.y * x1.y;
     }
-    const float inv = rsqrtf(common::warp_sum(sq) * (1.0F / 128.0F) + eps);
+    sum       = common::warp_reduce_sum(sum);
+    float inv = lane == 0 ? rsqrtf(sum * (1.0F / 128.0F) + eps) : 0.0F;
+    inv       = __shfl_sync(common::kFullWarpMask, inv, 0);
 
-    __nv_bfloat16 out_vals[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        out_vals[i] = __float2bfloat16_rn(
-            apply_epilogue<Gate>(xf[i], inv, __bfloat162float(wv[i]), __bfloat162float(zv[i])));
-    }
-    common::store_vec(out + offset, *reinterpret_cast<const uint2*>(out_vals));
+    const float2 w0 = __bfloat1622float2(w2[pair0]);
+    const float2 w1 = __bfloat1622float2(w2[pair1]);
+    const float2 z0 = __bfloat1622float2(z2[pair0]);
+    const float2 z1 = __bfloat1622float2(z2[pair1]);
+    out2[pair0] = __floats2bfloat162_rn(apply_epilogue<Gate>(x0.x, inv, w0.x, z0.x),
+                                        apply_epilogue<Gate>(x0.y, inv, w0.y, z0.y));
+    out2[pair1] = __floats2bfloat162_rn(apply_epilogue<Gate>(x1.x, inv, w1.x, z1.x),
+                                        apply_epilogue<Gate>(x1.y, inv, w1.y, z1.y));
 }
 
 template <Epilogue Gate, class Scale>
-void launch_a16_sliced_m4_8(const Tensor& x, const Tensor& norm_weight, const Tensor& gate,
-                            float eps, const Weight& weight, const Tensor& normalized, Tensor& out,
-                            cudaStream_t stream) {
+void launch_a16_sliced_m4_48(const Tensor& x, const Tensor& norm_weight, const Tensor& gate,
+                             float eps, const Weight& weight, const Tensor& normalized, Tensor& out,
+                             cudaStream_t stream) {
     using namespace detail;
-    using SlicedM8 = Fp8ScheduleInstance<Fp8SlicedInstance<8, 8, 2>, kGdnK>;
+    using SlicedM8  = Fp8ScheduleInstance<Fp8SlicedInstance<8, 8, 2>, kGdnK>;
+    using SlicedM16 = Fp8ScheduleInstance<Fp8SlicedInstance<16, 8, 2>, kGdnK>;
+    using SlicedM32 = Fp8ScheduleInstance<Fp8SlicedInstance<32, 8, 2>, kGdnK>;
+    using SlicedM48 = Fp8ScheduleInstance<Fp8SlicedInstance<48, 4, 2>, kGdnK>;
     const int tokens = x.ne[2];
     gated_rmsnorm_bf16_kernel<Gate><<<dim3(kGdnHeads / 4, tokens), 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data),
@@ -442,7 +459,15 @@ void launch_a16_sliced_m4_8(const Tensor& x, const Tensor& norm_weight, const Te
     CUDA_CHECK(cudaGetLastError());
     const auto op = fp8_a16_operands<Scale>(normalized, weight);
     const LinearBf16Output dst{static_cast<__nv_bfloat16*>(out.data), kGdnN};
-    launch_fp8_a16_sliced_k_mma<SlicedM8>(op, dst, LinearIdentityEpilogue{}, stream);
+    if (tokens <= 8) {
+        launch_fp8_a16_sliced_k_mma<SlicedM8>(op, dst, LinearIdentityEpilogue{}, stream);
+    } else if (tokens <= 16) {
+        launch_fp8_a16_sliced_k_mma<SlicedM16>(op, dst, LinearIdentityEpilogue{}, stream);
+    } else if (tokens <= 32) {
+        launch_fp8_a16_sliced_k_mma<SlicedM32>(op, dst, LinearIdentityEpilogue{}, stream);
+    } else {
+        launch_fp8_a16_sliced_k_mma<SlicedM48>(op, dst, LinearIdentityEpilogue{}, stream);
+    }
 }
 
 template <class Schedule, class Tag>
@@ -454,14 +479,6 @@ template <class Scale, class Tag>
 void launch_prequantized_a8(const Weight& weight, Tensor& out, detail::Fp8A8Workspace scratch,
                             int tokens, cudaStream_t stream) {
     using namespace detail;
-    using T16R16 = GdnOutSchedule<
-        Fp8A8MmaSchedule<16, 16, 128, 1, 2, 3, 4, Cache::cg, Cache::cg,
-                         Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>,
-        Tag>;
-    using T32R16 = GdnOutSchedule<
-        Fp8A8MmaSchedule<32, 16, 128, 2, 2, 3, 3, Cache::cg, Cache::cg,
-                         Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>,
-        Tag>;
     using T64R16 = GdnOutSchedule<
         Fp8A8MmaSchedule<64, 16, 128, 2, 2, 3, 2, Cache::cg, Cache::cg,
                          Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>,
@@ -472,13 +489,7 @@ void launch_prequantized_a8(const Weight& weight, Tensor& out, detail::Fp8A8Work
     using TmaBulk  = GdnOutSchedule<Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1>, Tag>;
     const auto op  = fp8_a8_operands<Scale>(weight, scratch, tokens);
     const LinearBf16Output dst{static_cast<__nv_bfloat16*>(out.data), kGdnN};
-    if (tokens <= 16) {
-        launch_fp8_a8_mma<Fp8ScheduleInstance<T16R16, kGdnK>>(op, dst, LinearIdentityEpilogue{},
-                                                              stream);
-    } else if (tokens <= 32) {
-        launch_fp8_a8_mma<Fp8ScheduleInstance<T32R16, kGdnK>>(op, dst, LinearIdentityEpilogue{},
-                                                              stream);
-    } else if (tokens <= 64) {
+    if (tokens <= 64) {
         launch_fp8_a8_mma<Fp8ScheduleInstance<T64R16, kGdnK>>(op, dst, LinearIdentityEpilogue{},
                                                               stream);
     } else if (tokens <= 128) {
@@ -629,8 +640,8 @@ void gated_rmsnorm_linear(const Tensor& x, const Tensor& norm_weight, const Tens
             return;
         }
 
-        // Regime 1b: M=4..8 fast 1-warp/head BF16 norm -> exact A16 Tensor Core sliced-K MMA
-        // (128 CTAs x 8 warps = 1024 warps, unpadded, exact A16 under both AllowA8 and A16Only).
+        // Regime 1b: M=4..48 fast 1-warp/head BF16 norm -> exact A16 Tensor Core sliced-K MMA
+        // (exact A16 under both AllowA8 and A16Only, matching n2048_k4096.cu's M>48 A8 threshold).
         if (tokens <= kA16SlicedMaxM) {
             auto scope       = workspace.scope();
             auto normalized  = workspace.alloc(DType::BF16, {kGdnK, tokens}, 256);
@@ -642,23 +653,23 @@ void gated_rmsnorm_linear(const Tensor& x, const Tensor& norm_weight, const Tens
             operand::disjoint(ws_r, s_range, op);
             if (weight.qtype == QType::FP8_E4M3FN_ROW_FP32) {
                 if (gate_type == GatedRmsNormGate::SiLU)
-                    launch_a16_sliced_m4_8<Epilogue::SiluGated, float>(
+                    launch_a16_sliced_m4_48<Epilogue::SiluGated, float>(
                         x, norm_weight, gate, eps, weight, normalized, out, execution.stream());
                 else
-                    launch_a16_sliced_m4_8<Epilogue::SigmoidGated, float>(
+                    launch_a16_sliced_m4_48<Epilogue::SigmoidGated, float>(
                         x, norm_weight, gate, eps, weight, normalized, out, execution.stream());
             } else {
                 if (gate_type == GatedRmsNormGate::SiLU)
-                    launch_a16_sliced_m4_8<Epilogue::SiluGated, __nv_bfloat16>(
+                    launch_a16_sliced_m4_48<Epilogue::SiluGated, __nv_bfloat16>(
                         x, norm_weight, gate, eps, weight, normalized, out, execution.stream());
                 else
-                    launch_a16_sliced_m4_8<Epilogue::SigmoidGated, __nv_bfloat16>(
+                    launch_a16_sliced_m4_48<Epilogue::SigmoidGated, __nv_bfloat16>(
                         x, norm_weight, gate, eps, weight, normalized, out, execution.stream());
             }
             return;
         }
 
-        // Regime 2: M>=9 with AllowA8 -> fused gated_rmsnorm -> FP8 A8 quantize -> prequantized MMA/TMA.
+        // Regime 2: M>=49 with AllowA8 -> fused BF16-rounded gated_rmsnorm -> FP8 A8 quantize -> MMA/TMA.
         if (allows_a8(policy)) {
             auto scope       = workspace.scope();
             const auto before = workspace.used();
