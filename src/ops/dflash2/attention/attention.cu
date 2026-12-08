@@ -139,6 +139,8 @@ __global__ __launch_bounds__(kWarps * 32) void split_k_sliding_window_kernel(
     const bool act1 = (r1 < q_rows_max) && (w1 < valid_cols);
 
     // Early out if entire batch row has 0 valid columns: zero outputs cleanly without reading KV.
+    // For Split-K (!DirectOutput), split_k_reduce_kernel zeroes out_ptr directly when
+    // w >= valid_columns[b] without reading partials, so skip partial stores completely.
     if (valid_cols <= 0) {
         if constexpr (DirectOutput) {
             if (r0 < q_rows_max) {
@@ -157,32 +159,32 @@ __global__ __launch_bounds__(kWarps * 32) void split_k_sliding_window_kernel(
                     dst[d + 1] = __float2bfloat16_rn(0.0f);
                 }
             }
-        } else {
-            const auto write_empty_partial = [&](int r, int w, int g) {
-                if (r >= q_rows_max) return;
-                const int qh = kv_h * group + g;
-                const std::int64_t slot =
-                    ((std::int64_t(b) * width + w) * hq + qh) * num_splits + split;
-                if (t == 0) {
-                    partial_m[slot] = -CUDART_INF_F;
-                    partial_l[slot] = 0.0f;
-                }
-                auto* dst = partial_acc + slot * kHeadDim;
-                for (int d = t * 2; d < kHeadDim; d += 8) {
-                    dst[d]     = 0.0f;
-                    dst[d + 1] = 0.0f;
-                }
-            };
-            write_empty_partial(r0, w0, g0);
-            write_empty_partial(r1, w1, g1);
         }
         if (tid == 0) pdl::trigger_dependents();
         return;
     }
 
     const int pos_l = positions[b * width + 0];
-    const int p0    = act0 ? positions[b * width + w0] : 0;
-    const int p1    = act1 ? positions[b * width + w1] : 0;
+
+    // Context visible range across the entire block: [ctx_start, pos_l).
+    const int ctx_start        = max(0, pos_l - window + 1);
+    const int ctx_total        = max(0, pos_l - ctx_start);
+    const int num_ctx_blocks   = (ctx_total + kKeyBlock - 1) / kKeyBlock;
+    const int blocks_per_split = (num_ctx_blocks + num_splits - 1) / num_splits;
+    const int blk_begin        = split * blocks_per_split;
+    const int blk_end          = min(num_ctx_blocks, blk_begin + blocks_per_split);
+
+    // 0-ULP exact empty Split-K skip: non-final splits with zero context blocks are never read
+    // by split_k_reduce_kernel, so exit before loading Q or writing partial zeros.
+    if constexpr (!DirectOutput) {
+        if (blk_begin >= blk_end && split != num_splits - 1) {
+            if (tid == 0) pdl::trigger_dependents();
+            return;
+        }
+    }
+
+    const int p0 = act0 ? positions[b * width + w0] : 0;
+    const int p1 = act1 ? positions[b * width + w1] : 0;
 
     // Load warp's 16x128 Q fragment into registers (8 K-steps of 16 -> 32 unsigned regs).
     unsigned q_frag[8][4];
@@ -224,16 +226,6 @@ __global__ __launch_bounds__(kWarps * 32) void split_k_sliding_window_kernel(
     }
     float m0 = -CUDART_INF_F, l0 = 0.0f;
     float m1 = -CUDART_INF_F, l1 = 0.0f;
-
-    // Context visible range across the entire block: [ctx_start, pos_l).
-    const int ctx_start = max(0, pos_l - window + 1);
-    const int ctx_total = max(0, pos_l - ctx_start);
-
-    // Divide context blocks [0 .. num_ctx_blocks) evenly across num_splits.
-    const int num_ctx_blocks  = (ctx_total + kKeyBlock - 1) / kKeyBlock;
-    const int blocks_per_split = (num_ctx_blocks + num_splits - 1) / num_splits;
-    const int blk_begin        = split * blocks_per_split;
-    const int blk_end          = min(num_ctx_blocks, blk_begin + blocks_per_split);
 
     const __nv_bfloat16* rec_k = nullptr;
     const std::uint16_t* rec_v = nullptr;
@@ -489,8 +481,9 @@ __global__ __launch_bounds__(kWarps * 32) void split_k_sliding_window_kernel(
 // ============================================================================
 __global__ __launch_bounds__(128) void split_k_reduce_kernel(
     const float* __restrict__ partial_acc, const float* __restrict__ partial_m,
-    const float* __restrict__ partial_l, const std::int32_t* __restrict__ valid_columns,
-    __nv_bfloat16* __restrict__ out_ptr, int hq, int width, int num_splits) {
+    const float* __restrict__ partial_l, const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ valid_columns, __nv_bfloat16* __restrict__ out_ptr, int hq,
+    int width, int window, int num_splits) {
     const int d   = threadIdx.x; // 0..127
     const int qh  = blockIdx.x;
     const int w   = blockIdx.y;
@@ -507,9 +500,19 @@ __global__ __launch_bounds__(128) void split_k_reduce_kernel(
         return;
     }
 
+    const int pos_l            = positions[b * width + 0];
+    const int ctx_start        = max(0, pos_l - window + 1);
+    const int ctx_total        = max(0, pos_l - ctx_start);
+    const int num_ctx_blocks   = (ctx_total + kKeyBlock - 1) / kKeyBlock;
+    const int blocks_per_split = (num_ctx_blocks + num_splits - 1) / num_splits;
+    const int active_ctx_splits =
+        blocks_per_split > 0
+            ? min(num_splits - 1, (num_ctx_blocks + blocks_per_split - 1) / blocks_per_split)
+            : 0;
+
     const std::int64_t split_base = base_head * num_splits;
-    float m_max                   = -CUDART_INF_F;
-    for (int s = 0; s < num_splits; ++s) {
+    float m_max                   = partial_m[split_base + (num_splits - 1)];
+    for (int s = 0; s < active_ctx_splits; ++s) {
         m_max = fmaxf(m_max, partial_m[split_base + s]);
     }
     if (m_max <= -CUDART_INF_F) {
@@ -520,14 +523,17 @@ __global__ __launch_bounds__(128) void split_k_reduce_kernel(
 
     float acc_sum = 0.0f;
     float l_sum   = 0.0f;
-    for (int s = 0; s < num_splits; ++s) {
+    auto accum_split = [&](int s) {
         const float ms = partial_m[split_base + s];
         if (ms > -CUDART_INF_F) {
             const float alpha = expf(ms - m_max);
             l_sum += partial_l[split_base + s] * alpha;
             acc_sum = fmaf(partial_acc[(split_base + s) * kHeadDim + d], alpha, acc_sum);
         }
-    }
+    };
+    for (int s = 0; s < active_ctx_splits; ++s) accum_split(s);
+    accum_split(num_splits - 1);
+
     const float inv_l = l_sum > 0.0f ? (1.0f / l_sum) : 0.0f;
     dst[d]            = __float2bfloat16_rn(acc_sum * inv_l);
     if (d == 0) pdl::trigger_dependents();
@@ -696,8 +702,10 @@ void causal_sliding_window_attention(const Tensor& q, const Tensor& query_k, con
         {reduce_grid, dim3(128), 0, stream}, &split_k_reduce_kernel,
         static_cast<const float*>(partial_acc.data), static_cast<const float*>(partial_m.data),
         static_cast<const float*>(partial_l.data),
+        static_cast<const std::int32_t*>(positions.data),
         static_cast<const std::int32_t*>(valid_columns.data),
-        static_cast<__nv_bfloat16*>(out.data), geometry.query_heads, tokens, plan.num_splits));
+        static_cast<__nv_bfloat16*>(out.data), geometry.query_heads, tokens,
+        static_cast<int>(window), plan.num_splits));
 }
 
 } // namespace ninfer::ops::dflash2

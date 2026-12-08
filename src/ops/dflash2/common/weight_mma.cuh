@@ -418,6 +418,279 @@ struct WarpMmaDirect {
         }
     }
 
+    // Compacted-column 32-element K-step (skips dead columns via smem_cols[0..live-1]).
+    __device__ __forceinline__ void step32_indexed(const void* qdata, const void* scales,
+                                                   int row_base, int rows_total, int k_base,
+                                                   int k_total, const __nv_bfloat16* __restrict__ x,
+                                                   const int* __restrict__ smem_cols, int live) {
+        const int lane = threadIdx.x & 31;
+        const int gid  = lane >> 2;
+        const int t    = lane & 3;
+        const int r0   = row_base + gid;
+        const int r1   = r0 + 8;
+        const bool v0  = r0 < rows_total;
+        const bool v1  = r1 < rows_total;
+
+        unsigned a0_0 = 0, a1_0 = 0, a2_0 = 0, a3_0 = 0;
+        unsigned a0_1 = 0, a1_1 = 0, a2_1 = 0, a3_1 = 0;
+        float s0 = 1.0f, s1 = 1.0f;
+
+        if constexpr (Kind == WeightKind::Bf16) {
+            const auto* w = static_cast<const __nv_bfloat16*>(qdata);
+            if (v0) {
+                const uint4 u = common::streaming_load(
+                    reinterpret_cast<const uint4*>(w + std::int64_t(r0) * k_total + k_base + 8 * t));
+                a0_0 = u.x;
+                a2_0 = u.y;
+                a0_1 = u.z;
+                a2_1 = u.w;
+            }
+            if (v1) {
+                const uint4 u = common::streaming_load(
+                    reinterpret_cast<const uint4*>(w + std::int64_t(r1) * k_total + k_base + 8 * t));
+                a1_0 = u.x;
+                a3_0 = u.y;
+                a1_1 = u.z;
+                a3_1 = u.w;
+            }
+        } else if constexpr (Kind == WeightKind::Fp8RowBf16 || Kind == WeightKind::Fp8RowFp32) {
+            const auto* w = static_cast<const std::uint8_t*>(qdata);
+            if (v0) {
+                const uint2 raw = streaming_load_u2(w + std::int64_t(r0) * k_total + k_base + 8 * t);
+                a0_0            = common::fp8_e4m3x2_to_bf16x2_bits(raw.x & 0xffffu);
+                a2_0            = common::fp8_e4m3x2_to_bf16x2_bits(raw.x >> 16);
+                a0_1            = common::fp8_e4m3x2_to_bf16x2_bits(raw.y & 0xffffu);
+                a2_1            = common::fp8_e4m3x2_to_bf16x2_bits(raw.y >> 16);
+            }
+            if (v1) {
+                const uint2 raw = streaming_load_u2(w + std::int64_t(r1) * k_total + k_base + 8 * t);
+                a1_0            = common::fp8_e4m3x2_to_bf16x2_bits(raw.x & 0xffffu);
+                a3_0            = common::fp8_e4m3x2_to_bf16x2_bits(raw.x >> 16);
+                a1_1            = common::fp8_e4m3x2_to_bf16x2_bits(raw.y & 0xffffu);
+                a3_1            = common::fp8_e4m3x2_to_bf16x2_bits(raw.y >> 16);
+            }
+        } else {
+            const auto* w    = static_cast<const std::uint8_t*>(qdata);
+            const auto* sc   = static_cast<const __half*>(scales);
+            const int g_idx  = k_base >> 5;
+            const int groups = k_total >> 5;
+            if (v0) {
+                const uint2 raw = streaming_load_u2(w + std::int64_t(r0) * k_total + k_base + 8 * t);
+                a0_0            = common::int8x2_to_bf16x2_bits(raw.x & 0xffffu);
+                a2_0            = common::int8x2_to_bf16x2_bits(raw.x >> 16);
+                a0_1            = common::int8x2_to_bf16x2_bits(raw.y & 0xffffu);
+                a2_1            = common::int8x2_to_bf16x2_bits(raw.y >> 16);
+                s0              = __half2float(__ldg(sc + std::int64_t(r0) * groups + g_idx));
+            }
+            if (v1) {
+                const uint2 raw = streaming_load_u2(w + std::int64_t(r1) * k_total + k_base + 8 * t);
+                a1_0            = common::int8x2_to_bf16x2_bits(raw.x & 0xffffu);
+                a3_0            = common::int8x2_to_bf16x2_bits(raw.x >> 16);
+                a1_1            = common::int8x2_to_bf16x2_bits(raw.y & 0xffffu);
+                a3_1            = common::int8x2_to_bf16x2_bits(raw.y >> 16);
+                s1              = __half2float(__ldg(sc + std::int64_t(r1) * groups + g_idx));
+            }
+        }
+
+#pragma unroll
+        for (int c = 0; c < NumColTiles; ++c) {
+            if (c * 8 >= live) break;
+            const int lc = c * 8 + gid;
+            uint4 bx     = make_uint4(0, 0, 0, 0);
+            if (lc < live) {
+                const int gc = smem_cols[lc];
+                bx           = __ldg(
+                    reinterpret_cast<const uint4*>(x + std::int64_t(gc) * k_total + k_base + 8 * t));
+            }
+            if constexpr (Kind == WeightKind::Q8G32Fp16) {
+                float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+                common::mma_bf16(g0, g1, g2, g3, a0_0, a1_0, a2_0, a3_0, bx.x, bx.y);
+                common::mma_bf16(g0, g1, g2, g3, a0_1, a1_1, a2_1, a3_1, bx.z, bx.w);
+                acc[c][0] = fmaf(s0, g0, acc[c][0]);
+                acc[c][1] = fmaf(s0, g1, acc[c][1]);
+                acc[c][2] = fmaf(s1, g2, acc[c][2]);
+                acc[c][3] = fmaf(s1, g3, acc[c][3]);
+            } else {
+                common::mma_bf16(acc[c][0], acc[c][1], acc[c][2], acc[c][3], a0_0, a1_0, a2_0, a3_0,
+                                 bx.x, bx.y);
+                common::mma_bf16(acc[c][0], acc[c][1], acc[c][2], acc[c][3], a0_1, a1_1, a2_1, a3_1,
+                                 bx.z, bx.w);
+            }
+        }
+    }
+
+    // Compacted-column 64-element K-step (amortizes one 128-bit weight load over up to 64 live cols).
+    __device__ __forceinline__ void step64_indexed(const void* qdata, const void* scales,
+                                                   int row_base, int rows_total, int k_base,
+                                                   int k_total, const __nv_bfloat16* __restrict__ x,
+                                                   const int* __restrict__ smem_cols, int live) {
+        const int lane = threadIdx.x & 31;
+        const int gid  = lane >> 2;
+        const int t    = lane & 3;
+        const int r0   = row_base + gid;
+        const int r1   = r0 + 8;
+        const bool v0  = r0 < rows_total;
+        const bool v1  = r1 < rows_total;
+
+        if constexpr (Kind == WeightKind::Fp8RowBf16 || Kind == WeightKind::Fp8RowFp32) {
+            const auto* w = static_cast<const std::uint8_t*>(qdata);
+            uint4 rw0     = make_uint4(0, 0, 0, 0);
+            uint4 rw1     = make_uint4(0, 0, 0, 0);
+            if (v0)
+                rw0 = common::streaming_load(reinterpret_cast<const uint4*>(
+                    w + std::int64_t(r0) * k_total + k_base + 16 * t));
+            if (v1)
+                rw1 = common::streaming_load(reinterpret_cast<const uint4*>(
+                    w + std::int64_t(r1) * k_total + k_base + 16 * t));
+
+            const unsigned a0_0 = common::fp8_e4m3x2_to_bf16x2_bits(rw0.x & 0xffffu);
+            const unsigned a2_0 = common::fp8_e4m3x2_to_bf16x2_bits(rw0.x >> 16);
+            const unsigned a0_1 = common::fp8_e4m3x2_to_bf16x2_bits(rw0.y & 0xffffu);
+            const unsigned a2_1 = common::fp8_e4m3x2_to_bf16x2_bits(rw0.y >> 16);
+            const unsigned a0_2 = common::fp8_e4m3x2_to_bf16x2_bits(rw0.z & 0xffffu);
+            const unsigned a2_2 = common::fp8_e4m3x2_to_bf16x2_bits(rw0.z >> 16);
+            const unsigned a0_3 = common::fp8_e4m3x2_to_bf16x2_bits(rw0.w & 0xffffu);
+            const unsigned a2_3 = common::fp8_e4m3x2_to_bf16x2_bits(rw0.w >> 16);
+
+            const unsigned a1_0 = common::fp8_e4m3x2_to_bf16x2_bits(rw1.x & 0xffffu);
+            const unsigned a3_0 = common::fp8_e4m3x2_to_bf16x2_bits(rw1.x >> 16);
+            const unsigned a1_1 = common::fp8_e4m3x2_to_bf16x2_bits(rw1.y & 0xffffu);
+            const unsigned a3_1 = common::fp8_e4m3x2_to_bf16x2_bits(rw1.y >> 16);
+            const unsigned a1_2 = common::fp8_e4m3x2_to_bf16x2_bits(rw1.z & 0xffffu);
+            const unsigned a3_2 = common::fp8_e4m3x2_to_bf16x2_bits(rw1.z >> 16);
+            const unsigned a1_3 = common::fp8_e4m3x2_to_bf16x2_bits(rw1.w & 0xffffu);
+            const unsigned a3_3 = common::fp8_e4m3x2_to_bf16x2_bits(rw1.w >> 16);
+
+#pragma unroll
+            for (int c = 0; c < NumColTiles; ++c) {
+                if (c * 8 >= live) break;
+                const int lc = c * 8 + gid;
+                uint4 b0     = make_uint4(0, 0, 0, 0);
+                uint4 b1     = make_uint4(0, 0, 0, 0);
+                if (lc < live) {
+                    const int gc   = smem_cols[lc];
+                    const auto* xp = x + std::int64_t(gc) * k_total + k_base + 16 * t;
+                    b0             = __ldg(reinterpret_cast<const uint4*>(xp));
+                    b1             = __ldg(reinterpret_cast<const uint4*>(xp + 8));
+                }
+                common::mma_bf16(acc[c][0], acc[c][1], acc[c][2], acc[c][3], a0_0, a1_0, a2_0, a3_0,
+                                 b0.x, b0.y);
+                common::mma_bf16(acc[c][0], acc[c][1], acc[c][2], acc[c][3], a0_1, a1_1, a2_1, a3_1,
+                                 b0.z, b0.w);
+                common::mma_bf16(acc[c][0], acc[c][1], acc[c][2], acc[c][3], a0_2, a1_2, a2_2, a3_2,
+                                 b1.x, b1.y);
+                common::mma_bf16(acc[c][0], acc[c][1], acc[c][2], acc[c][3], a0_3, a1_3, a2_3, a3_3,
+                                 b1.z, b1.w);
+            }
+        } else if constexpr (Kind == WeightKind::Q8G32Fp16) {
+            const auto* w    = static_cast<const std::uint8_t*>(qdata);
+            const auto* sc   = static_cast<const __half*>(scales);
+            const int g_idx  = k_base >> 5;
+            const int groups = k_total >> 5;
+
+            uint2 r0_g0 = make_uint2(0, 0), r0_g1 = make_uint2(0, 0);
+            uint2 r1_g0 = make_uint2(0, 0), r1_g1 = make_uint2(0, 0);
+            float2 s0 = make_float2(0.0f, 0.0f);
+            float2 s1 = make_float2(0.0f, 0.0f);
+
+            if (v0) {
+                const auto* wp = w + std::int64_t(r0) * k_total + k_base + 8 * t;
+                r0_g0          = streaming_load_u2(wp);
+                r0_g1          = streaming_load_u2(wp + 32);
+                s0             = load_fp16_scale_pair(sc + std::int64_t(r0) * groups + g_idx);
+            }
+            if (v1) {
+                const auto* wp = w + std::int64_t(r1) * k_total + k_base + 8 * t;
+                r1_g0          = streaming_load_u2(wp);
+                r1_g1          = streaming_load_u2(wp + 32);
+                s1             = load_fp16_scale_pair(sc + std::int64_t(r1) * groups + g_idx);
+            }
+
+            const unsigned a0_0 = common::int8x2_to_bf16x2_bits(r0_g0.x & 0xffffu);
+            const unsigned a2_0 = common::int8x2_to_bf16x2_bits(r0_g0.x >> 16);
+            const unsigned a0_1 = common::int8x2_to_bf16x2_bits(r0_g0.y & 0xffffu);
+            const unsigned a2_1 = common::int8x2_to_bf16x2_bits(r0_g0.y >> 16);
+            const unsigned a1_0 = common::int8x2_to_bf16x2_bits(r1_g0.x & 0xffffu);
+            const unsigned a3_0 = common::int8x2_to_bf16x2_bits(r1_g0.x >> 16);
+            const unsigned a1_1 = common::int8x2_to_bf16x2_bits(r1_g0.y & 0xffffu);
+            const unsigned a3_1 = common::int8x2_to_bf16x2_bits(r1_g0.y >> 16);
+
+            const unsigned b0_0 = common::int8x2_to_bf16x2_bits(r0_g1.x & 0xffffu);
+            const unsigned b2_0 = common::int8x2_to_bf16x2_bits(r0_g1.x >> 16);
+            const unsigned b0_1 = common::int8x2_to_bf16x2_bits(r0_g1.y & 0xffffu);
+            const unsigned b2_1 = common::int8x2_to_bf16x2_bits(r0_g1.y >> 16);
+            const unsigned b1_0 = common::int8x2_to_bf16x2_bits(r1_g1.x & 0xffffu);
+            const unsigned b3_0 = common::int8x2_to_bf16x2_bits(r1_g1.x >> 16);
+            const unsigned b1_1 = common::int8x2_to_bf16x2_bits(r1_g1.y & 0xffffu);
+            const unsigned b3_1 = common::int8x2_to_bf16x2_bits(r1_g1.y >> 16);
+
+#pragma unroll
+            for (int c = 0; c < NumColTiles; ++c) {
+                if (c * 8 >= live) break;
+                const int lc = c * 8 + gid;
+                uint4 x0     = make_uint4(0, 0, 0, 0);
+                uint4 x1     = make_uint4(0, 0, 0, 0);
+                if (lc < live) {
+                    const int gc   = smem_cols[lc];
+                    const auto* xp = x + std::int64_t(gc) * k_total + k_base + 8 * t;
+                    x0             = __ldg(reinterpret_cast<const uint4*>(xp));
+                    x1             = __ldg(reinterpret_cast<const uint4*>(xp + 32));
+                }
+                float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+                common::mma_bf16(p0, p1, p2, p3, a0_0, a1_0, a2_0, a3_0, x0.x, x0.y);
+                common::mma_bf16(p0, p1, p2, p3, a0_1, a1_1, a2_1, a3_1, x0.z, x0.w);
+                acc[c][0] = fmaf(s0.x, p0, acc[c][0]);
+                acc[c][1] = fmaf(s0.x, p1, acc[c][1]);
+                acc[c][2] = fmaf(s1.x, p2, acc[c][2]);
+                acc[c][3] = fmaf(s1.x, p3, acc[c][3]);
+
+                float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+                common::mma_bf16(q0, q1, q2, q3, b0_0, b1_0, b2_0, b3_0, x1.x, x1.y);
+                common::mma_bf16(q0, q1, q2, q3, b0_1, b1_1, b2_1, b3_1, x1.z, x1.w);
+                acc[c][0] = fmaf(s0.y, q0, acc[c][0]);
+                acc[c][1] = fmaf(s0.y, q1, acc[c][1]);
+                acc[c][2] = fmaf(s1.y, q2, acc[c][2]);
+                acc[c][3] = fmaf(s1.y, q3, acc[c][3]);
+            }
+        } else { // Bf16
+            const auto* w = static_cast<const __nv_bfloat16*>(qdata);
+            uint4 u0_0 = make_uint4(0, 0, 0, 0), u0_1 = make_uint4(0, 0, 0, 0);
+            uint4 u1_0 = make_uint4(0, 0, 0, 0), u1_1 = make_uint4(0, 0, 0, 0);
+            if (v0) {
+                const auto* wp = w + std::int64_t(r0) * k_total + k_base + 8 * t;
+                u0_0           = common::streaming_load(reinterpret_cast<const uint4*>(wp));
+                u0_1           = common::streaming_load(reinterpret_cast<const uint4*>(wp + 32));
+            }
+            if (v1) {
+                const auto* wp = w + std::int64_t(r1) * k_total + k_base + 8 * t;
+                u1_0           = common::streaming_load(reinterpret_cast<const uint4*>(wp));
+                u1_1           = common::streaming_load(reinterpret_cast<const uint4*>(wp + 32));
+            }
+
+#pragma unroll
+            for (int c = 0; c < NumColTiles; ++c) {
+                if (c * 8 >= live) break;
+                const int lc = c * 8 + gid;
+                uint4 x0     = make_uint4(0, 0, 0, 0);
+                uint4 x1     = make_uint4(0, 0, 0, 0);
+                if (lc < live) {
+                    const int gc   = smem_cols[lc];
+                    const auto* xp = x + std::int64_t(gc) * k_total + k_base + 8 * t;
+                    x0             = __ldg(reinterpret_cast<const uint4*>(xp));
+                    x1             = __ldg(reinterpret_cast<const uint4*>(xp + 32));
+                }
+                common::mma_bf16(acc[c][0], acc[c][1], acc[c][2], acc[c][3], u0_0.x, u1_0.x, u0_0.y,
+                                 u1_0.y, x0.x, x0.y);
+                common::mma_bf16(acc[c][0], acc[c][1], acc[c][2], acc[c][3], u0_0.z, u1_0.z, u0_0.w,
+                                 u1_0.w, x0.z, x0.w);
+                common::mma_bf16(acc[c][0], acc[c][1], acc[c][2], acc[c][3], u0_1.x, u1_1.x, u0_1.y,
+                                 u1_1.y, x1.x, x1.y);
+                common::mma_bf16(acc[c][0], acc[c][1], acc[c][2], acc[c][3], u0_1.z, u1_1.z, u0_1.w,
+                                 u1_1.w, x1.z, x1.w);
+            }
+        }
+    }
+
     __device__ __forceinline__ void apply_row_scales(const void* scales, int row_base,
                                                      int rows_total) {
         if constexpr (Kind == WeightKind::Fp8RowBf16 || Kind == WeightKind::Fp8RowFp32) {

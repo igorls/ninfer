@@ -75,7 +75,8 @@ void GraphInputs::prepare() {
              {&buffers.dflash2->pending_features, &buffers.dflash2->block_ids,
               &buffers.dflash2->block_positions, &buffers.dflash2->drafts,
               &buffers.dflash2->candidate_ids, &buffers.dflash2->proposal_q,
-              &buffers.dflash2->lookup_ids, &buffers.dflash2->lookup_lengths}) {
+              &buffers.dflash2->lookup_ids, &buffers.dflash2->lookup_lengths,
+              &buffers.dflash2->skip_proposal}) {
             const auto value = r.tensor(*region);
             CUDA_CHECK(cudaMemsetAsync(value.data, 0, value.bytes(), owner_.cuda.stream()));
         }
@@ -125,6 +126,9 @@ void GraphInputs::stage_proposal(std::uint32_t rows, std::uint32_t width, std::u
                                    extents, owner_.cuda);
         write_values<std::int32_t>(r.tensor(r.buffers().dflash2->lookup_lengths).slice(0, 0, rows),
                                    std::vector<std::int32_t>(rows, 0), owner_.cuda);
+        const std::int32_t skip_zero = 0;
+        write_values<std::int32_t>(r.tensor(r.buffers().dflash2->skip_proposal), {&skip_zero, 1},
+                                   owner_.cuda);
     }
     write_values<std::int32_t>(call.valid_columns, columns, owner_.cuda);
     stage();
@@ -200,6 +204,9 @@ void GraphInputs::batch(execution::BatchView call, std::uint32_t visible) {
         write_values<std::int32_t>(
             owner_.resources.tensor(buffers.dflash2->lookup_lengths).slice(0, 0, b),
             std::vector<std::int32_t>(b, 0), owner_.cuda);
+        const std::int32_t skip_zero = 0;
+        write_values<std::int32_t>(owner_.resources.tensor(buffers.dflash2->skip_proposal),
+                                   {&skip_zero, 1}, owner_.cuda);
     }
     write_values<std::int32_t>(
         owner_.resources.packed(io.raw_tail, {2, b}),

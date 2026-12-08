@@ -769,8 +769,8 @@ int route_cases(Fixture& f, CudaExecutionView execution) {
 }
 
 // 20x bit-exact repeatability + FP64 oracle across all 8 scan warps (e = 0..255) with
-// warp-distinct expert weights, covering group_small_h2048 (M=50 routed and complete)
-// and count_tiles+scan_tiles (M=157, 615) callers of publish_groups.
+// warp-distinct expert weights, covering group_small_h2048 (M=50), wide_route_select_and_group
+// (M=50 complete), and count_tiles+scan_tiles (M=157, 615) callers of publish_groups.
 int repeatability_cases(Fixture& f, CudaExecutionView execution) {
     const int H = f.g.hidden, E = f.g.experts, TopK = f.g.top_k;
     constexpr int kRepeats = 20;
@@ -864,7 +864,7 @@ int repeatability_cases(Fixture& f, CudaExecutionView execution) {
         }
     }
 
-    // Also exercise the complete select+group path (topk_softmax_swiglu_moe) at M=50.
+    // Also exercise the cluster select+group path (wide_route_select_and_group) at M=50.
     {
         constexpr int tokens = 50;
         std::vector<float> x(std::size_t(tokens) * H);
@@ -908,7 +908,7 @@ int repeatability_cases(Fixture& f, CudaExecutionView execution) {
         GuardedDeviceBuffer scratch(bytes), result(x.size() * 2);
         MemoryArena arena(scratch.span());
         Tensor output(result.span(), DType::BF16, {H, tokens});
-        const std::string label = f.name + " complete_repeat M=50";
+        const std::string label = f.name + " cluster_repeat M=50";
         std::vector<std::uint8_t> baseline;
         for (int repeat = 0; repeat < kRepeats; ++repeat) {
             scratch.fill(static_cast<std::uint8_t>(0x3c ^ repeat));
@@ -977,11 +977,11 @@ int affine_cases(Fixture& f, CudaExecutionView execution) {
         // including B=1 decode (T=1), MTP verify (T=3,4,8), small batch (T=16), B=8 MTP-2 (T=24),
         // B=8 DFlash2 (T=64), and prefill TMA tile widths (T=128, 129, 400, 1024).
         f.wide_rows = {};
-        for (int m : {1, 3, 4, 8, 16, 17, 24, 64, 128, 129, 400, 1024}) {
+        for (int m : {1, 3, 4, 8, 16, 17, 24, 50, 64, 128, 129, 400, 1024}) {
             failures += run(f, execution, m, ops::ExpertSubsetKind::All, true, true, DType::BF16,
                             ops::MoeEpilogue::Write, true);
         }
-        for (int m : {1, 3, 8, 16, 24, 64}) {
+        for (int m : {1, 3, 8, 16, 17, 24, 50, 64}) {
             failures += run(f, execution, m, ops::ExpertSubsetKind::All, true, true, DType::BF16,
                             ops::MoeEpilogue::AddResidual, true);
             failures += run(f, execution, m, ops::ExpertSubsetKind::All, false, false, DType::FP32,

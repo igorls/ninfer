@@ -147,7 +147,7 @@ LookupArbiter::LookupArbiter(std::uint32_t min_match)
     if (!min_match || min_match > kLookupMinMatchMaximum)
         throw std::invalid_argument("lookup minimum match is outside its supported range");
     for (std::size_t i = 0; i < lookup_.size(); ++i)
-        lookup_[i] = {kPriorSurvival[i] * kPriorTokens, kPriorTokens};
+        lookup_[i] = {kPriorSurvival[i] * kPriorTokens, kPriorTokens, 0.0f, 0.0f, 0, 0};
 }
 
 std::size_t LookupArbiter::match_class(std::uint32_t match) const noexcept {
@@ -159,7 +159,15 @@ double LookupArbiter::expected_lookup(std::uint32_t match, std::uint32_t depth) 
     const auto& stats   = lookup_[match_class(match)];
     const auto survival = std::min<double>(kMaximumSurvival, stats.kept / stats.tested);
     // Sum of survival^j for j in [1, depth].
-    return survival * (1.0 - std::pow(survival, depth)) / (1.0 - survival);
+    const double geometric = survival * (1.0 - std::pow(survival, depth)) / (1.0 - survival);
+    // Cap optimistic geometric survival by the recency-weighted realized mean once a match class
+    // has enough mixed observations (at least 4 rounds including a rejection).
+    if (stats.observations >= 4 && stats.rejections > 0 && stats.rounds > 0.0f) {
+        const double realized =
+            std::min<double>(depth, static_cast<double>(stats.realized_kept / stats.rounds));
+        return std::min(geometric, realized);
+    }
+    return geometric;
 }
 
 double LookupArbiter::expected_model(std::uint32_t depth) const noexcept {
@@ -172,10 +180,14 @@ bool LookupArbiter::prefer_lookup(std::uint32_t match, std::uint32_t depth) cons
 
 void LookupArbiter::observe_lookup(std::uint32_t match, LookupEvidence evidence) noexcept {
     if (match < min_match_ || (!evidence.agreed && !evidence.rejected)) return;
-    auto& stats  = lookup_[match_class(match)];
-    stats.kept   = stats.kept * kLookupDecay + static_cast<float>(evidence.agreed);
-    stats.tested = stats.tested * kLookupDecay + static_cast<float>(evidence.agreed) +
-                   (evidence.rejected ? 1.0f : 0.0f);
+    auto& stats         = lookup_[match_class(match)];
+    stats.kept          = stats.kept * kLookupDecay + static_cast<float>(evidence.agreed);
+    stats.tested        = stats.tested * kLookupDecay + static_cast<float>(evidence.agreed) +
+                          (evidence.rejected ? 1.0f : 0.0f);
+    stats.realized_kept = stats.realized_kept * kLookupDecay + static_cast<float>(evidence.agreed);
+    stats.rounds        = stats.rounds * kLookupDecay + 1.0f;
+    ++stats.observations;
+    if (evidence.rejected) ++stats.rejections;
 }
 
 void LookupArbiter::observe_model(std::uint32_t depth, std::uint32_t accepted) noexcept {

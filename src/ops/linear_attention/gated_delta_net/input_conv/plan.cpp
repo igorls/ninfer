@@ -27,14 +27,22 @@ ConvPlan select_conv_plan(const WeightProfile& weights, Batch batch) {
         break;
     case Format::Q8:
         return select_q8_conv_plan(weights, batch);
-    case Format::Fp8:
-        // The fused kernels cover B=1 (all profiles) and, for the FP32-scale 2048/2560 profiles,
-        // B<=8; wider batches materialize.
-        if ((batch.rows == 1 && batch.tokens <= (weights.geometry.input_rows == 5120 ? 8 : 6)) ||
+    case Format::Fp8: {
+        // The fused A16 kernels cover B=1 (W<=8 for K=5120/2048, W<=6 for K=2560) and, for the
+        // FP32-scale 2048/2560 profiles, B<=8 with W<=6; K=2048 B=5..8 W=8 with AllowA8 fuses
+        // directly into the 192-CTA A8 MMA epilogue.
+        const int b1_max_tokens =
+            (weights.geometry.input_rows == 5120 || weights.geometry.input_rows == 2048) ? 8 : 6;
+        if ((batch.rows == 1 && batch.tokens <= b1_max_tokens) ||
             ((weights.geometry.input_rows == 2560 || weights.geometry.input_rows == 2048) &&
-             batch.rows <= 8 && batch.tokens <= 6))
+             batch.rows <= 8 && batch.tokens <= 6)) {
             plan.kernel = ConvKernel::Fp8Fused;
+        } else if (weights.geometry.input_rows == 2048 && batch.rows >= 5 && batch.rows <= 8 &&
+                   batch.tokens == 8 && plan.projection.compute == Compute::A8) {
+            plan.kernel = ConvKernel::Fp8FusedA8;
+        }
         break;
+    }
     case Format::Nvfp4:
         if (batch.rows == 1) {
             if (batch.tokens == 1)
@@ -46,7 +54,8 @@ ConvPlan select_conv_plan(const WeightProfile& weights, Batch batch) {
         }
         break;
     }
-    if (!plan.materialized()) plan.projection.compute = Compute::A16;
+    if (!plan.materialized() && plan.kernel != ConvKernel::Fp8FusedA8)
+        plan.projection.compute = Compute::A16;
     return plan;
 }
 

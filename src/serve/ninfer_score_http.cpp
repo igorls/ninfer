@@ -1,10 +1,12 @@
 #include "serve/http_server.h"
 
+#include "serve/branch_fanout.h"
 #include "serve/http_transport.h"
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +14,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -242,6 +245,7 @@ void HttpServer::handle_score(const httplib::Request& req, httplib::Response& re
                     chat_body["response_format"] = question.at("response_format");
                 }
                 branch.request = parse_branch(entry, std::move(chat_body));
+                branch.request.generation.allow_packed_prefill = true;
                 entry.branches.push_back(branches.size());
                 branches.push_back(std::move(branch));
             } else {
@@ -295,22 +299,43 @@ void HttpServer::handle_score(const httplib::Request& req, httplib::Response& re
     }
 
     std::shared_ptr<RequestLifetime> lifetime;
-    const auto run_branch = [&](ScoreBranch& branch) {
+    const std::string request_id_header = res.get_header_value("x-request-id");
+    const std::string client_name       = client_label(req);
+    std::mutex state_mutex;
+    std::mutex disconnect_mutex;
+    const auto is_transient_overload = [](const std::exception_ptr& error) {
+        try {
+            if (error) { std::rethrow_exception(error); }
+        } catch (const ApiException& ex) {
+            return ex.error().status == 429;
+        } catch (...) {
+            return false;
+        }
+        return false;
+    };
+    const auto run_branch = [&](ScoreBranch& branch, bool is_extra_worker,
+                                const std::atomic<bool>* aborted) {
         const OpenAIChatRequest& request = branch.request;
         const std::uint64_t req_id       = ++request_seq_;
-        const RequestLogMetadata metadata{.http_request_id        = res.get_header_value("x-request-id"),
+        const RequestLogMetadata metadata{.http_request_id        = request_id_header,
                                           .model                  = request.model,
                                           .stream                 = false,
                                           .output_tokens_explicit = true};
+        const auto is_cancelled = [&req, &disconnect_mutex, aborted] {
+            if (aborted != nullptr && aborted->load(std::memory_order_acquire)) { return true; }
+            std::lock_guard lock(disconnect_mutex);
+            return client_disconnected(req);
+        };
         PreparedRequest prepared;
         try {
             prepared = service_->prepare(
                 request.generation, GenerationConsumerMode::Aggregate,
                 ninfer::GenerationObservationOptions{.constraint_timings = true, .route_tag = req_id},
-                [&req] { return client_disconnected(req); });
+                is_cancelled);
         } catch (const ApiException& exception) {
+            if (is_extra_worker && exception.error().status == 429) { throw; }
             record_request_rejected(make_request_rejection_log_context(
-                req_id, "ninfer_score", request.generation, metadata, exception.error(), client_label(req)));
+                req_id, "ninfer_score", request.generation, metadata, exception.error(), client_name));
             branch.error = exception.error();
             return;
         } catch (const std::exception& exception) {
@@ -322,10 +347,9 @@ void HttpServer::handle_score(const httplib::Request& req, httplib::Response& re
             return;
         }
         auto lifecycle = begin_request(make_request_log_context(
-            req_id, "ninfer_score", request.generation, metadata, prepared, client_label(req)));
+            req_id, "ninfer_score", request.generation, metadata, prepared, client_name));
         try {
-            branch.outcome =
-                service_->run(prepared, nullptr, [&req] { return client_disconnected(req); });
+            branch.outcome = service_->run(prepared, nullptr, is_cancelled);
             lifecycle->done(*branch.outcome);
         } catch (const ApiException& exception) {
             lifecycle->failure(make_generation_request_failure(exception.error()));
@@ -339,14 +363,131 @@ void HttpServer::handle_score(const httplib::Request& req, httplib::Response& re
             error.message = exception.what();
             branch.error  = std::move(error);
         }
-        if (!lifetime) { lifetime = prepared.lifetime; }
+        {
+            std::lock_guard lock(state_mutex);
+            if (!lifetime) { lifetime = prepared.lifetime; }
+        }
     };
 
-    // One branch at a time. The first publishes the prefix; each later one reads it. Prefill is
-    // one sequence at a time on every target, so concurrent branches gain little when they hit,
-    // and a target that keeps a published prefix as a private continuation (Flash-Next) admits
-    // one reader at a time: concurrent branches there miss and prefill cold.
-    for (ScoreBranch& branch : branches) { run_branch(branch); }
+    // Publish the shared prefix on branch 0 first, then fan out remaining branches across idle
+    // Engine slots with caller-thread ordered submission so token-form branches coalesce in packed
+    // prefill in deterministic order without starving other clients. Text-form branches carry
+    // prompt_positions and remain exclusive inside the Session.
+    if (!branches.empty()) {
+        run_branch(branches[0], false, nullptr);
+        if (branches.size() == 2) {
+            run_branch(branches[1], false, nullptr);
+        } else if (branches.size() > 2) {
+            struct PreparedScoreSlot {
+                std::uint64_t req_id = 0;
+                RequestLogMetadata metadata;
+                ninfer::PreparedPrompt prompt;
+                std::optional<PreparedRequest> prepared;
+                std::shared_ptr<RequestLifecycle> lifecycle;
+            };
+            const std::size_t count = branches.size() - 1;
+            std::vector<PreparedScoreSlot> slots(count);
+            const auto cancelled_check = [&](const std::atomic<bool>* aborted) {
+                return [&req, &disconnect_mutex, aborted] {
+                    if (aborted != nullptr && aborted->load(std::memory_order_acquire)) {
+                        return true;
+                    }
+                    std::lock_guard lock(disconnect_mutex);
+                    return client_disconnected(req);
+                };
+            };
+            auto lease = service_->try_acquire_branch_fanout(count - 1);
+            run_branch_wave(
+                count, lease.width(),
+                [&](std::size_t offset, const std::atomic<bool>& aborted) {
+                    ScoreBranch& branch      = branches[offset + 1];
+                    PreparedScoreSlot& slot  = slots[offset];
+                    branch.error.reset();
+                    const OpenAIChatRequest& request = branch.request;
+                    slot.metadata                    = RequestLogMetadata{
+                                           .http_request_id        = request_id_header,
+                                           .model                  = request.model,
+                                           .stream                 = false,
+                                           .output_tokens_explicit = true};
+                    try {
+                        slot.prompt = service_->prepare_prompt(request.generation,
+                                                               cancelled_check(&aborted));
+                    } catch (const ApiException& exception) {
+                        const std::uint64_t req_id = ++request_seq_;
+                        record_request_rejected(make_request_rejection_log_context(
+                            req_id, "ninfer_score", request.generation, slot.metadata,
+                            exception.error(), client_name));
+                        branch.error = exception.error();
+                    } catch (const std::exception& exception) {
+                        ApiError error;
+                        error.status  = 500;
+                        error.type    = "internal_error";
+                        error.message = exception.what();
+                        branch.error  = std::move(error);
+                    }
+                },
+                [&](std::size_t offset, bool is_extra, const std::atomic<bool>& aborted) {
+                    ScoreBranch& branch     = branches[offset + 1];
+                    PreparedScoreSlot& slot = slots[offset];
+                    if (branch.error) { return; }
+                    const OpenAIChatRequest& request = branch.request;
+                    slot.req_id                      = ++request_seq_;
+                    try {
+                        slot.prepared = service_->submit_prepared_prompt(
+                            request.generation, std::move(slot.prompt),
+                            GenerationConsumerMode::Aggregate,
+                            ninfer::GenerationObservationOptions{.constraint_timings = true,
+                                                                 .route_tag          = slot.req_id},
+                            cancelled_check(&aborted));
+                    } catch (const ApiException& exception) {
+                        if (is_extra && exception.error().status == 429) { throw; }
+                        record_request_rejected(make_request_rejection_log_context(
+                            slot.req_id, "ninfer_score", request.generation, slot.metadata,
+                            exception.error(), client_name));
+                        branch.error = exception.error();
+                        return;
+                    } catch (const std::exception& exception) {
+                        ApiError error;
+                        error.status  = 500;
+                        error.type    = "internal_error";
+                        error.message = exception.what();
+                        branch.error  = std::move(error);
+                        return;
+                    }
+                    slot.lifecycle = begin_request(make_request_log_context(
+                        slot.req_id, "ninfer_score", request.generation, slot.metadata,
+                        *slot.prepared, client_name));
+                },
+                [&](std::size_t offset, bool, const std::atomic<bool>& aborted) {
+                    ScoreBranch& branch     = branches[offset + 1];
+                    PreparedScoreSlot& slot = slots[offset];
+                    if (!slot.prepared) { return; }
+                    PreparedRequest prepared = std::move(*slot.prepared);
+                    slot.prepared.reset();
+                    try {
+                        branch.outcome =
+                            service_->run(prepared, nullptr, cancelled_check(&aborted));
+                        slot.lifecycle->done(*branch.outcome);
+                    } catch (const ApiException& exception) {
+                        slot.lifecycle->failure(make_generation_request_failure(exception.error()));
+                        branch.error = exception.error();
+                    } catch (const std::exception& exception) {
+                        slot.lifecycle->failure(make_internal_request_failure(
+                            RequestFailurePhase::Generation, exception.what()));
+                        ApiError error;
+                        error.status  = 500;
+                        error.type    = "internal_error";
+                        error.message = exception.what();
+                        branch.error  = std::move(error);
+                    }
+                    {
+                        std::lock_guard lock(state_mutex);
+                        if (!lifetime) { lifetime = prepared.lifetime; }
+                    }
+                },
+                is_transient_overload);
+        }
+    }
 
     try {
         Json rendered         = Json::array();

@@ -7,7 +7,7 @@
 namespace ninfer::ops::detail::qsa {
 namespace {
 template <int QueryTile, bool VectorCache, int MaxQueries, bool BatchedLoop, class Arguments>
-void launch_score(Arguments a, IndexerWindowPlan plan, cudaStream_t stream) {
+void launch_score_mma(Arguments a, IndexerWindowPlan plan, cudaStream_t stream) {
     constexpr int threads = QueryTile > 16 ? QueryTile * 8 : 128;
     constexpr int bytes   = (QueryTile * 4 + kIndexerKeyTile) * 128 * sizeof(__nv_bfloat16);
     constexpr auto kernel =
@@ -16,16 +16,46 @@ void launch_score(Arguments a, IndexerWindowPlan plan, cudaStream_t stream) {
     kernel<<<plan.score_workers, threads, shared, stream>>>(a);
 }
 
+template <int Tile, bool VectorCache, int Stages, int MapCapacity, class Arguments>
+void launch_score_pipeline(Arguments a, IndexerWindowPlan plan, cudaStream_t stream) {
+    constexpr int threads = Tile * 8;
+    constexpr int bytes   = Stages * kIndexerKeyTile * 128 * sizeof(__nv_bfloat16);
+    constexpr auto kernel =
+        indexer_score_pipeline_kernel<Tile, VectorCache, Stages, MapCapacity, Arguments>;
+    const int shared = common::prepare_shared<bytes, kernel, true>();
+    kernel<<<plan.score_workers, threads, shared, stream>>>(a);
+}
+
 template <bool VectorCache, int MaxQueries, bool BatchedLoop, class Arguments>
 void launch_score(Arguments a, IndexerWindowPlan plan, cudaStream_t stream) {
+    constexpr int pipe_map = Arguments::ragged ? MaxQueries : 32;
     if (plan.query_tile == 4)
-        launch_score<4, VectorCache, MaxQueries, BatchedLoop>(a, plan, stream);
+        launch_score_mma<4, VectorCache, MaxQueries, BatchedLoop>(a, plan, stream);
     else if (plan.query_tile == 8)
-        launch_score<8, VectorCache, MaxQueries, BatchedLoop>(a, plan, stream);
+        launch_score_mma<8, VectorCache, MaxQueries, BatchedLoop>(a, plan, stream);
     else if (plan.query_tile == 16)
-        launch_score<16, VectorCache, MaxQueries, BatchedLoop>(a, plan, stream);
-    else
-        launch_score<32, VectorCache, MaxQueries, BatchedLoop>(a, plan, stream);
+        launch_score_mma<16, VectorCache, MaxQueries, BatchedLoop>(a, plan, stream);
+    else if (plan.query_tile == 32) {
+        if constexpr (!BatchedLoop) {
+            if (plan.stages == 2) {
+                launch_score_pipeline<32, VectorCache, 2, pipe_map>(a, plan, stream);
+                return;
+            }
+        }
+        launch_score_mma<32, VectorCache, MaxQueries, BatchedLoop>(a, plan, stream);
+    } else if (plan.query_tile == 64) {
+        if constexpr (!BatchedLoop) {
+            launch_score_pipeline<64, VectorCache, 2, pipe_map>(a, plan, stream);
+            return;
+        }
+        launch_score_mma<32, VectorCache, MaxQueries, BatchedLoop>(a, plan, stream);
+    } else {
+        if constexpr (!BatchedLoop) {
+            launch_score_pipeline<128, VectorCache, 2, pipe_map>(a, plan, stream);
+            return;
+        }
+        launch_score_mma<32, VectorCache, MaxQueries, BatchedLoop>(a, plan, stream);
+    }
 }
 
 template <class Arguments>
@@ -53,10 +83,17 @@ void launch_window(Arguments a, IndexerWindowPlan plan, bool vector_cache,
         }
     };
     const int slots = a.width * a.batch;
-    if constexpr (Arguments::ragged)
-        submit.template operator()<64, false>();
+    if constexpr (Arguments::ragged) {
+        if (slots <= 64)
+            submit.template operator()<64, false>();
+        else if (slots <= kIndexerMaxWindowQueries)
+            submit.template operator()<kIndexerMaxWindowQueries, false>();
+        else
+            submit.template operator()<kIndexerLargeL2WindowQueries, false>();
+    } else if (slots > kIndexerLargeL2WindowQueries)
+        submit.template operator()<kIndexerLargeL2WindowQueries, true>();
     else if (slots > kIndexerMaxWindowQueries)
-        submit.template operator()<kIndexerMaxWindowQueries, true>();
+        submit.template operator()<kIndexerLargeL2WindowQueries, false>();
     else if (slots > 64)
         submit.template operator()<kIndexerMaxWindowQueries, false>();
     else

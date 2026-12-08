@@ -4,6 +4,7 @@
 // adapters normalize before this layer and render IDs, usage, and response events after it.
 
 #include "ninfer/engine.h"
+#include "serve/branch_fanout.h"
 #include "serve/expert_route_recorder.h"
 #include "product/config/options.h"
 #include "serve/request.h"
@@ -178,6 +179,26 @@ public:
                                           ninfer::GenerationObservationOptions observation = {},
                                           std::function<bool()> is_cancelled               = {},
                                           ContextCacheHints context_cache = {}) const;
+    // Frontend-only preparation returning a reusable PreparedPrompt without submitting to Engine.
+    [[nodiscard]] ninfer::PreparedPrompt
+    prepare_prompt(const GenerationRequest& req, std::function<bool()> is_cancelled = {},
+                   ContextCacheHints context_cache = {}) const;
+    [[nodiscard]] bool supports_continuation_token_append() const noexcept {
+        return engine_->supports_continuation_token_append();
+    }
+    [[nodiscard]] ninfer::PreparedPrompt
+    append_continuation_tokens(const ninfer::PreparedPrompt& base,
+                               std::span<const ninfer::TokenId> suffix,
+                               bool clear_cache_opportunities = true) const {
+        return engine_->append_continuation_tokens(base, suffix, clear_cache_opportunities);
+    }
+    // Submits a pre-built PreparedPrompt (e.g. cloned via append_continuation_tokens) directly to
+    // the Engine without re-running media acquisition, Jinja rendering, or tokenization.
+    [[nodiscard]] PreparedRequest
+    submit_prepared_prompt(const GenerationRequest& req, ninfer::PreparedPrompt prompt,
+                           GenerationConsumerMode consumer_mode,
+                           ninfer::GenerationObservationOptions observation = {},
+                           std::function<bool()> is_cancelled               = {}) const;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const;
     // Frontend-only preparation: inspect template boundaries without submitting generation.
@@ -195,6 +216,11 @@ public:
     void warmup();
 
     void request_stop() noexcept { engine_->request_stop(); }
+
+    // Non-blocking shared fan-out reservation for multi-branch serving endpoints. Returns a lease
+    // whose width() is at least 1 (the caller's own thread) and never blocks or oversubscribes.
+    [[nodiscard]] BranchFanoutLimiter::Lease
+    try_acquire_branch_fanout(std::size_t desired_extra) const noexcept;
 
 private:
     [[nodiscard]] ninfer::PromptInput acquire_prompt_input(
@@ -225,6 +251,7 @@ private:
     std::shared_ptr<ExpertRouteRecorder> expert_route_recorder_;
     std::unique_ptr<ninfer::Engine> engine_;
     std::shared_ptr<RequestCapacity> request_capacity_;
+    std::unique_ptr<BranchFanoutLimiter> branch_fanout_;
 };
 
 } // namespace ninfer::serve

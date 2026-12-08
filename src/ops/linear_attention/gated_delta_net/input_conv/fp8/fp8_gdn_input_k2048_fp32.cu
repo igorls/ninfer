@@ -79,7 +79,7 @@ void launch_a8(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
             launch_fp8_a8_mma<S>(operands, output, LinearIdentityEpilogue{}, stream);
     };
     if (x.ne[1] <= 32) return launch.template operator()<Fp8A8T32R32K128>();
-    if (x.ne[1] <= 64) return launch.template operator()<Fp8A8T64R128K256>();
+    if (x.ne[1] <= 64) return launch.template operator()<Fp8A8T64R64K128>();
     if (x.ne[1] <= 128) return launch.template operator()<Tma64x128>();
     if (x.ne[1] <= 192) return launch.template operator()<Tma192x128>();
     if (x.ne[1] > 384 && x.ne[1] <= 512) return launch.template operator()<MidBulk>();
@@ -106,11 +106,49 @@ void record_fused(const Tensor& x, const Weight& weight, const Tensor& conv_weig
                                                         value, z, stream);
 }
 
+template <class Publish>
+void launch_w8_fused_a8(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
+                        const ConstStateFieldView& conv_states, const Tensor& valid_columns,
+                        Tensor& query, Tensor& key, Tensor& value, Tensor& z, Publish publish,
+                        Fp8A8Workspace workspace, cudaStream_t stream) {
+    using Geometry         = GdnConvGeometry<kValueRows>;
+    const int total_tokens = x.ne[1] * x.ne[2];
+    Tensor flat(x.data, x.device, DType::BF16, {kInputRows, total_tokens});
+    launch_fp8_a8_quantize(flat, weight, workspace, stream);
+    const auto operands = fp8_a8_operands<Scale>(weight, workspace, total_tokens);
+    Fp8GdnWindowOutput<kValueRows, 8, Publish> output{make_gdn_conv_output<Geometry, 8, true>(
+        conv_weight, conv_states, valid_columns, query, key, value, z, publish)};
+    launch_fp8_a8_mma<Fp8ScheduleInstance<Fp8A8T64R64K128, kInputRows>>(
+        operands, output, Fp8GdnWindowA8Epilogue<8>{}, stream);
+}
+
+void snapshot_fused_a8(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
+                       const ConstStateFieldView& conv_states, const Tensor& valid_columns,
+                       const gdn_input::HistoryDestination& destination, Tensor& query, Tensor& key,
+                       Tensor& value, Tensor& z, Fp8A8Workspace workspace, cudaStream_t stream) {
+    using Geometry = GdnConvGeometry<kValueRows>;
+    launch_w8_fused_a8(x, weight, conv_weight, conv_states, valid_columns, query, key, value, z,
+                       make_snapshot_history_publish(destination, Geometry::channels), workspace,
+                       stream);
+}
+
+void record_fused_a8(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
+                     const ConstStateFieldView& conv_states, const Tensor& valid_columns,
+                     Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value, Tensor& z,
+                     Fp8A8Workspace workspace, cudaStream_t stream) {
+    using Geometry = GdnConvGeometry<kValueRows>;
+    launch_w8_fused_a8(
+        x, weight, conv_weight, conv_states, valid_columns, query, key, value, z,
+        RecordColumnPublish{static_cast<__nv_bfloat16*>(conv_record.data), Geometry::channels, 8},
+        workspace, stream);
+}
+
 } // namespace
 
 const Fp8GdnInputProfile kFp8GdnInputFp32K2048{
-    QType::FP8_E4M3FN_ROW_FP32, kParentRows,    kInputRows, launch_a16,
-    launch_a8,                  partial_capacity_bytes,     snapshot_fused,
-    record_fused};
+    QType::FP8_E4M3FN_ROW_FP32, kParentRows,   kInputRows,
+    launch_a16,                 launch_a8,     partial_capacity_bytes,
+    snapshot_fused,             record_fused,  snapshot_fused_a8,
+    record_fused_a8};
 
 } // namespace ninfer::ops::detail

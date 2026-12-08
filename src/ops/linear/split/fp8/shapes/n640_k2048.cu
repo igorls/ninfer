@@ -59,11 +59,7 @@ void launch_a16(const Tensor& x, const Weight& weight, std::span<const Tensor> o
         return;
     }
     if (tokens <= 8) return a16_sliced<Fp8SlicedInstance<8, 4, 2>>(x, weight, out, stream);
-    if (tokens <= 16) return a16_sliced<Fp8SlicedInstance<16, 4, 2>>(x, weight, out, stream);
-    if (tokens <= 32) return a16_sliced<Fp8SlicedInstance<32, 4, 2>>(x, weight, out, stream);
-    if (tokens <= 48) return a16_sliced<Fp8SlicedInstance<48, 4, 2>>(x, weight, out, stream);
-    if (tokens <= 64)
-        return a16_mma<Fp8A16MmaSchedule<32, 64, 128, 32, 16, 2, 2>>(x, weight, out, stream);
+    if (tokens <= 64) return a16_sliced<Fp8SlicedInstance<16, 4, 2>>(x, weight, out, stream);
     if (tokens <= 96)
         return a16_mma<Fp8A16MmaSchedule<64, 96, 128, 64, 16, 1, 2>>(x, weight, out, stream);
     a16_mma<Fp8A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>>(x, weight, out, stream);
@@ -74,22 +70,21 @@ void launch_a8(const Tensor& x, const Weight& weight, std::span<const Tensor> ou
     launch_fp8_a8_quantize(x, weight, workspace, stream);
     const Fp8SplitOutput output = index_output(out);
     const auto operands         = fp8_a8_operands<Scale>(weight, workspace, x.ne[1]);
-    if (x.ne[1] <= 32) return a8_mma<Fp8A8T32R32K128>(operands, output, workspace, stream);
-    if (x.ne[1] <= 64) return a8_mma<Fp8A8T64R128K256>(operands, output, workspace, stream);
-    if (x.ne[1] <= 128) return a8_mma<Tma64x128>(operands, output, workspace, stream);
+    if (x.ne[1] <= 128) return a8_mma<Fp8A8T32R32K128>(operands, output, workspace, stream);
+    if (x.ne[1] <= 256) return a8_mma<Tma64x128>(operands, output, workspace, stream);
     a8_mma<MidBulk>(operands, output, workspace, stream);
 }
 
 std::size_t capacity(LinearPolicy policy, std::int32_t first, std::int32_t last) {
     if (first <= 0 || last < first || !valid_linear_policy(policy))
         throw std::invalid_argument("linear_split: invalid FP32-scale capacity query");
-    return allows_a8(policy) && last > 48 ? fp8_a8_workspace_capacity_bytes(last, kInputRows, 0)
+    return allows_a8(policy) && last > 64 ? fp8_a8_workspace_capacity_bytes(last, kInputRows, 0)
                                           : 0;
 }
 
 void launch(const Tensor& x, Weights weights, std::span<const Tensor> outputs,
             MemoryArena* workspace, cudaStream_t stream) {
-    if (!allows_a8(weights.policy) || x.ne[1] <= 48)
+    if (!allows_a8(weights.policy) || x.ne[1] <= 64)
         return launch_a16(x, weights.first, outputs, stream);
     if (!workspace) throw std::logic_error("linear_split: missing FP32-scale A8 scratch");
     auto scope   = workspace->scope();

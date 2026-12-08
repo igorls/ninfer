@@ -447,6 +447,10 @@ struct ExecutionOptions {
     // start from a published prefix but captures no checkpoint and publishes no continuation,
     // so it cannot displace another conversation's cached state. For one-shot requests.
     bool allow_prefix_publication = true;
+    // Opt-in multi-sequence packed prefill coalescing for batch scoring/classification workloads
+    // (System One, /v1/rerank, /v1/score). Kept false by default so Chat/Anthropic/Responses
+    // prefills remain width-independent of concurrent arrivals.
+    bool allow_packed_prefill     = false;
     ThinkingControlOptions thinking;
 };
 

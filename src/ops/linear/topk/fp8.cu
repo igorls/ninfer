@@ -328,14 +328,15 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_groupe
 }
 
 using Launch = void (*)(const Tensor&, const Weight&, std::int32_t, const LinearTopKWorkspace&,
-                        cudaStream_t);
+                        std::int32_t, cudaStream_t);
 
 template <int Hidden, int KWarps, int Capacity>
 void launch_tile(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
-                 const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+                 const LinearTopKWorkspace& workspace, std::int32_t launch_groups,
+                 cudaStream_t stream) {
     using Schedule = Fp8A16SlicedKMmaSchedule<KWarps, Capacity, 2>;
     fp8_grouped_ksplit_topk_kernel<Capacity, Schedule, Hidden>
-        <<<workspace.producer_groups, Schedule::kThreads, 0, stream>>>(
+        <<<launch_groups, Schedule::kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(hidden.data),
             static_cast<const std::uint8_t*>(head.qdata),
             static_cast<const __nv_bfloat16*>(head.scales), valid_rows,
@@ -356,12 +357,14 @@ constexpr auto kLaunchers2048 =
 } // namespace
 
 void linear_topk_fp8_launch(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
-                            const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+                            const LinearTopKWorkspace& workspace, cudaStream_t stream,
+                            std::int32_t grid_groups) {
+    const std::int32_t launch_groups = grid_groups > 0 ? grid_groups : workspace.producer_groups;
     if (workspace.tile_columns == 0) {
         if (hidden.ne[1] == 1) {
             if (head.k == kLinearTopKHidden2048) {
                 fp8_gemv_topk_kernel<kLinearTopKHidden2048>
-                    <<<workspace.producer_groups, 128, 0, stream>>>(
+                    <<<launch_groups, 128, 0, stream>>>(
                         static_cast<const __nv_bfloat16*>(hidden.data),
                         static_cast<const std::uint8_t*>(head.qdata),
                         static_cast<const __nv_bfloat16*>(head.scales), valid_rows,
@@ -372,7 +375,7 @@ void linear_topk_fp8_launch(const Tensor& hidden, const Weight& head, std::int32
             }
             if (head.k == kLinearTopKHidden) {
                 fp8_gemv_topk_kernel<kLinearTopKHidden>
-                    <<<workspace.producer_groups, 128, 0, stream>>>(
+                    <<<launch_groups, 128, 0, stream>>>(
                         static_cast<const __nv_bfloat16*>(hidden.data),
                         static_cast<const std::uint8_t*>(head.qdata),
                         static_cast<const __nv_bfloat16*>(head.scales), valid_rows,
@@ -384,16 +387,16 @@ void linear_topk_fp8_launch(const Tensor& hidden, const Weight& head, std::int32
         }
         const int bucket = (hidden.ne[1] - 1) / 8;
         if (head.k == kLinearTopKHidden2048) {
-            kLaunchers2048[bucket](hidden, head, valid_rows, workspace, stream);
+            kLaunchers2048[bucket](hidden, head, valid_rows, workspace, launch_groups, stream);
             return;
         }
         if (head.k == kLinearTopKHidden) {
-            kLaunchers5120[bucket](hidden, head, valid_rows, workspace, stream);
+            kLaunchers5120[bucket](hidden, head, valid_rows, workspace, launch_groups, stream);
             return;
         }
         throw std::invalid_argument("linear_topk FP8: unsupported hidden dimension");
     } else {
-        linear_topk_fp8_m64_launch(hidden, head, valid_rows, workspace, stream);
+        linear_topk_fp8_m64_launch(hidden, head, valid_rows, workspace, stream, launch_groups);
     }
 }
 } // namespace ninfer::ops::detail

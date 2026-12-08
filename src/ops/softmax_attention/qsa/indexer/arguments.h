@@ -6,9 +6,10 @@
 
 namespace ninfer::ops::detail::qsa {
 
-inline constexpr int kIndexerMaxWindowQueries = 128;
-inline constexpr int kIndexerSelected         = 512;
-inline constexpr int kIndexerKeyTile          = 64;
+inline constexpr int kIndexerMaxWindowQueries     = 128;
+inline constexpr int kIndexerLargeL2WindowQueries = 256;
+inline constexpr int kIndexerSelected             = 512;
+inline constexpr int kIndexerKeyTile              = 64;
 
 struct IndexerArguments {
     static constexpr bool ragged = false;

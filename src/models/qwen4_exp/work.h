@@ -88,6 +88,10 @@ struct ForwardWork {
     std::optional<qwen::VisionWork> visual;
     PhysicalBatchShape shape;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    // False when no row in this forward can later read the speculative context ring (e.g.
+    // read-only max_tokens=1 branches or non-tail prefill chunks overwritten before any
+    // checkpoint or decode).
+    bool need_speculative_context = true;
 };
 
 struct MtpWork {
@@ -98,6 +102,9 @@ struct MtpWork {
     std::vector<std::vector<TokenId>> shortlist_tails;
     // Lane-major verified candidates. Empty selects the neural proposer.
     std::vector<TokenId> lookup_drafts;
+    // DFlash2 lookup-first bypass: when true, skip the 5-layer neural drafter inside the graph
+    // and publish lookup_drafts directly while keeping target feature capture & KV context hot.
+    bool bypass_neural_proposal = false;
 };
 
 struct ResidencyBinding {

@@ -118,7 +118,8 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         df.extents        = rows();
         df.lookup_lengths = rows();
         df.lookup_ids     = tensor(DType::I32, {std::max(1, width - 1), batch}, "DFlash2 lookup IDs");
-        last_ingress      = df.lookup_ids;
+        df.skip_proposal  = tensor(DType::I32, {1}, "DFlash2 lookup bypass flag");
+        last_ingress      = df.skip_proposal;
     }
     out.ingress = {
         out.anchors.region.offset,
@@ -389,6 +390,7 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
         out.dflash2->lookup_lengths = row();
         out.dflash2->lookup_ids =
             plane(DType::I32, {std::max(1, dimension(width) - 1), n});
+        out.dflash2->skip_proposal = plane(DType::I32, {1});
     }
     out.ingress = {backing.ingress.offset, layout.end() - backing.ingress.offset, 256};
     out.commit_destination_offsets = plane(DType::I64, {n});

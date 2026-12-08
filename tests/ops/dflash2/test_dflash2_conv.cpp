@@ -454,6 +454,12 @@ int main() {
         }
     }
 
+    // Adaptive W=4 and 256-CTA Cluster=2 conv_finish + split-warp SwiGLU (M=32/64) FP64 oracle tests
+    failures += test_linear_conv_finish_add(2048, 2048, 8, 1, QType::FP8_E4M3FN_ROW_BF16, false);
+    failures += test_linear_conv_finish_add(2048, 2048, 8, 8, QType::FP8_E4M3FN_ROW_BF16, true);
+    failures += test_linear_conv_finish_add(2048, 2048, 4, 8, QType::FP8_E4M3FN_ROW_BF16, true);
+    failures += test_linear_conv_finish_add(2048, 2048, 4, 3, QType::Q8_G32_FP16, false);
+
     if (failures == 0) std::cout << "PASS: ninfer_dflash2_conv_test\n";
     return failures == 0 ? 0 : 1;
 }

@@ -10,6 +10,30 @@ void RankProgramImpl::enqueue_round_readout() {
     auto& f = *compute;
     if (!resources.readout) return;
     const auto& buffers = resources.plan.persistent.buffers;
+    if (f.packed) {
+        const auto sampled_count = static_cast<int>(f.packed->sampled_members.size());
+        if (sampled_count == 0) return;
+        auto logits = packed_tensor(
+            *buffers.logits,
+            {dimension(parameters.profile->config.text.vocabulary), sampled_count});
+        auto tokens = packed_tensor(*buffers.sampled_ids, {sampled_count});
+        for (int slot = 0; slot < sampled_count; ++slot) {
+            const int member = static_cast<int>(f.packed->sampled_members[slot]);
+            const auto& row  = f.rows[member];
+            if (!row.logprobs.enabled) continue;
+            auto columns = logits.slice(1, slot, 1).view({logits.ne[0], 1});
+            auto sampled = tokens.slice(0, slot, 1).view({1});
+            std::optional<Tensor> allowed;
+            if (row.constrained) {
+                auto masks = device_tensor(*buffers.grammar_masks);
+                allowed    = masks.slice(2, slot, 1).slice(1, 0, 1).view({masks.ne[0], 1});
+            }
+            resources.readout->enqueue_round(member, columns, sampled,
+                                             allowed ? &*allowed : nullptr,
+                                             parameters.profile->public_tokens, row.logprobs, cuda);
+        }
+        return;
+    }
     const auto width = static_cast<int>(f.verify ? f.verify->width : 1);
     const auto batch = static_cast<int>(f.rows.size());
     auto logits = packed_tensor(*buffers.logits,
@@ -135,11 +159,22 @@ void RankProgramImpl::collect_trace() {
         }
         columns.clear();
     }
-    for (std::size_t b = 0; b < f.rows.size(); ++b) {
-        const auto count = f.verify ? f.verify->extents[b] + 1 : f.tokens;
-        for (std::uint32_t j = 0; j < count; ++j)
-            columns.push_back({f.rows[b].member.residency.lane.value,
-                f.rows[b].main_frontier + j, static_cast<std::uint32_t>(b * f.tokens + j)});
+    if (f.packed) {
+        std::uint32_t column = 0;
+        for (std::size_t b = 0; b < f.rows.size(); ++b) {
+            const auto count = static_cast<std::uint32_t>(f.rows[b].ids.size());
+            for (std::uint32_t j = 0; j < count; ++j)
+                columns.push_back({f.rows[b].member.residency.lane.value,
+                                   f.rows[b].main_frontier + j, column++});
+        }
+    } else {
+        for (std::size_t b = 0; b < f.rows.size(); ++b) {
+            const auto count = f.verify ? f.verify->extents[b] + 1 : f.tokens;
+            for (std::uint32_t j = 0; j < count; ++j)
+                columns.push_back({f.rows[b].member.residency.lane.value,
+                                   f.rows[b].main_frontier + j,
+                                   static_cast<std::uint32_t>(b * f.tokens + j)});
+        }
     }
     route_trace->record_text(f.verify ? ExpertRouteKind::MtpVerify :
         f.sequence ? ExpertRouteKind::Prefill : ExpertRouteKind::Decode, columns);

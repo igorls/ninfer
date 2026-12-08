@@ -1,5 +1,6 @@
 #include "models/qwen4_exp/program/internal.h"
 
+#include "core/decode_graph.h"
 #include "core/nvtx.h"
 #include "ninfer/ops/indexing.h"
 #include "ninfer/ops/sequence.h"
@@ -76,7 +77,23 @@ ProposalCapture bind_proposal(RankProgramImpl& p, ops::ContextBucketRange bucket
         capture.before_readback = [&p] { p.gpu_timer.end_draft(true); };
         auto& binding           = capture.steps.emplace_back();
         binding.forward.body    = [&p, batch, width](const ReadoutRecorder&) {
-            p.dflash2_propose(batch, width, ops::ContextBucket::K2);
+            if (p.shape.lookup_min_match) {
+                const auto stream          = p.cuda.stream();
+                const auto run_drafter     = create_graph_conditional_handle(stream, 1);
+                const auto run_lookup_only = create_graph_conditional_handle(stream, 0);
+                const auto& df             = *p.resources.buffers().dflash2;
+                launch_prepare_dflash2_proposal_branch(
+                    static_cast<const std::int32_t*>(p.device_tensor(df.skip_proposal).data),
+                    run_drafter, run_lookup_only, p.cuda);
+                append_graph_conditional_if(stream, run_drafter, [&p, batch, width] {
+                    p.dflash2_propose(batch, width, ops::ContextBucket::K2);
+                });
+                append_graph_conditional_if(stream, run_lookup_only, [&p, batch, width] {
+                    p.dflash2_lookup_bypass(batch, width);
+                });
+            } else {
+                p.dflash2_propose(batch, width, ops::ContextBucket::K2);
+            }
         };
         capture.verify_ids = [&p, batch, width] { prepare_verify_ids(p, batch, width); };
         return capture;
@@ -408,6 +425,7 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
         install_decode(main.batch);
         if (!host_ple) gpu_timer.begin_draft();
         if (speculative == SpeculativeBackend::DFlash2) {
+            if (shape.lookup_min_match) dflash2_lookup_bypass(main.batch, main.tokens);
             dflash2_propose(main.batch, main.tokens, ops::ContextBucket::K2);
         } else {
             for (std::uint32_t step = 0; step < route.mtp_steps; ++step)

@@ -74,6 +74,11 @@ void launch_snapshot(const Tensor& x, const WeightOperands& weights, const Tenso
         find_fp8_gdn_input_profile(w.qtype, w.n, w.k)->snapshot_fused(
             x, w, conv, state, valid, destination, out.query, out.key, out.value, out.z, stream);
         return;
+    case ConvKernel::Fp8FusedA8:
+        find_fp8_gdn_input_profile(w.qtype, w.n, w.k)->snapshot_fused_a8(
+            x, w, conv, state, valid, destination, out.query, out.key, out.value, out.z,
+            scratch.fp8, stream);
+        return;
     case ConvKernel::Nvfp4Decode:
         launch_nvfp4_gdn_snapshot_decode(x, w, conv, state, valid, destination, out.query, out.key,
                                          out.value, out.z, stream);
@@ -130,6 +135,11 @@ void launch_record(const Tensor& x, const WeightOperands& weights, const Tensor&
     case ConvKernel::Fp8Fused:
         find_fp8_gdn_input_profile(w.qtype, w.n, w.k)->record_fused(
             x, w, conv, state, valid, record, out.query, out.key, out.value, out.z, stream);
+        return;
+    case ConvKernel::Fp8FusedA8:
+        find_fp8_gdn_input_profile(w.qtype, w.n, w.k)->record_fused_a8(
+            x, w, conv, state, valid, record, out.query, out.key, out.value, out.z, scratch.fp8,
+            stream);
         return;
     case ConvKernel::Nvfp4Window:
         launch_nvfp4_gdn_record_small_t(x, w, conv, state, valid, record, out.query, out.key,

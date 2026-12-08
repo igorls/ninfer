@@ -196,6 +196,7 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings& inpu
                 out.u32(v.shape.attention_rows);
                 out.u8(static_cast<std::uint8_t>(v.kind));
                 out.u8(static_cast<std::uint8_t>(v.sample));
+                out.boolean(v.need_speculative_context);
                 rows(out, v.rows, rank);
                 out.boolean(static_cast<bool>(v.speculative));
                 if (v.speculative) decode_route(out, *v.speculative);
@@ -220,6 +221,7 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings& inpu
                 out.u64(v.shortlist_tails.size());
                 for (const auto& tail : v.shortlist_tails) integers(out, tail);
                 integers(out, v.lookup_drafts);
+                out.boolean(v.bypass_neural_proposal);
                 decode_route(out, *v.speculative);
             } else if constexpr (std::is_same_v<T, ContextWork>) {
                 out.u8(3);
@@ -251,9 +253,10 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
     case 1: {
         ForwardWork v;
         v.shape  = {in.u32(), in.u32()};
-        v.kind   = static_cast<ForwardKind>(in.u8());
-        v.sample = static_cast<SampleKind>(in.u8());
-        v.rows   = rows(in, rank);
+        v.kind                     = static_cast<ForwardKind>(in.u8());
+        v.sample                   = static_cast<SampleKind>(in.u8());
+        v.need_speculative_context = in.boolean();
+        v.rows                     = rows(in, rank);
         if (in.boolean()) v.speculative = decode_route(in, v.shape, v.rows.size());
         if (in.boolean()) {
             const auto id = in.u64();
@@ -274,7 +277,8 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
         MtpWork v{rows(in, rank), integers<std::uint32_t>(in), shape};
         v.shortlist_tails.resize(in.count(8));
         for (auto& tail : v.shortlist_tails) tail = integers<TokenId>(in);
-        v.lookup_drafts = integers<TokenId>(in);
+        v.lookup_drafts          = integers<TokenId>(in);
+        v.bypass_neural_proposal = in.boolean();
         std::uint64_t positions = v.rows.size();
         for (auto n : v.draft_extents) positions += n;
         v.speculative  = decode_route(in, shape, positions);

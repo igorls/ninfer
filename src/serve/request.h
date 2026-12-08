@@ -191,6 +191,8 @@ struct GenerationRequest {
     // Read published prefixes but publish nothing: for one-shot requests that must not displace
     // other conversations' cached state.
     bool prompt_cache_read_only = false;
+    // Opt-in multi-sequence packed prefill coalescing (System One, /v1/rerank, token /v1/score).
+    bool allow_packed_prefill   = false;
     bool logprobs               = false;
     int top_logprobs            = 0;
     std::vector<LogprobCandidate> logprob_candidates;

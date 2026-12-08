@@ -9,7 +9,9 @@
 #include "ops/common/host/operands.h"
 #include "ops/common/numeric/convert.cuh"
 #include "ops/dflash2/common/weight_mma.cuh"
+#include "ops/rope/kernels/phase.cuh"
 
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -27,12 +29,22 @@ namespace {
 
 using namespace ninfer::ops::common;
 using detail::MatrixWeightView;
-using detail::WarpMma32;
+using detail::WarpMmaDirect;
 using detail::WeightKind;
 
-constexpr int kWarps      = 4;
-constexpr int kTileTokens = 8; // Matches m16n8k16 N=8!
+constexpr int kWarps      = 8; // 8 warps x 16 rows = 128 dims in 1 single pass
 constexpr int kMaxHeadDim = 128;
+
+inline ops::detail::RopeD128Frequencies make_rope_frequencies(float theta, int head_dim) {
+    if (head_dim == 128) return ops::detail::rope_d128_frequencies(theta);
+    ops::detail::RopeD128Frequencies result{};
+    const int half = head_dim >> 1;
+    for (int i = 0; i < half; ++i) {
+        result.value[i] = std::pow(static_cast<double>(theta), -2.0 * static_cast<double>(i) /
+                                                                   static_cast<double>(head_dim));
+    }
+    return result;
+}
 
 struct LayerDeviceDesc {
     const void* k_qdata;
@@ -54,194 +66,321 @@ struct ContextDescArray {
 };
 
 // ============================================================================
-// Fused 5-layer Context KV Materializer (Blackwell m16n8k16 MMA + exact RMSNorm + 1D RoPE)
+// High-occupancy 160-CTA Batched Split-K Context KV Materializer
+// (Blackwell DSMEM Cluster Reduce + zero-barrier WarpMmaDirect::step64 + FP32 phase.cuh RoPE)
 //
 // Grid:
-//   - Batched mode (Ragged=false): (kContextLayers * kv_heads, tiles_per_row, batch)
-//   - Ragged  mode (Ragged=true) : (kContextLayers * kv_heads, num_token_tiles, 1)
-// Block: 4 warps = 128 threads, processes up to 8 tokens together per CTA so W_k and W_v
-// are loaded ONCE per 8 tokens!
+//   - grid.x = kContextLayers * kv_heads * 2 (K and V split) * Cluster
+//              (5L x 2kv x 2 x Cluster=8 = 160 CTAs -> 85% PRO 6000 / 94% RTX 5090 in 1 wave!)
+//   - grid.y = num_chunks (1 chunk of <=64 compacted live tokens covers B=1..8, W<=8 in 1 pass,
+//              reading the 5.24 MB K/V weights ONCE across all batch rows instead of 8x!)
+//   - grid.z = 1
+// Block: 8 warps = 256 threads (covers full head_dim=128 in 1 pass, 0 global workspace!).
 // ============================================================================
-template <WeightKind Kind, bool Ragged>
-__global__ __launch_bounds__(kWarps * 32) void context_kv_materialize_kernel(
+template <WeightKind Kind, int MaxColTiles, int Cluster>
+__global__ __launch_bounds__(kWarps * 32) void context_kv_materialize_cluster_kernel(
     const __nv_bfloat16* __restrict__ context, const std::int32_t* __restrict__ positions,
-    const std::int32_t* __restrict__ counts_or_tok2seq, ContextDescArray desc, int hidden,
-    int head_dim, int kv_heads, int width_or_total, std::uint32_t capacity,
-    std::uint32_t padded_capacity, float eps, float theta) {
-    __shared__ __align__(16) __nv_bfloat16 smem_x[kTileTokens][32];
-    __shared__ __align__(16) float smem_k_raw[kTileTokens][kMaxHeadDim];
-    __shared__ __align__(16) float smem_v_raw[kTileTokens][kMaxHeadDim];
-    __shared__ int smem_pos[kTileTokens];
-    __shared__ int smem_seq[kTileTokens];
-    __shared__ int smem_live_count;
+    const std::int32_t* __restrict__ counts_or_tok2seq, ContextDescArray desc,
+    ops::detail::RopeD128Frequencies freqs, int hidden, int head_dim, int kv_heads,
+    int width_or_total, int batch_or_one, int max_count, std::uint32_t capacity,
+    std::uint32_t padded_capacity, float eps, bool ragged) {
+    constexpr int kChunkCols = MaxColTiles * 8;
 
-    const int tid      = threadIdx.x;
-    const int warp     = tid >> 5;
-    const int lane     = tid & 31;
-    const int gid      = lane >> 2; // 0..7
-    const int t        = lane & 3;  // 0..3
-    const int layer_kv = blockIdx.x;
-    const int layer_id = layer_kv / kv_heads;
-    const int kv_h     = layer_kv % kv_heads;
-    const int tile_idx = blockIdx.y;
-    const int b        = blockIdx.z;
+    __shared__ __align__(16) float smem_partial[kChunkCols][kMaxHeadDim];
+    __shared__ __align__(16) float smem_k_tmp[2][kMaxHeadDim];
+    __shared__ float smem_half_sums[2][4];
+    __shared__ int smem_col[kChunkCols];
+    __shared__ int smem_pos[kChunkCols];
+    __shared__ int smem_seq[kChunkCols];
+    __shared__ int smem_live;
 
-    pdl::wait_for_dependencies();
+    const int tid        = threadIdx.x;
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    const int gid        = lane >> 2; // 0..7
+    const int t          = lane & 3;  // 0..3
+    const int matrix_idx = static_cast<int>(blockIdx.x) / Cluster;
+    const int is_v       = matrix_idx & 1;
+    const int layer_kv   = matrix_idx >> 1;
+    const int layer_id   = layer_kv / kv_heads;
+    const int kv_h       = layer_kv % kv_heads;
+    const int chunk_idx  = static_cast<int>(blockIdx.y);
 
-    // Determine active tokens in this 8-token tile.
-    int base_tok = 0;
-    if constexpr (!Ragged) {
-        const int count = counts_or_tok2seq[b];
-        const int col0  = tile_idx * kTileTokens;
-        if (tid == 0) {
-            smem_live_count = max(0, min(kTileTokens, count - col0));
-        }
-        base_tok = b * width_or_total + col0;
+    int rank = 0;
+    if constexpr (Cluster > 1) {
+        rank = static_cast<int>(cooperative_groups::this_cluster().block_rank());
     } else {
-        const int tok0 = tile_idx * kTileTokens;
+        pdl::wait_for_dependencies();
+    }
+
+    // Compact live columns for this chunk across all batch rows (batched) or slice [tok0..tok1)
+    // (ragged). Uniform across every CTA in the cluster so all cluster ranks take identical paths.
+    if (!ragged) {
         if (tid == 0) {
-            smem_live_count = max(0, min(kTileTokens, width_or_total - tok0));
+            const int start_idx = chunk_idx * kChunkCols;
+            int seen            = 0;
+            int collected       = 0;
+            for (int b = 0; b < batch_or_one; ++b) {
+                int cnt = counts_or_tok2seq[b];
+                if (cnt < 0) cnt = 0;
+                if (cnt > max_count) cnt = max_count;
+                const int b_end = seen + cnt;
+                if (b_end > start_idx && collected < kChunkCols) {
+                    const int c_begin = max(0, start_idx - seen);
+                    const int c_end   = min(cnt, start_idx + kChunkCols - seen);
+                    for (int c = c_begin; c < c_end; ++c) {
+                        const int col       = b * width_or_total + c;
+                        smem_col[collected] = col;
+                        smem_pos[collected] = positions[col];
+                        smem_seq[collected] = b;
+                        ++collected;
+                    }
+                }
+                seen = b_end;
+            }
+            smem_live = collected;
         }
-        base_tok = tok0;
+    } else {
+        const int tok0 = chunk_idx * kChunkCols;
+        const int live = max(0, min(kChunkCols, width_or_total - tok0));
+        if (tid == 0) smem_live = live;
+        if (tid < live) {
+            const int col = tok0 + tid;
+            smem_col[tid] = col;
+            smem_pos[tid] = positions[col];
+            smem_seq[tid] = counts_or_tok2seq[col];
+        }
     }
     __syncthreads();
 
-    const int live = smem_live_count;
+    const int live = smem_live;
     if (live <= 0) {
         if (tid == 0) pdl::trigger_dependents();
         return;
     }
 
-    if (tid < live) {
-        smem_pos[tid] = positions[base_tok + tid];
-        smem_seq[tid] = Ragged ? counts_or_tok2seq[base_tok + tid] : b;
-    }
-    __syncthreads();
-
     const LayerDeviceDesc& L = desc.layers[layer_id];
     const int total_kv_rows  = kv_heads * head_dim;
     const int head_row_base  = kv_h * head_dim;
+    const void* w_qdata      = is_v ? L.v_qdata : L.k_qdata;
+    const void* w_scales     = is_v ? L.v_scales : L.k_scales;
 
-    // 2 row-passes of 64 rows each cover head_dim = 128 (1 pass if head_dim == 64).
-    const int row_passes = (head_dim + 63) / 64;
-    for (int pass = 0; pass < row_passes; ++pass) {
-        const int local_row_base = pass * 64 + warp * 16;
-        const int abs_row_base   = head_row_base + local_row_base;
-        const bool active_warp   = local_row_base < head_dim;
+    // Stage 1: Split-K projection via zero-barrier 128-bit WarpMmaDirect::step64_indexed.
+    const int local_row_base = warp * 16;
+    const int abs_row_base   = head_row_base + local_row_base;
+    const bool active_warp   = local_row_base < head_dim;
 
-        WarpMma32<Kind, 1> k_mma;
-        WarpMma32<Kind, 1> v_mma;
-        k_mma.zero();
-        v_mma.zero();
+    const int k_per_rank = hidden / Cluster;
+    const int k_begin    = rank * k_per_rank;
+    const int k_end      = k_begin + k_per_rank;
 
-        for (int k_base = 0; k_base < hidden; k_base += 32) {
-            constexpr int kVecsTotal = kTileTokens * 4;
-            for (int idx = tid; idx < kVecsTotal; idx += kWarps * 32) {
-                const int lc = idx >> 2;
-                const int lk = (idx & 3) << 3;
-                uint4 val    = make_uint4(0, 0, 0, 0);
-                if (lc < live) {
-                    val = *reinterpret_cast<const uint4*>(
-                        context + std::int64_t(base_tok + lc) * hidden + k_base + lk);
-                }
-                *reinterpret_cast<uint4*>(&smem_x[lc][lk]) = val;
-            }
-            __syncthreads();
-
-            if (active_warp) {
-                k_mma.step(L.k_qdata, L.k_scales, abs_row_base, total_kv_rows, k_base, hidden,
-                           smem_x);
-                v_mma.step(L.v_qdata, L.v_scales, abs_row_base, total_kv_rows, k_base, hidden,
-                           smem_x);
-            }
-            __syncthreads();
+    if (active_warp) {
+        WarpMmaDirect<Kind, MaxColTiles> mma;
+        mma.zero();
+        int k = k_begin;
+        for (; k + 64 <= k_end; k += 64) {
+            mma.step64_indexed(w_qdata, w_scales, abs_row_base, total_kv_rows, k, hidden, context,
+                               smem_col, live);
+        }
+        if (k + 32 <= k_end) {
+            mma.step32_indexed(w_qdata, w_scales, abs_row_base, total_kv_rows, k, hidden, context,
+                               smem_col, live);
         }
 
-        if (active_warp) {
-            k_mma.apply_row_scales(L.k_scales, abs_row_base, total_kv_rows);
-            v_mma.apply_row_scales(L.v_scales, abs_row_base, total_kv_rows);
-
-            const int d0 = local_row_base + gid;
-            const int d1 = d0 + 8;
-            const int c0 = 2 * t;
+        const int d0 = local_row_base + gid;
+        const int d1 = d0 + 8;
+#pragma unroll
+        for (int ct = 0; ct < MaxColTiles; ++ct) {
+            if (ct * 8 >= live) break;
+            const int c0 = ct * 8 + 2 * t;
             const int c1 = c0 + 1;
             if (d0 < head_dim) {
-                if (c0 < live) {
-                    smem_k_raw[c0][d0] = k_mma.acc[0][0];
-                    smem_v_raw[c0][d0] = v_mma.acc[0][0];
-                }
-                if (c1 < live) {
-                    smem_k_raw[c1][d0] = k_mma.acc[0][1];
-                    smem_v_raw[c1][d0] = v_mma.acc[0][1];
-                }
+                if (c0 < live) smem_partial[c0][d0] = mma.acc[ct][0];
+                if (c1 < live) smem_partial[c1][d0] = mma.acc[ct][1];
             }
             if (d1 < head_dim) {
-                if (c0 < live) {
-                    smem_k_raw[c0][d1] = k_mma.acc[0][2];
-                    smem_v_raw[c0][d1] = v_mma.acc[0][2];
-                }
-                if (c1 < live) {
-                    smem_k_raw[c1][d1] = k_mma.acc[0][3];
-                    smem_v_raw[c1][d1] = v_mma.acc[0][3];
-                }
+                if (c0 < live) smem_partial[c0][d1] = mma.acc[ct][2];
+                if (c1 < live) smem_partial[c1][d1] = mma.acc[ct][3];
             }
         }
-        __syncthreads();
+    }
+    __syncthreads();
+    if constexpr (Cluster > 1) {
+        cooperative_groups::this_cluster().sync();
     }
 
-    // Apply exact per-head plain RMSNorm + split-half 1D RoPE to K, and BF16->FP16 to V.
-    const int half_dim = head_dim >> 1;
-    __shared__ float smem_sums[kWarps];
-    __shared__ float smem_inv_rms;
+    // Stage 2: Distributed Cluster Reduce + Row Scale + (RMSNorm + phase.cuh RoPE for K | BF16->FP16 for V).
+    // Two 128-thread half-blocks per CTA x Cluster ranks process 2*Cluster tokens in parallel per step!
+    const int sub        = tid >> 7;        // 0 or 1
+    const int d          = tid & 127;       // 0..127
+    const int local_warp = (tid >> 5) & 3;  // 0..3 within half-block
+    const int half_dim   = head_dim >> 1;
 
-    for (int c = 0; c < live; ++c) {
-        const float kv = tid < head_dim ? smem_k_raw[c][tid] : 0.0f;
-        const float sq = block_reduce_sum<kWarps * 32>(kv * kv, smem_sums);
-        if (tid == 0) smem_inv_rms = rsqrtf(sq / float(head_dim) + eps);
-        __syncthreads();
-        const float inv_rms = smem_inv_rms;
-
-        const int pos             = smem_pos[c];
-        const int seq             = smem_seq[c];
-        const std::uint32_t slot  = static_cast<std::uint32_t>(pos) % capacity;
-        const std::int64_t k_off  = L.k_offsets[seq];
-        const std::int64_t v_off  = L.v_offsets[seq];
-        const std::int64_t elem_off =
-            (std::int64_t(kv_h) * padded_capacity + std::int64_t(slot)) * head_dim;
-
-        auto* dst_k = reinterpret_cast<__nv_bfloat16*>(L.k_cache_base + k_off + L.k_field_offset) +
-                      elem_off;
-        auto* dst_v_base = L.v_cache_base + v_off + L.v_field_offset;
-
-        if (tid < half_dim) {
-            const float n0 = smem_k_raw[c][tid] * inv_rms * __bfloat162float(L.k_norm[tid]);
-            const float n1 =
-                smem_k_raw[c][tid + half_dim] * inv_rms * __bfloat162float(L.k_norm[tid + half_dim]);
-            const double freq =
-                pow(static_cast<double>(theta), -2.0 * static_cast<double>(tid) / double(head_dim));
-            const double angle = static_cast<double>(pos) * freq;
-            double s_d = 0.0, c_d = 0.0;
-            sincos(angle, &s_d, &c_d);
-            const float c_ang = static_cast<float>(c_d);
-            const float s_ang = static_cast<float>(s_d);
-            dst_k[tid]            = __float2bfloat16_rn(n0 * c_ang - n1 * s_ang);
-            dst_k[tid + half_dim] = __float2bfloat16_rn(n1 * c_ang + n0 * s_ang);
+    float row_scale = 1.0f;
+    if (d < head_dim) {
+        const int abs_row = head_row_base + d;
+        if constexpr (Kind == WeightKind::Fp8RowBf16) {
+            row_scale =
+                __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(w_scales) + abs_row));
+        } else if constexpr (Kind == WeightKind::Fp8RowFp32) {
+            row_scale = __ldg(static_cast<const float*>(w_scales) + abs_row);
         }
+    }
+    float kn0 = 0.0f, kn1 = 0.0f;
+    if (!is_v && d < half_dim) {
+        kn0 = __bfloat162float(__ldg(L.k_norm + d));
+        kn1 = __bfloat162float(__ldg(L.k_norm + d + half_dim));
+    }
 
-        if (tid < head_dim) {
-            // Semantic BF16 rounding boundary for V before FP16 storage!
-            const __nv_bfloat16 v_bf = __float2bfloat16_rn(smem_v_raw[c][tid]);
-            if (L.v_is_fp16) {
-                reinterpret_cast<__half*>(dst_v_base)[elem_off + tid] =
-                    __float2half_rn(__bfloat162float(v_bf));
-            } else {
-                reinterpret_cast<__nv_bfloat16*>(dst_v_base)[elem_off + tid] = v_bf;
+    const int stride      = 2 * Cluster;
+    const int total_steps = (live + stride - 1) / stride;
+    for (int step = 0; step < total_steps; ++step) {
+        const int c = step * stride + rank * 2 + sub;
+        float val   = 0.0f;
+        if (c < live && d < head_dim) {
+            val = smem_partial[c][d];
+            if constexpr (Cluster > 1) {
+                const auto cluster = cooperative_groups::this_cluster();
+#pragma unroll
+                for (int src = 0; src < Cluster; ++src) {
+                    if (src != rank) {
+                        val += cluster.map_shared_rank(&smem_partial[0][0],
+                                                       src)[c * kMaxHeadDim + d];
+                    }
+                }
+            }
+            if constexpr (Kind == WeightKind::Fp8RowBf16 || Kind == WeightKind::Fp8RowFp32) {
+                val *= row_scale;
             }
         }
-        __syncthreads();
+
+        if (is_v) {
+            if (c < live && d < head_dim) {
+                const int pos            = smem_pos[c];
+                const int seq            = smem_seq[c];
+                const std::uint32_t slot = static_cast<std::uint32_t>(pos) % capacity;
+                const std::int64_t v_off = L.v_offsets[seq];
+                const std::int64_t elem_off =
+                    (std::int64_t(kv_h) * padded_capacity + std::int64_t(slot)) * head_dim;
+                auto* dst_v_base = L.v_cache_base + v_off + L.v_field_offset;
+                // Semantic BF16 rounding boundary for V before FP16 storage.
+                const __nv_bfloat16 v_bf = __float2bfloat16_rn(val);
+                if (L.v_is_fp16) {
+                    reinterpret_cast<__half*>(dst_v_base)[elem_off + d] =
+                        __float2half_rn(__bfloat162float(v_bf));
+                } else {
+                    reinterpret_cast<__nv_bfloat16*>(dst_v_base)[elem_off + d] = v_bf;
+                }
+            }
+        } else {
+            smem_k_tmp[sub][d] = val;
+            const float wsum   = warp_reduce_sum(val * val);
+            if (lane == 0) smem_half_sums[sub][local_warp] = wsum;
+            __syncthreads();
+
+            if (c < live && d < half_dim) {
+                const float sq = smem_half_sums[sub][0] + smem_half_sums[sub][1] +
+                                 smem_half_sums[sub][2] + smem_half_sums[sub][3];
+                const float inv_rms = rsqrtf(sq / float(head_dim) + eps);
+                const float n0      = smem_k_tmp[sub][d] * inv_rms * kn0;
+                const float n1      = smem_k_tmp[sub][d + half_dim] * inv_rms * kn1;
+                const int pos       = smem_pos[c];
+                const int seq       = smem_seq[c];
+                float s_ang = 0.0f, c_ang = 0.0f;
+                ops::detail::rope_d128_sincos(freqs, pos, d, &s_ang, &c_ang);
+                const std::uint32_t slot = static_cast<std::uint32_t>(pos) % capacity;
+                const std::int64_t k_off = L.k_offsets[seq];
+                const std::int64_t elem_off =
+                    (std::int64_t(kv_h) * padded_capacity + std::int64_t(slot)) * head_dim;
+                auto* dst_k =
+                    reinterpret_cast<__nv_bfloat16*>(L.k_cache_base + k_off + L.k_field_offset) +
+                    elem_off;
+                dst_k[d]            = __float2bfloat16_rn(n0 * c_ang - n1 * s_ang);
+                dst_k[d + half_dim] = __float2bfloat16_rn(n1 * c_ang + n0 * s_ang);
+            }
+            if (step + 1 < total_steps) __syncthreads();
+        }
     }
 
+    if constexpr (Cluster > 1) {
+        cooperative_groups::this_cluster().sync();
+    }
     if (tid == 0) pdl::trigger_dependents();
+}
+
+template <WeightKind Kind, int MaxColTiles, int Cluster>
+void launch_context_cluster_kernel(
+    const __nv_bfloat16* context, const std::int32_t* positions,
+    const std::int32_t* counts_or_tok2seq, const ContextDescArray& desc,
+    const ops::detail::RopeD128Frequencies& freqs, int hidden, int head_dim, int kv_heads,
+    int width_or_total, int batch_or_one, int max_count, std::uint32_t capacity,
+    std::uint32_t padded_capacity, float eps, bool ragged, int num_chunks, cudaStream_t stream) {
+    const dim3 grid(static_cast<unsigned>(kContextLayers) * static_cast<unsigned>(kv_heads) * 2u *
+                        static_cast<unsigned>(Cluster),
+                    static_cast<unsigned>(num_chunks), 1u);
+    const dim3 block(kWarps * 32);
+    if constexpr (Cluster == 1) {
+        CUDA_CHECK(pdl::launch_dependent(
+            {grid, block, 0, stream}, &context_kv_materialize_cluster_kernel<Kind, MaxColTiles, 1>,
+            context, positions, counts_or_tok2seq, desc, freqs, hidden, head_dim, kv_heads,
+            width_or_total, batch_or_one, max_count, capacity, padded_capacity, eps, ragged));
+    } else {
+        cudaLaunchAttribute attrs[1]{};
+        attrs[0].id               = cudaLaunchAttributeClusterDimension;
+        attrs[0].val.clusterDim.x = Cluster;
+        attrs[0].val.clusterDim.y = 1;
+        attrs[0].val.clusterDim.z = 1;
+        cudaLaunchConfig_t config{};
+        config.gridDim          = grid;
+        config.blockDim         = block;
+        config.dynamicSmemBytes = 0;
+        config.stream           = stream;
+        config.attrs            = attrs;
+        config.numAttrs         = 1;
+        CUDA_CHECK(cudaLaunchKernelEx(
+            &config, &context_kv_materialize_cluster_kernel<Kind, MaxColTiles, Cluster>, context,
+            positions, counts_or_tok2seq, desc, freqs, hidden, head_dim, kv_heads, width_or_total,
+            batch_or_one, max_count, capacity, padded_capacity, eps, ragged));
+    }
+}
+
+template <WeightKind Kind>
+void dispatch_context_materialize(
+    const __nv_bfloat16* context, const std::int32_t* positions,
+    const std::int32_t* counts_or_tok2seq, const ContextDescArray& desc,
+    const ContextMaterializeProfile& profile, int width_or_total, int batch_or_one, int max_count,
+    int max_total_live, std::uint32_t padded_cap, bool ragged, cudaStream_t stream) {
+    const auto freqs = make_rope_frequencies(profile.theta, profile.head_dim);
+    const auto run   = [&]<int MaxColTiles>() {
+        constexpr int kChunkCols = MaxColTiles * 8;
+        const int num_chunks     = (max_total_live + kChunkCols - 1) / kChunkCols;
+        if (num_chunks == 1 && (profile.hidden_size % 512) == 0) {
+            launch_context_cluster_kernel<Kind, MaxColTiles, 8>(
+                context, positions, counts_or_tok2seq, desc, freqs, profile.hidden_size,
+                profile.head_dim, profile.kv_heads, width_or_total, batch_or_one, max_count,
+                profile.capacity, padded_cap, profile.epsilon, ragged, num_chunks, stream);
+        } else if (num_chunks <= 2 && (profile.hidden_size % 256) == 0) {
+            launch_context_cluster_kernel<Kind, MaxColTiles, 4>(
+                context, positions, counts_or_tok2seq, desc, freqs, profile.hidden_size,
+                profile.head_dim, profile.kv_heads, width_or_total, batch_or_one, max_count,
+                profile.capacity, padded_cap, profile.epsilon, ragged, num_chunks, stream);
+        } else {
+            launch_context_cluster_kernel<Kind, MaxColTiles, 1>(
+                context, positions, counts_or_tok2seq, desc, freqs, profile.hidden_size,
+                profile.head_dim, profile.kv_heads, width_or_total, batch_or_one, max_count,
+                profile.capacity, padded_cap, profile.epsilon, ragged, num_chunks, stream);
+        }
+    };
+
+    if (max_total_live <= 8) {
+        run.template operator()<1>();
+    } else if (max_total_live <= 16) {
+        run.template operator()<2>();
+    } else if (max_total_live <= 32) {
+        run.template operator()<4>();
+    } else {
+        run.template operator()<8>();
+    }
 }
 
 // ============================================================================
@@ -447,18 +586,14 @@ void context_kv_materialize(
 
     if (envelope.max_count == 0) return;
 
-    const int tiles_per_row = (static_cast<int>(envelope.max_count) + kTileTokens - 1) / kTileTokens;
-    const dim3 grid(static_cast<unsigned>(kContextLayers) * profile.kv_heads, tiles_per_row, batch);
-    const dim3 block(kWarps * 32);
-
+    const int max_total_live = batch * static_cast<int>(envelope.max_count);
     detail::dispatch_weight_kind(kind, [&]<WeightKind K>() {
-        CUDA_CHECK(pdl::launch_dependent(
-            {grid, block, 0, execution.stream()}, &context_kv_materialize_kernel<K, false>,
+        dispatch_context_materialize<K>(
             static_cast<const __nv_bfloat16*>(context.data),
             static_cast<const std::int32_t*>(positions.data),
-            static_cast<const std::int32_t*>(counts.data), desc, profile.hidden_size,
-            profile.head_dim, profile.kv_heads, width, profile.capacity, padded_cap,
-            profile.epsilon, profile.theta));
+            static_cast<const std::int32_t*>(counts.data), desc, profile, width, batch,
+            static_cast<int>(envelope.max_count), max_total_live, padded_cap, false,
+            execution.stream());
     });
 }
 
@@ -482,18 +617,12 @@ void context_kv_materialize(
     std::uint32_t padded_cap = 0;
     const auto desc = validate_and_pack_layers(layers, profile, seqs, dev, kind, padded_cap, kOp);
 
-    const int num_tiles = (total + kTileTokens - 1) / kTileTokens;
-    const dim3 grid(static_cast<unsigned>(kContextLayers) * profile.kv_heads, num_tiles, 1);
-    const dim3 block(kWarps * 32);
-
     detail::dispatch_weight_kind(kind, [&]<WeightKind K>() {
-        CUDA_CHECK(pdl::launch_dependent(
-            {grid, block, 0, execution.stream()}, &context_kv_materialize_kernel<K, true>,
+        dispatch_context_materialize<K>(
             static_cast<const __nv_bfloat16*>(context.data),
             static_cast<const std::int32_t*>(positions.data),
-            static_cast<const std::int32_t*>(ragged.token_to_seq.data), desc, profile.hidden_size,
-            profile.head_dim, profile.kv_heads, total, profile.capacity, padded_cap,
-            profile.epsilon, profile.theta));
+            static_cast<const std::int32_t*>(ragged.token_to_seq.data), desc, profile, total, 1,
+            total, total, padded_cap, true, execution.stream());
     });
 }
 

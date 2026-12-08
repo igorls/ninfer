@@ -6,6 +6,7 @@
 #include <functional>
 #include <optional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -89,6 +90,13 @@ public:
     // Raw token input is retained for repeatable correctness and performance measurement.
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;
+
+    // Clones a prepared continuation prompt and appends raw text tokens without re-running chat
+    // template rendering, media preprocessing, or tokenization.
+    [[nodiscard]] bool supports_continuation_token_append() const noexcept;
+    [[nodiscard]] PreparedPrompt
+    append_continuation_tokens(const PreparedPrompt& base, std::span<const TokenId> suffix,
+                               bool clear_cache_opportunities = true) const;
 
     // Artifact-tokenizer raw-text encoding. No chat template or implicit special token is added.
     [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text) const;

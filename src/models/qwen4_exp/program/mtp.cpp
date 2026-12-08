@@ -290,6 +290,14 @@ void RankProgramImpl::install_decode(std::int32_t batch) {
     const auto& io = resources.buffers();
     copy_bytes_async(io.ingress.bind(resources.persistent()),
                      resources.ingress().subspan(0, io.ingress.bytes), cuda);
+    if (io.shortlist_ids && io.shortlist_lane_tails) {
+        launch_shortlist_gather(
+            static_cast<const std::int32_t*>(device_tensor(*io.shortlist_lane_tails).data),
+            static_cast<const std::int32_t*>(device_tensor(io.batch.live_rows).data),
+            static_cast<const std::int32_t*>(device_tensor(io.batch.count_slots).data),
+            static_cast<std::int32_t*>(device_tensor(*io.shortlist_ids).data), batch,
+            static_cast<std::int32_t>(shape.max_concurrency), cuda);
+    }
     if (!io.mtp) return;
     const auto& mtp      = *io.mtp;
     const int channels   = dimension(parameters.profile->config.text.residual_width());
@@ -305,14 +313,6 @@ void RankProgramImpl::install_decode(std::int32_t batch) {
         ops::StateGather{tail.raw_keys, live, packed_tensor(mtp.tail_keys, {key_count, batch})},
         ops::StateGather{tail.first_rope, live, packed_tensor(mtp.tail_coordinates, {3, batch})}};
     ops::gather_state_fields(fields, cuda);
-    if (io.shortlist_ids && io.shortlist_lane_tails) {
-        launch_shortlist_gather(
-            static_cast<const std::int32_t*>(device_tensor(*io.shortlist_lane_tails).data),
-            static_cast<const std::int32_t*>(device_tensor(io.batch.live_rows).data),
-            static_cast<const std::int32_t*>(device_tensor(io.batch.count_slots).data),
-            static_cast<std::int32_t*>(device_tensor(*io.shortlist_ids).data), batch,
-            static_cast<std::int32_t>(shape.max_concurrency), cuda);
-    }
 }
 
 void RankProgramImpl::align_mtp(std::span<const WorkRow> rows, std::uint32_t tokens,
@@ -533,6 +533,8 @@ void RankProgramImpl::stage_dflash2_lookup(const MtpWork& work) {
     const auto dst_steps =
         std::max<std::int32_t>(1, static_cast<std::int32_t>(work.speculative->verify_width) - 1);
     const auto batch = static_cast<std::int32_t>(compute->physical.rows);
+    *static_cast<std::int32_t*>(host_tensor(df.skip_proposal).data) =
+        work.bypass_neural_proposal ? 1 : 0;
     auto* lengths    = static_cast<std::int32_t*>(host_tensor(df.lookup_lengths).data);
     auto* ids        = static_cast<TokenId*>(host_tensor(df.lookup_ids).data);
     std::fill_n(lengths, batch, 0);
@@ -586,8 +588,43 @@ void RankProgramImpl::dflash2_propose(std::int32_t batch, std::int32_t width,
             .confidence_threshold = 0.5f,
         });
     }
+    dflash2::HeadTopKCallback head_override;
+    if (shape.dflash2_shortlist && io.shortlist_ids) {
+        const auto& head_weight = parameters.dflash2_drafter->weights().output_head;
+        auto tail_ids = device_tensor(*io.shortlist_ids)
+                            .slice(0, shortlist::base_rows, shortlist::rows - shortlist::base_rows)
+                            .slice(1, 0, batch);
+        head_override = [&head_weight, tail_ids, steps](const Tensor& tail_hidden,
+                                                        std::int32_t public_tokens,
+                                                        Tensor& candidate_ids, Tensor& unary_scores,
+                                                        MemoryArena& workspace,
+                                                        CudaExecutionView exec) {
+            ops::linear_split_shortlist_topk(tail_hidden, head_weight, shortlist::base_rows,
+                                             tail_ids, public_tokens, steps, candidate_ids,
+                                             unary_scores, workspace, exec);
+        };
+    }
     parameters.dflash2_drafter->propose(inputs, outputs, lookup ? &*lookup : nullptr,
-                                        resources.workspace, cuda);
+                                        resources.workspace, cuda, head_override);
+}
+
+void RankProgramImpl::dflash2_lookup_bypass(std::int32_t batch, std::int32_t width) {
+    const auto& io   = resources.buffers();
+    const auto& df   = *io.dflash2;
+    const auto steps = width - 1;
+    const auto top_k = dimension(parameters.dflash2_drafter->config().selector_top_k);
+    const auto row   = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
+    launch_dflash2_lookup_bypass(
+        static_cast<const TokenId*>(packed_tensor(df.lookup_ids, {steps, batch}).data),
+        static_cast<const std::int32_t*>(row(df.lookup_lengths).data),
+        static_cast<const std::int32_t*>(row(io.batch.live_rows).data),
+        static_cast<TokenId*>(packed_tensor(df.candidate_ids, {top_k, steps, batch}).data),
+        static_cast<TokenId*>(packed_tensor(df.drafts, {steps, batch}).data),
+        static_cast<float*>(packed_tensor(df.proposal_q, {top_k, steps, batch}).data),
+        io.draft_confidences
+            ? static_cast<float*>(packed_tensor(*io.draft_confidences, {steps, batch}).data)
+            : nullptr,
+        steps, top_k, batch, cuda);
 }
 
 void RankProgramImpl::accept_forward(std::int32_t batch, std::int32_t width) {
@@ -635,6 +672,7 @@ void RankProgramImpl::prepare_mtp() {
         f.tokens      = width;
         f.sequence    = false;
         prepare_main_inputs(f.rows, width);
+        if (!work.shortlist_tails.empty()) stage_shortlist(work);
         stage_dflash2_lookup(work);
         if (f.graph_route) {
             f.draft_buckets = {ops::ContextBucket::K2};
@@ -645,7 +683,10 @@ void RankProgramImpl::prepare_mtp() {
         gpu_timer.begin_draft();
         {
             const nvtx::ScopedRange range(nvtx::Name::DecodeMtpDraft, nvtx::Category::Mtp);
-            dflash2_propose(batch, static_cast<std::int32_t>(width), ops::ContextBucket::K2);
+            if (work.bypass_neural_proposal)
+                dflash2_lookup_bypass(batch, static_cast<std::int32_t>(width));
+            else
+                dflash2_propose(batch, static_cast<std::int32_t>(width), ops::ContextBucket::K2);
         }
         gpu_timer.end_draft();
         const auto row_tensor = [&](const TensorRegion& region) {

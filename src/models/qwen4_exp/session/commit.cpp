@@ -301,6 +301,22 @@ CommitResult Session::commit(PendingBatch&& batch,
                 s.speculative, feedback, decision, tx.could_speculate[b], output.drafts,
                 output.drafts, output.accepted_drafts, output.draft_confidences,
                 output.target_top1_probability);
+            if (b < tx.lookup_choices.size() && output.drafts && s.lookup && !decision.cancelled &&
+                !decision.failed) {
+                const auto& choice = tx.lookup_choices[b];
+                auto& arbiter      = s.lookup->arbiter;
+                if (choice.match) {
+                    const auto offered =
+                        choice.drafts.view().first(std::min(output.drafts, choice.drafts.count));
+                    const auto emitted =
+                        std::span<const TokenId>(output.tokens).first(decision.accepted_tokens);
+                    arbiter.observe_lookup(choice.match,
+                                           speculative::score_lookup(offered, emitted));
+                }
+                if (!tx.used_lookup) {
+                    arbiter.observe_model(output.drafts, output.accepted_drafts);
+                }
+            }
             const std::uint32_t row_lookup =
                 tx.used_lookup
                     ? output.drafts

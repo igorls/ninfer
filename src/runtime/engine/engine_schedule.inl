@@ -1119,8 +1119,12 @@ template <class Instance>
         release_unused_prefill_units();
         return false;
     }
+    // Coalesce ready prefills behind fast local materialization (cold roots and local-device
+    // Forks whose D2D state copy finishes in microseconds), while never stalling behind slow
+    // HostToDevice or peer restores.
     if (policy.max_sequences_per_step > 1 && !scheduler_.progress_owner() && materializing_ &&
-        !materializing_->resumed && materializing_->source.source.transfers.empty() &&
+        !materializing_->resumed &&
+        (!materializing_->source.source.checkpoint || materializing_->source.source.local_device) &&
         !selected.is_replay && selected.size() < policy.max_sequences_per_step) {
         std::uint64_t tokens = 0;
         for (const auto& grant : selected.grants) tokens += grant.max_tokens;

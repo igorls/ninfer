@@ -5,6 +5,7 @@
 // publication and the z store. Each profile's translation unit instantiates these once for its
 // K and row-scale word.
 
+#include "core/pdl.cuh"
 #include "ops/linear/kernels/fp8/fp8_template_launch.cuh"
 #include "core/weight.h"
 #include "core/target.h"
@@ -27,6 +28,7 @@ struct Fp8GdnConvEpilogue {
     template <class Output>
     __device__ __forceinline__ void apply_row(const Output& output, int row, int,
                                               const float (&values)[Tokens], int) const {
+        if (threadIdx.x == 0) pdl::trigger_dependents();
         output.store_row(row, values);
     }
 };
@@ -44,6 +46,18 @@ void fp8_gdn_conv_small_t(const Tensor& x, const Weight& weight, const Tensor& c
             fp8_a16_operands<Scale>(x, weight),
             make_gdn_conv_output<Geometry, ActiveTokens>(conv_weight, conv_states, valid_columns,
                                                          query, key, value, z, publish),
+            Fp8GdnConvEpilogue<ActiveTokens, Publish>{}, stream);
+        return;
+    }
+    if constexpr (InputRows == 2048 && ActiveTokens >= 7) {
+        // 2-stage double-buffered kBlockTokens=8 sliced-K Tensor Core MMA (768 CTAs) with
+        // RoundHistory=true so BF16 conv state stays exact to one-token decode.
+        using Schedule = Fp8A16SlicedKMmaSchedule<4, 8, 2, Cache::ca, Cache::cg,
+                                                  Fp8ActivationStage::PaddedZero, 2>;
+        launch_fp8_a16_sliced_k_mma<Fp8ScheduleInstance<Schedule, InputRows, ActiveTokens, true>>(
+            fp8_a16_operands<Scale>(x, weight),
+            make_gdn_conv_output<Geometry, ActiveTokens, true>(
+                conv_weight, conv_states, valid_columns, query, key, value, z, publish),
             Fp8GdnConvEpilogue<ActiveTokens, Publish>{}, stream);
         return;
     }
@@ -176,6 +190,69 @@ struct Fp8GdnWindowMmaEpilogue {
 #pragma unroll
             for (int w = 0; w < Width; ++w) {
                 projected[w] = staged[local_row * BN + local_t0 + w];
+            }
+            output.store_window(row_begin + local_row, token_begin + local_t0, projected);
+        }
+    }
+};
+
+// Collective epilogue for fp8_a8_mma_kernel (B=5..8, W=8, M=40..64, AllowA8): stages the
+// already-scaled FP32 MMA tile [BR, BT] into shared memory, rounds projected conv inputs to BF16
+// (matching materialized projected_conv + M=1 decode history), triggers PDL for record_window's
+// hoisted streaming state load, and runs the Width-token causal conv and state/record publish.
+template <int Width>
+struct Fp8GdnWindowA8Epilogue {
+    template <class Schedule>
+    static constexpr int kSharedBytes =
+        Schedule::kBlockRows * Schedule::kBlockTokens * static_cast<int>(sizeof(float));
+
+    template <class Schedule, bool FullTokens, class Output>
+    __device__ __forceinline__ void
+    finish_tile(const Output& output, unsigned char* shared_raw,
+                const float (&accumulators)[Schedule::kMmaTokens][Schedule::kMmaRows][4],
+                int row_begin, int token_begin, int, int tokens) const {
+        constexpr int BT = Schedule::kBlockTokens;
+        constexpr int BR = Schedule::kBlockRows;
+        static_assert(BR * BT * static_cast<int>(sizeof(float)) <= Schedule::kSharedBytes);
+
+        const int tid   = static_cast<int>(threadIdx.x);
+        const int warp  = tid >> 5;
+        const int lane  = tid & 31;
+        const int wt    = warp / Schedule::kWarpsRows;
+        const int wr    = warp % Schedule::kWarpsRows;
+        const int acc_t = lane >> 2;
+        const int acc_r = 2 * (lane & 3);
+
+        auto* staged = reinterpret_cast<float*>(shared_raw);
+#pragma unroll
+        for (int mt = 0; mt < Schedule::kMmaTokens; ++mt) {
+            const int t0 = wt * Schedule::kWarpTokens + mt * 16 + acc_t;
+            const int t1 = t0 + 8;
+#pragma unroll
+            for (int mr = 0; mr < Schedule::kMmaRows; ++mr) {
+                const int r0  = wr * Schedule::kWarpRows + mr * 8 + acc_r;
+                const auto& v = accumulators[mt][mr];
+                staged[r0 * BT + t0]       = v[0];
+                staged[(r0 + 1) * BT + t0] = v[1];
+                staged[r0 * BT + t1]       = v[2];
+                staged[(r0 + 1) * BT + t1] = v[3];
+            }
+        }
+        __syncthreads();
+        if (tid == 0) pdl::trigger_dependents();
+
+        const int tile_tokens = FullTokens ? BT : min(BT, tokens - token_begin);
+        const int batch_count = tile_tokens / Width;
+        const int total_items = BR * batch_count;
+        for (int item = tid; item < total_items; item += Schedule::kThreads) {
+            const int local_row   = item / batch_count;
+            const int local_batch = item - local_row * batch_count;
+            const int local_t0    = local_batch * Width;
+            float projected[Width];
+#pragma unroll
+            for (int w = 0; w < Width; ++w) {
+                projected[w] = __bfloat162float(
+                    __float2bfloat16_rn(staged[local_row * BT + local_t0 + w]));
             }
             output.store_window(row_begin + local_row, token_begin + local_t0, projected);
         }

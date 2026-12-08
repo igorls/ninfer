@@ -92,4 +92,35 @@ void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t token_be
                  std::int32_t token_domain, LinearPolicy policy, Tensor& keys,
                  MemoryArena& workspace, CudaExecutionView execution);
 
+/**
+ * Returns caller-owned transient workspace capacity required by linear_split_shortlist_topk
+ * for every total column count `U = steps_per_row * batch` in `[min_columns, max_columns]`.
+ * `head` must be FP8_E4M3FN_ROW_BF16 `[248320, 2048]` or `[248320, 5120]`, `prefix_rows` must
+ * be a positive multiple of 128 not exceeding `head_rows`, and `tail_rows > 0`.
+ */
+[[nodiscard]] std::size_t linear_split_shortlist_topk_workspace_capacity_bytes(
+    QType qtype, std::int32_t head_rows, std::int32_t input_rows, std::int32_t prefix_rows,
+    std::int32_t tail_rows, std::int32_t min_columns, std::int32_t max_columns);
+
+/**
+ * @brief Split-shortlist fused FP8 top-16 projection over a shared contiguous prefix
+ * `[0, prefix_rows)` plus per-row rolling tail indices `tail_ids [tail_rows, batch]`.
+ *
+ * @details `hidden` is contiguous BF16 `[H, steps_per_row * batch]` with `steps_per_row in [1, 16]`
+ * and `head` is FP8_E4M3FN_ROW_BF16 `[248320, H]` (`H` in `{2048, 5120}`). `tail_ids` is I32
+ * `[tail_rows, batch]` (contiguous along dim 0; arbitrary row stride `nb[1] >= tail_rows * 4` so
+ * callers may pass a slice of a larger `[32768, batch]` shortlist table zero-copy).
+ * For each batch row `b` and step `s in [0, steps_per_row)`, the candidate set is the disjoint
+ * union `[0, prefix_rows) U {t in tail_ids[:, b] : prefix_rows <= t < valid_rows}`. Non-negative
+ * tail entries in `[prefix_rows, valid_rows)` within a batch row are assumed distinct; entries
+ * `< prefix_rows` (including `-1`) or `>= valid_rows` are ignored without loading weights.
+ * Outputs `candidate_ids` I32 `[16, U]` and `candidate_scores` FP32 `[16, U]` follow the exact
+ * descending-score / ascending-id contract of `linear_topk`. CUDA-graph capturable, zero allocations.
+ */
+void linear_split_shortlist_topk(const Tensor& hidden, const Weight& head,
+                                 std::int32_t prefix_rows, const Tensor& tail_ids,
+                                 std::int32_t valid_rows, std::int32_t steps_per_row,
+                                 Tensor& candidate_ids, Tensor& candidate_scores,
+                                 MemoryArena& workspace, CudaExecutionView execution);
+
 } // namespace ninfer::ops

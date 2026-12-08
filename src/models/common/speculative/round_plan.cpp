@@ -9,7 +9,9 @@ namespace {
 
 std::uint32_t block_graph_columns(SpeculativeBackend backend, std::uint32_t width,
                                   std::uint32_t max_drafts) {
-    return backend == SpeculativeBackend::DSpark ? width - 1 : max_drafts;
+    return (backend == SpeculativeBackend::DSpark || backend == SpeculativeBackend::DFlash2)
+               ? width - 1
+               : max_drafts;
 }
 
 } // namespace

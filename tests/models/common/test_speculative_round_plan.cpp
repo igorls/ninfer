@@ -177,13 +177,16 @@ void narrow_block_routes() {
                     const auto selected = routes.select_route(shape, backend, depth);
                     selected.validate(backend, 7);
                     const auto width   = *std::ranges::upper_bound(widths, depth);
-                    const auto columns = backend == Backend::DSpark ? width - 1 : 7;
+                    const auto columns =
+                        (backend == Backend::DSpark || backend == Backend::DFlash2) ? width - 1 : 7;
                     require(selected.width == width && selected.head_columns == columns &&
                                 selected.covers(backend, depth),
                             "narrow route changed proposal depth or missed the smallest width");
                     if (width < 8) {
                         auto invalid         = selected;
-                        invalid.head_columns = backend == Backend::DSpark ? 7 : width - 1;
+                        invalid.head_columns =
+                            (backend == Backend::DSpark || backend == Backend::DFlash2) ? 7
+                                                                                        : width - 1;
                         rejects([&] { invalid.validate(backend, 7); });
                     }
                 }

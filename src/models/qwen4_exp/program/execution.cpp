@@ -432,10 +432,12 @@ void RankProgramImpl::prepare_main() {
     const auto records = f.sequence ? Resources::MainRecords{} : resources.main_records(t, batch);
     bind_hidden_taps();
     Tensor dflash2_features;
-    if (parameters.dflash2_drafter && layout.dflash2 &&
+    const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+    const bool need_dflash2_context = !forward || forward->need_speculative_context;
+    if (parameters.dflash2_drafter && layout.dflash2 && need_dflash2_context &&
         !std::holds_alternative<ScoreWork>(f.request.work.operation)) {
         const auto feat_width = dimension(parameters.dflash2_drafter->config().feature_width());
-        dflash2_features      = f.sequence
+        dflash2_features      = (f.sequence || f.packed)
                                     ? device_tensor(layout.dflash2->prefill_features)
                                           .slice(1, 0, f.tokens)
                                     : packed_tensor(layout.dflash2->pending_features,
@@ -484,7 +486,8 @@ void RankProgramImpl::after_main() {
     if (!f.sequence && !f.graph_main) gpu_timer.end_target();
     f.run.reset();
     if (route_trace && f.tokens && !std::holds_alternative<ScoreWork>(f.request.work.operation))
-        route_trace->download_text(static_cast<int>(f.tokens * f.rows.size()), cuda.stream());
+        route_trace->download_text(
+            static_cast<int>(f.packed ? f.tokens : f.tokens * f.rows.size()), cuda.stream());
     enqueue_prompt_readout();
     const auto* source     = std::get_if<ForwardWork>(&f.request.work.operation);
     const bool spec_decode = (parameters.mtp || parameters.dflash2_drafter) && source &&
@@ -494,11 +497,13 @@ void RankProgramImpl::after_main() {
             f.sample.slice(1, 0, f.tokens), f.packed->ragged,
             resources.states->sample_hidden(f.batch.destination_offsets), cuda);
         if (parameters.mtp) align_packed_mtp();
-        if (parameters.dflash2_drafter && f.tokens) append_dflash2_prefill_context();
+        if (parameters.dflash2_drafter && f.tokens && source && source->need_speculative_context)
+            append_dflash2_prefill_context();
     } else if (!f.verify && !spec_decode) {
         if (parameters.mtp)
             align_mtp(f.rows, f.tokens, f.previous_conditioning, f.conditioning, f.visual);
         if (parameters.dflash2_drafter && f.tokens &&
+            (!source || source->need_speculative_context) &&
             !std::holds_alternative<ScoreWork>(f.request.work.operation))
             append_dflash2_prefill_context();
         if (f.sequence) {

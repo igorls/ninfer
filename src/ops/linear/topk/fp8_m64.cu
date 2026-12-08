@@ -2,6 +2,7 @@
 #include "ops/linear/topk/linear_topk_launch.h"
 
 #include "core/device.h"
+#include "core/pdl.cuh"
 #include "ops/common/cuda/pipeline.cuh"
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/reduce.cuh"
@@ -270,11 +271,13 @@ __launch_bounds__(M64Schedule<TileColumns, kBlockK>::kThreads, 2) void fp8_m64_l
         }
     }
     __syncthreads();
+    if (tid == 0) pdl::trigger_dependents();
 }
 
 template <int TileColumns, int kBlockK = 128, bool Bf16 = false, int Hidden = kLinearTopKHidden>
 void launch_tile(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
-                 const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+                 const LinearTopKWorkspace& workspace, std::int32_t launch_groups,
+                 cudaStream_t stream) {
     constexpr int shared_bytes = sizeof(Fp8M64ReusableStorage<TileColumns, kBlockK, Bf16>);
     if constexpr (shared_bytes > 48 * 1024) {
         CUDA_CHECK(cudaFuncSetAttribute(
@@ -282,7 +285,7 @@ void launch_tile(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
             cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
     }
     fp8_m64_linear_topk_kernel<TileColumns, kBlockK, Bf16, Hidden>
-        <<<dim3(workspace.producer_groups, common::div_up(hidden.ne[1], TileColumns)),
+        <<<dim3(launch_groups, common::div_up(hidden.ne[1], TileColumns)),
            M64Schedule<TileColumns, kBlockK>::kThreads, shared_bytes, stream>>>(
             static_cast<const __nv_bfloat16*>(hidden.data),
             static_cast<const std::uint8_t*>(head.qdata),
@@ -296,65 +299,85 @@ void launch_tile(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
 
 void linear_topk_bf16_launch(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
                              const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+    const std::int32_t launch_groups = workspace.producer_groups;
     if (head.k == kLinearTopKHidden2048) {
         switch (workspace.tile_columns) {
         case 32:
-            return launch_tile<32, 128, true, kLinearTopKHidden2048>(hidden, head, valid_rows,
-                                                                     workspace, stream);
+            return launch_tile<32, 128, true, kLinearTopKHidden2048>(
+                hidden, head, valid_rows, workspace, launch_groups, stream);
         case 64:
-            return launch_tile<64, 128, true, kLinearTopKHidden2048>(hidden, head, valid_rows,
-                                                                     workspace, stream);
+            return launch_tile<64, 128, true, kLinearTopKHidden2048>(
+                hidden, head, valid_rows, workspace, launch_groups, stream);
         case 128:
-            return launch_tile<128, 64, true, kLinearTopKHidden2048>(hidden, head, valid_rows,
-                                                                     workspace, stream);
+            return launch_tile<128, 64, true, kLinearTopKHidden2048>(
+                hidden, head, valid_rows, workspace, launch_groups, stream);
         }
         throw std::invalid_argument("invalid BF16 linear_topk MMA tile");
     }
     switch (workspace.tile_columns) {
-    case 32: return launch_tile<32, 128, true>(hidden, head, valid_rows, workspace, stream);
-    case 64: return launch_tile<64, 128, true>(hidden, head, valid_rows, workspace, stream);
-    case 128: return launch_tile<128, 64, true>(hidden, head, valid_rows, workspace, stream);
+    case 32:
+        return launch_tile<32, 128, true>(hidden, head, valid_rows, workspace, launch_groups,
+                                          stream);
+    case 64:
+        return launch_tile<64, 128, true>(hidden, head, valid_rows, workspace, launch_groups,
+                                          stream);
+    case 128:
+        return launch_tile<128, 64, true>(hidden, head, valid_rows, workspace, launch_groups,
+                                          stream);
     }
     throw std::invalid_argument("invalid BF16 linear_topk MMA tile");
 }
 
 template <int Hidden>
 void launch_fp8_m64_for_hidden(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
-                               const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+                               const LinearTopKWorkspace& workspace, std::int32_t launch_groups,
+                               cudaStream_t stream) {
     if (workspace.tile_columns == 96 && workspace.block_k == 64)
-        return launch_tile<96, 64, false, Hidden>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<96, 64, false, Hidden>(hidden, head, valid_rows, workspace,
+                                                  launch_groups, stream);
     switch (workspace.tile_columns) {
     case 32:
-        return launch_tile<32, 128, false, Hidden>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<32, 128, false, Hidden>(hidden, head, valid_rows, workspace,
+                                                   launch_groups, stream);
     case 40:
-        return launch_tile<40, 128, false, Hidden>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<40, 128, false, Hidden>(hidden, head, valid_rows, workspace,
+                                                   launch_groups, stream);
     case 48:
-        return launch_tile<48, 128, false, Hidden>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<48, 128, false, Hidden>(hidden, head, valid_rows, workspace,
+                                                   launch_groups, stream);
     case 64:
-        return launch_tile<64, 128, false, Hidden>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<64, 128, false, Hidden>(hidden, head, valid_rows, workspace,
+                                                   launch_groups, stream);
     case 80:
-        return launch_tile<80, 128, false, Hidden>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<80, 128, false, Hidden>(hidden, head, valid_rows, workspace,
+                                                   launch_groups, stream);
     case 112:
-        return launch_tile<112, 64, false, Hidden>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<112, 64, false, Hidden>(hidden, head, valid_rows, workspace,
+                                                   launch_groups, stream);
     case 96:
-        return launch_tile<96, 128, false, Hidden>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<96, 128, false, Hidden>(hidden, head, valid_rows, workspace,
+                                                   launch_groups, stream);
     case 120:
-        return launch_tile<120, 64, false, Hidden>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<120, 64, false, Hidden>(hidden, head, valid_rows, workspace,
+                                                   launch_groups, stream);
     case 128:
-        return launch_tile<128, 64, false, Hidden>(hidden, head, valid_rows, workspace, stream);
+        return launch_tile<128, 64, false, Hidden>(hidden, head, valid_rows, workspace,
+                                                   launch_groups, stream);
     }
     throw std::invalid_argument("invalid linear_topk MMA tile");
 }
 
 void linear_topk_fp8_m64_launch(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
-                                const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+                                const LinearTopKWorkspace& workspace, cudaStream_t stream,
+                                std::int32_t grid_groups) {
+    const std::int32_t launch_groups = grid_groups > 0 ? grid_groups : workspace.producer_groups;
     if (head.k == kLinearTopKHidden2048) {
         return launch_fp8_m64_for_hidden<kLinearTopKHidden2048>(hidden, head, valid_rows, workspace,
-                                                                stream);
+                                                                launch_groups, stream);
     }
     if (head.k == kLinearTopKHidden) {
         return launch_fp8_m64_for_hidden<kLinearTopKHidden>(hidden, head, valid_rows, workspace,
-                                                            stream);
+                                                            launch_groups, stream);
     }
     throw std::invalid_argument("invalid FP8 linear_topk hidden dimension");
 }

@@ -194,6 +194,10 @@ int main() {
     failures += run_attention_case(1, 8, 2048, {128}, {8}, false, false);
     // CUDA Graph capture & replay
     failures += run_attention_case(2, 8, 2048, {2048, 4097}, {8, 6}, true, true);
+    // Adaptive narrow W=4 + short-prompt Split-K empty-split skip coverage
+    failures += run_attention_case(1, 4, 2048, {10}, {4}, true, true);
+    failures += run_attention_case(8, 4, 2048, {0, 15, 16, 65, 256, 1024, 2048, 3000},
+                                   {4, 4, 3, 4, 0, 4, 4, 2}, true, true);
 
     if (failures == 0) std::cout << "PASS: ninfer_dflash2_attention_test\n";
     return failures == 0 ? 0 : 1;
