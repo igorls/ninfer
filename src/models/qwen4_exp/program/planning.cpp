@@ -99,8 +99,8 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
     if (o.speculative.lookup_min_match) {
         if (profile.ple_placement != ple::Placement::Device)
             throw std::invalid_argument(
-                "Qwen4Exp lookup drafts require Resident Device PLE on the GPU; Disk PLE is not "
-                "supported with lookup drafts");
+                "Qwen4Exp lookup drafts require Resident Device PLE on the GPU; Disk/Host PLE is "
+                "not supported with lookup drafts");
         if (o.speculative.lookup_min_match > speculative::kLookupMinMatchMaximum ||
             (o.speculative.backend != SpeculativeBackend::Mtp &&
              o.speculative.backend != SpeculativeBackend::DFlash2) ||
@@ -144,10 +144,13 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     out.ple.max_rows      = o.max_concurrency;
     out.ple.max_positions = dimension(std::max<std::uint64_t>(
         o.prefill_chunk, std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1)));
-    if (out.profile->ple_placement == ple::Placement::Disk) {
+    if (out.profile->ple_placement != ple::Placement::Device) {
         out.ple_upload = ple::UploadSlots::memory(
             out.ple.max_positions, 2, out.profile->config.text.ple.embedding);
-        out.ple_prepare_bytes = ple::disk::PrepareService::memory_bytes(table, out.ple, 2);
+        out.ple_prepare_bytes =
+            out.profile->ple_placement == ple::Placement::Host
+                ? ple::disk::PrepareService::host_memory_bytes(out.ple, 2)
+                : ple::disk::PrepareService::memory_bytes(table, out.ple, 2);
     }
     if (out.profile->local.size > 1 && o.context_cache.host_capacity_bytes.value_or(0)) {
         throw std::invalid_argument("Qwen4Exp distributed context uses device-resident storage");
@@ -163,7 +166,7 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
                                       o.speculative.draft_tokens * o.max_concurrency *
                                       sizeof(std::int32_t);
     out.pinned_io_bytes = out.persistent.buffers.host_region.bytes;
-    if (out.persistent.buffers.mtp && out.profile->ple_placement == ple::Placement::Disk)
+    if (out.persistent.buffers.mtp && out.profile->ple_placement != ple::Placement::Device)
         out.pinned_ple_handoff_bytes =
             2ULL * o.speculative.draft_tokens * o.max_concurrency * sizeof(TokenId);
     if ((out.persistent.buffers.mtp || out.persistent.buffers.dflash2) &&
@@ -335,6 +338,8 @@ std::optional<ExecutionPlan> plan_execution(std::shared_ptr<const execution::Mod
     const auto metadata =
         (control_owner && NINFER_SHARED_PHYSICAL_MEMORY != 0) ? budget.control_bytes(required) : 0;
     if (reserved > available || metadata > available - reserved) return {};
+    if (NINFER_SHARED_PHYSICAL_MEMORY == 0 && budget.fixed_host_bytes > available_host_bytes)
+        return {};
     out.capacity =
         runtime::resolve_context_capacity(policy, budget, available, available_host_bytes,
                                           NINFER_SHARED_PHYSICAL_MEMORY != 0, control_owner);

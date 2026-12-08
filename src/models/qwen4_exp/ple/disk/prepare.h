@@ -2,6 +2,7 @@
 
 #include "models/qwen4_exp/ple/input.h"
 #include "models/qwen4_exp/ple/disk/row_reader.h"
+#include "models/qwen4_exp/ple/host/table.h"
 #include "core/cpu/system.h"
 
 #include <optional>
@@ -32,6 +33,8 @@ struct WindowSnapshot {
 class PrepareService {
 public:
     PrepareService(const Table&, std::int32_t eos, PrepareOptions,
+                   std::span<const MemorySpan> outputs);
+    PrepareService(const host::Table&, std::int32_t eos, PrepareOptions,
                    std::span<const MemorySpan> outputs);
     ~PrepareService();
     PrepareService(const PrepareService&)            = delete;
@@ -65,6 +68,8 @@ public:
     [[nodiscard]] std::size_t memory_bytes() const noexcept;
     [[nodiscard]] static std::size_t memory_bytes(TableGeometry, const PrepareOptions&,
                                                   std::uint32_t slots);
+    [[nodiscard]] static std::size_t host_memory_bytes(const PrepareOptions&,
+                                                       std::uint32_t slots);
 
 private:
     struct Impl;

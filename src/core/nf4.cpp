@@ -3,6 +3,15 @@
 #include <algorithm>
 #include <stdexcept>
 
+#if defined(_MSC_VER) && defined(_M_X64)
+#    include <immintrin.h>
+#    include <intrin.h>
+#elif defined(__x86_64__)
+#    include <immintrin.h>
+#elif defined(__aarch64__)
+#    include <arm_neon.h>
+#endif
+
 namespace ninfer {
 namespace {
 
@@ -42,6 +51,98 @@ std::uint16_t rounded_ratio(std::uint64_t numerator, std::uint64_t denominator, 
     return static_cast<std::uint16_t>(word);
 }
 
+#if (defined(__x86_64__) && !defined(_MSC_VER)) || (defined(_MSC_VER) && defined(_M_X64))
+#    if defined(_MSC_VER)
+#        define NINFER_NF4_AVX512_ATTR __declspec(noinline)
+#        define NINFER_NF4_AVX2_ATTR   __declspec(noinline)
+#    else
+#        define NINFER_NF4_AVX512_ATTR __attribute__((target("avx512bw,avx512vl")))
+#        define NINFER_NF4_AVX2_ATTR   __attribute__((target("avx2")))
+#    endif
+
+NINFER_NF4_AVX512_ATTR void decode_avx512(const std::uint8_t* row, std::size_t width,
+                                          const Nf4Bf16Lut& lut, std::uint16_t* output) {
+    const auto nibble = _mm_set1_epi8(15);
+    for (std::size_t group = 0; group < width / 16; ++group) {
+        const auto scale   = row[width / 2 + group];
+        const auto codes   = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row + group * 8));
+        const auto lo      = _mm_and_si128(codes, nibble);
+        const auto hi      = _mm_and_si128(_mm_srli_epi16(codes, 4), nibble);
+        const auto indices = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(lo, hi));
+        const auto words =
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lut.words.data() + 16 * scale));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(output + group * 16),
+                            _mm256_permutexvar_epi16(indices, words));
+    }
+}
+
+NINFER_NF4_AVX2_ATTR void decode_avx2(const std::uint8_t* row, std::size_t width,
+                                      const Nf4Bf16Lut& lut, std::uint16_t* output) {
+    const auto nibble = _mm_set1_epi8(15);
+    for (std::size_t g = 0; g < width / 16; ++g) {
+        const auto codes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row + g * 8));
+        const auto lo    = _mm_and_si128(codes, nibble);
+        const auto hi    = _mm_and_si128(_mm_srli_epi16(codes, 4), nibble);
+        const auto idx   = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(lo, hi));
+        // Each output word selects adjacent LUT bytes. vpshufb indexes within a 128-bit lane.
+        const auto bytes  = _mm256_add_epi16(_mm256_mullo_epi16(idx, _mm256_set1_epi16(0x0202)),
+                                             _mm256_set1_epi16(0x0100));
+        const auto* table = lut.words.data() + 16 * row[width / 2 + g];
+        const auto a =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(table)));
+        const auto b = _mm256_broadcastsi128_si256(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(table + 8)));
+        const auto words =
+            _mm256_blendv_epi8(_mm256_shuffle_epi8(a, bytes), _mm256_shuffle_epi8(b, bytes),
+                               _mm256_cmpgt_epi16(idx, _mm256_set1_epi16(7)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(output + g * 16), words);
+    }
+}
+
+#    if defined(_MSC_VER)
+struct X86SimdFeatures {
+    bool avx2        = false;
+    bool avx512bw_vl = false;
+};
+
+X86SimdFeatures detect_x86_simd() noexcept {
+    X86SimdFeatures out;
+    int regs[4]{};
+    __cpuid(regs, 0);
+    if (regs[0] < 7) return out;
+    __cpuid(regs, 1);
+    const bool osxsave = (regs[2] & (1 << 27)) != 0;
+    const bool avx     = (regs[2] & (1 << 28)) != 0;
+    if (!osxsave || !avx) return out;
+    const unsigned long long xcr0 = _xgetbv(0);
+    if ((xcr0 & 0x6ULL) != 0x6ULL) return out;
+    __cpuidex(regs, 7, 0);
+    out.avx2 = (regs[1] & (1 << 5)) != 0;
+    if ((xcr0 & 0xE6ULL) == 0xE6ULL) {
+        constexpr int kAvx512Mask = (1 << 16) | (1 << 30) | (1 << 31); // F | BW | VL
+        out.avx512bw_vl           = (regs[1] & kAvx512Mask) == kAvx512Mask;
+    }
+    return out;
+}
+#    endif
+#    undef NINFER_NF4_AVX512_ATTR
+#    undef NINFER_NF4_AVX2_ATTR
+#elif defined(__aarch64__)
+void decode_neon(const std::uint8_t* row, std::size_t width, const Nf4Bf16Lut& lut,
+                 std::uint16_t* output) {
+    for (std::size_t g = 0; g < width / 16; ++g) {
+        const auto codes   = vld1_u8(row + g * 8);
+        const auto split   = vzip_u8(vand_u8(codes, vdup_n_u8(15)), vshr_n_u8(codes, 4));
+        const auto indices = vcombine_u8(split.val[0], split.val[1]);
+        const auto* table  = lut.words.data() + 16 * row[width / 2 + g];
+        const auto bytes   = vld2q_u8(reinterpret_cast<const std::uint8_t*>(table));
+        const uint8x16x2_t words{vqtbl1q_u8(bytes.val[0], indices),
+                                 vqtbl1q_u8(bytes.val[1], indices)};
+        vst2q_u8(reinterpret_cast<std::uint8_t*>(output + g * 16), words);
+    }
+}
+#endif
+
 } // namespace
 
 Nf4Bf16Lut make_nf4_bf16_lut(float divisor) {
@@ -75,6 +176,36 @@ void decode_nf4_row(std::span<const std::byte> encoded, const Nf4Bf16Lut& lut,
     const auto* row = reinterpret_cast<const std::uint8_t*>(encoded.data());
     for (std::size_t group = 0; group < k / 16; ++group)
         if (row[k / 2 + group] >= 127) throw std::invalid_argument("invalid NF4 scale word");
+    decode_nf4_row_validated(encoded, lut, output);
+}
+
+void decode_nf4_row_validated(std::span<const std::byte> encoded, const Nf4Bf16Lut& lut,
+                              std::span<std::uint16_t> output) {
+    const auto* row = reinterpret_cast<const std::uint8_t*>(encoded.data());
+    const auto k    = output.size();
+#if defined(_MSC_VER) && defined(_M_X64)
+    static const X86SimdFeatures features = detect_x86_simd();
+    if (features.avx512bw_vl) {
+        decode_avx512(row, k, lut, output.data());
+        return;
+    }
+    if (features.avx2) {
+        decode_avx2(row, k, lut, output.data());
+        return;
+    }
+#elif defined(__x86_64__)
+    if (__builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl")) {
+        decode_avx512(row, k, lut, output.data());
+        return;
+    }
+    if (__builtin_cpu_supports("avx2")) {
+        decode_avx2(row, k, lut, output.data());
+        return;
+    }
+#elif defined(__aarch64__)
+    decode_neon(row, k, lut, output.data());
+    return;
+#endif
     for (std::size_t group = 0; group < k / 16; ++group) {
         const auto* table = lut.words.data() + row[k / 2 + group] * 16;
         for (unsigned j = 0; j < 8; ++j) {

@@ -423,6 +423,14 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::MemoryHeadroom:
             engine.memory_headroom_bytes = u64();
             break;
+        case Field::PlePlacement: {
+            const auto& mode = string();
+            engine.ple_placement = mode == "device" ? PlePlacement::Device
+                                 : mode == "host"   ? PlePlacement::Host
+                                 : mode == "disk"   ? PlePlacement::Disk
+                                                    : PlePlacement::Auto;
+            break;
+        }
         case Field::PrefillChunk:
             engine.prefill_chunk = u32();
             break;

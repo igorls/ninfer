@@ -27,12 +27,30 @@ void rejects(F fn) {
 void validation() {
     using namespace ninfer;
     const auto lut = make_nf4_bf16_lut(2.0F);
-    for (std::size_t k : {16, 160, 7280}) {
+    for (std::size_t k : {16, 128, 160, 7280}) {
         std::vector<std::byte> row(k / 2 + k / 16, std::byte{0xf0});
         std::fill(row.begin() + k / 2, row.end(), std::byte{0x38});
         std::vector<std::uint16_t> out(k);
         decode_nf4_row(row, lut, out);
         for (std::size_t i = 0; i < k; ++i) require(out[i] == (i % 2 ? 0x3f00 : 0xbf00));
+        // Exhaustive nibble/scale pattern verifying SIMD decode_nf4_row_validated matches LUT exactly.
+        for (std::size_t g = 0; g < k / 16; ++g) {
+            row[k / 2 + g] = static_cast<std::byte>((g * 17 + 5) % 127);
+            for (std::size_t j = 0; j < 8; ++j)
+                row[g * 8 + j] = static_cast<std::byte>(((g + j) * 29 + 3) & 0xff);
+        }
+        std::vector<std::uint16_t> out_validated(k);
+        decode_nf4_row(row, lut, out);
+        decode_nf4_row_validated(row, lut, out_validated);
+        require(out == out_validated);
+        for (std::size_t g = 0; g < k / 16; ++g) {
+            const auto scale = static_cast<std::uint8_t>(row[k / 2 + g]);
+            for (std::size_t j = 0; j < 8; ++j) {
+                const auto code = static_cast<std::uint8_t>(row[g * 8 + j]);
+                require(out_validated[g * 16 + 2 * j] == lut.words[scale * 16 + (code & 15)]);
+                require(out_validated[g * 16 + 2 * j + 1] == lut.words[scale * 16 + (code >> 4)]);
+            }
+        }
         std::fill(out.begin(), out.end(), 0xbeef);
         for (auto word : {0x7f, 0x80, 0xff}) {
             row.back() = std::byte(word);

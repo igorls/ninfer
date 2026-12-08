@@ -23,6 +23,20 @@ ConfigurationValue optional_value(const std::optional<T>& value, const char* fal
 
 const char* kv_name(KvCacheStorage storage) { return kv_cache_profile_info(storage).name; }
 
+const char* ple_placement_name(PlePlacement placement) {
+    switch (placement) {
+    case PlePlacement::Auto:
+        return "auto";
+    case PlePlacement::Device:
+        return "device";
+    case PlePlacement::Host:
+        return "host";
+    case PlePlacement::Disk:
+        return "disk";
+    }
+    return "unknown";
+}
+
 const char* effort_name(ReasoningEffort effort) {
     switch (effort) {
     case ReasoningEffort::None:
@@ -123,6 +137,9 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
             break;
         case Field::LinearStateDtype:
             value = std::string(linear_state_dtype_name(e.linear_state_dtype));
+            break;
+        case Field::PlePlacement:
+            value = std::string(ple_placement_name(e.ple_placement));
             break;
         case Field::ContextCapacity:
             if (e.context_capacity.mode == ContextCapacityMode::Automatic)

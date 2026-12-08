@@ -185,9 +185,10 @@ typedef enum NinferSpeculativeLengthPolicy {
 } NinferSpeculativeLengthPolicy;
 
 typedef enum NinferPlePlacement {
-    NINFER_PLE_AUTO   = 0, /* Device on 96 GB PRO 6000 when VRAM fits; Disk on 32 GB RTX 5090 */
+    NINFER_PLE_AUTO   = 0, /* Device when VRAM fits; else Host RAM when RAM fits; else Disk */
     NINFER_PLE_DEVICE = 1, /* Force resident GPU PLE (fails startup if VRAM insufficient) */
     NINFER_PLE_DISK   = 2, /* Force host disk/LRU PLE */
+    NINFER_PLE_HOST   = 3, /* Force resident Host RAM PLE (fails startup if RAM insufficient) */
 } NinferPlePlacement;
 
 typedef enum NinferChatRole {
