@@ -2562,5 +2562,15 @@ Blackwell):
   Device PLE), achieves `15/15` MTP2 acceptance (`2.88 tok/step`), and produces 24/24 bit-identical
   token IDs against `--ple-placement device`.
 
-Open hardware qualification: Linux build/test pass, RTX 5090 throughput/VRAM qualification under
-`--ple-placement host` (and `auto` fallback), and `U4Z8_G16_FP16` real-artifact Host PLE run.
+Hardware qualification (Linux, RTX 5090 32 GiB, Qwen4-35B-A3B uncalibrated Turbo NVFP4, `--kv-dtype fp8`, 2 lanes + vision + MTP2 + 1280 MiB context pool):
+
+- `--ple-placement auto` selects `Host` (`weights 20.9 GiB | PLE host 10.7 GiB`, `23.17 GiB` total
+  GPU VRAM, 0 extra VRAM vs `disk`).
+- Throughput vs `--ple-placement disk`: decode `497.4 / 366.2 tok/s` (`auto`: `497.2 / 365.6`) vs
+  `426.6 / 332.1 tok/s` (+10.3% to +16.6%); long-prompt prefill `20,017.8 tok/s` (`auto`:
+  `20,089.6`) vs `17,144.9 tok/s` (+16.8% to +17.2%).
+- Bit-exactness: 96/96 identical generated token IDs across both prompts (`host` vs `disk`).
+- Costs: `70.9 s` startup vs `45.1 s` for `disk` (+25.8 s one-time table load/validation) and
+  `10.73 GiB` Host RAM.
+
+Open hardware qualification: `U4Z8_G16_FP16` real-artifact Host PLE run.
