@@ -12,8 +12,13 @@ namespace ninfer::models::qwen4_exp {
 class ResolvedLoadPlan;
 
 struct DevicePleTable {
+    // Dedicated GPU backing for PLE shards so Device PLE can be freed independently of main weights.
+    std::variant<std::monostate, artifact::MaterializedArtifact, DeviceBuffer> backing;
+    std::size_t backing_bytes = 0;
     DeviceBuffer decode;
     std::variant<std::vector<ops::Nf4EmbeddingShard>, std::vector<ops::U4z8EmbeddingShard>> shards;
+
+    [[nodiscard]] std::size_t vram_bytes() const noexcept { return backing_bytes + decode.size(); }
 };
 
 using PleTable =
@@ -46,6 +51,24 @@ public:
     }
 
     [[nodiscard]] const PleTable& ple_table() const { return ple_; }
+
+    [[nodiscard]] std::size_t device_ple_bytes() const noexcept {
+        const auto* table = std::get_if<DevicePleTable>(&ple_);
+        return table ? table->vram_bytes() : 0;
+    }
+
+    [[nodiscard]] std::size_t host_ple_bytes() const noexcept {
+        const auto* table = std::get_if<std::shared_ptr<const ple::host::Table>>(&ple_);
+        return (table && *table) ? (*table)->memory_bytes() : 0;
+    }
+
+    [[nodiscard]] const artifact::MaterializationStats& ple_load_stats() const noexcept {
+        return ple_load_stats_;
+    }
+
+    // Live PLE residency transitions (called at engine quiescence on the worker thread).
+    void evict_ple_to_host(CudaExecutionView transfer);
+    void reclaim_ple_to_device(DeviceContext& device);
 
     [[nodiscard]] const RankPlan& rank_plan() const { return rank_; }
 
@@ -85,6 +108,7 @@ private:
 
     std::shared_ptr<const ModelDefinition> definition_;
     artifact::MaterializedArtifact backing_;
+    artifact::MaterializationStats ple_load_stats_;
     PleTable ple_;
     std::vector<BoundWeight> bound_;
     std::vector<ExpertBankSource> banks_;

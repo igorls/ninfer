@@ -198,6 +198,10 @@ public:
     [[nodiscard]] std::vector<OverlaySlotInfo> list_overlays() const;
     [[nodiscard]] std::string artifact_id_hex() const;
 
+    // Live zero-restart PLE residency transitions (Device <-> Host) at an engine quiescence boundary.
+    [[nodiscard]] PleResidencyStatus ple_residency_status() const;
+    [[nodiscard]] PleResidencyTransition set_ple_residency(PlePlacement target);
+
 private:
     class Impl;
     std::shared_ptr<Impl> impl_;

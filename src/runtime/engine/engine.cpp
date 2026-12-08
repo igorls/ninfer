@@ -957,6 +957,30 @@ std::vector<OverlaySlotInfo> Engine::list_overlays() const {
         [](const auto& instance) { return instance->executor->list_overlays(); }, impl_->active);
 }
 
+PleResidencyStatus Engine::ple_residency_status() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& instance) { return instance->executor->ple_residency_status(); },
+        impl_->active);
+}
+
+PleResidencyTransition Engine::set_ple_residency(PlePlacement target) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [&](auto& core) -> PleResidencyTransition {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else if constexpr (requires { core->set_ple_residency(target); }) {
+                return core->set_ple_residency(target);
+            } else {
+                throw std::invalid_argument(
+                    "this engine core does not support live PLE residency transitions");
+            }
+        },
+        impl_->core);
+}
+
 std::string Engine::artifact_id_hex() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit(

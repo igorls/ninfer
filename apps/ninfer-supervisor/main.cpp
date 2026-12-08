@@ -254,6 +254,7 @@ int main(int argc, char** argv) {
             const auto st = child.status();
             return std::pair<std::string, std::string>(state_label(st.state), st.last_event);
         });
+        collector.set_auto_ple_policy(cfg.vram_policy);
         collector.start_series();
         ninfer::supervisor::DashboardServer server(cfg, child, collector);
         // The live engine connection, so a key file or port saved through the dashboard reaches

@@ -216,6 +216,13 @@ body.explain .explain-only{display:block}
 .gpu-app-list{display:flex;flex-wrap:wrap;gap:2px 16px;min-width:0;font-size:12.5px;color:var(--s-gray);font-variant-numeric:tabular-nums}
 .gpu-app{white-space:nowrap}
 .gpu-app b{font:600 13px var(--s-font);color:var(--s-ink);margin-left:5px}
+.ple-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;margin-top:8px;padding-top:8px;border-top:1px solid var(--s-line);font-size:12.5px}
+.ple-bar[hidden]{display:none}
+.ple-chip{padding:2px 9px;border:1px solid var(--s-line-strong);border-radius:10px;font:600 12px var(--s-font);font-variant-numeric:tabular-nums;color:var(--s-ink);white-space:nowrap}
+.ple-chip.released{border-color:var(--s-warn);color:var(--s-warn)}
+.ple-auto{display:inline-flex;align-items:center;gap:6px;margin-left:auto;color:var(--s-gray);cursor:pointer;user-select:none;white-space:nowrap}
+.ple-auto input{margin:0;accent-color:var(--s-ink)}
+.ple-auto-status{font-size:12px;color:var(--s-gray);font-variant-numeric:tabular-nums}
 
 
 .monitor-side{display:contents}
@@ -1178,6 +1185,13 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
         </dl>
       </div>
       <div class="gpu-apps"><span class="display-label">Using the card</span><div id="gpu-app-list" class="gpu-app-list">Waiting for app readings…</div></div>
+      <div id="ple-vram-bar" class="ple-bar" hidden>
+        <span class="display-label">PLE table</span>
+        <span id="ple-vram-chip" class="ple-chip">—</span>
+        <button type="button" id="ple-vram-btn" class="key key-tiny">Free VRAM</button>
+        <label class="ple-auto"><input type="checkbox" id="ple-auto-toggle"><span>Auto-evict under VRAM pressure</span></label>
+        <span id="ple-auto-status" class="ple-auto-status"></span>
+      </div>
       <p class="note">A loaded model holds GPU memory even while idle, so high usage alone is not a problem. The hatched band above the dashed line is the desktop reserve: memory NInfer leaves free for your other apps when it starts. Windows reports each app's dedicated memory; shared allocations appear in several apps, so the list does not add up to the card total.</p>
       <p id="memory-guidance" class="pad-line amber" hidden></p>
     </section>
@@ -4929,6 +4943,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     const memMessage = usedBytes == null ? 'Memory readings are unavailable. Open Diagnose for details.' : breached ? 'Available memory is below the desktop reserve. Review memory settings or close other GPU-heavy apps.' : '';
     guidanceEl.textContent = memMessage;
     guidanceEl.hidden = !memMessage;
+    renderPleVramBar(s);
     const reserveEl = $('dt-reserve'), reservationEl = $('dt-reservation');
     if (av && av.desktop_reserve) {
       const r = av.desktop_reserve;
@@ -5113,6 +5128,136 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
   btnStart.onclick = () => runAction('start');
   btnStop.onclick = () => showConfirmModal('stop', btnStop);
   btnRestart.onclick = () => showConfirmModal('restart', btnRestart);
+
+  // Live PLE VRAM residency control & optional auto-eviction toggle.
+  let pleBusy = false, plePolicyBusy = false, pleCurrentlyReleased = false;
+  function renderPleVramBar(s) {
+    const bar = $('ple-vram-bar');
+    if (!bar) return;
+    const vc = s && s.vram_control ? s.vram_control : null;
+    const tiers = vc && Array.isArray(vc.tiers) ? vc.tiers : [];
+    const ple = tiers.find(t => t && t.name === 'ple') || null;
+    const rel = vc && vc.release ? vc.release : {supported: false, reason: ''};
+    const ready = s && s.health && s.health.status === 200;
+    if (!ready || !ple) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    pleCurrentlyReleased = !!ple.released;
+    const chip = $('ple-vram-chip');
+    const btn = $('ple-vram-btn');
+    const toggle = $('ple-auto-toggle');
+    const status = $('ple-auto-status');
+    if (ple.released) {
+      chip.textContent = `Host RAM · ${gib(ple.host_bytes)} (VRAM freed)`;
+      chip.className = 'ple-chip released';
+    } else {
+      chip.textContent = `Device · ${gib(ple.held_bytes)} VRAM`;
+      chip.className = 'ple-chip';
+    }
+    if (pleBusy) {
+      btn.disabled = true;
+      btn.textContent = ple.released ? 'Restoring Device PLE…' : 'Moving PLE to Host…';
+    } else if (!rel.supported) {
+      btn.disabled = true;
+      btn.textContent = ple.released ? 'Restore Device PLE' : 'Free VRAM';
+      btn.title = rel.reason || 'Live PLE transition is not supported for this configuration';
+    } else {
+      btn.disabled = false;
+      btn.title = ple.released
+        ? 'Copy PLE weights directly back from Host RAM to GPU VRAM (~0.5 s)'
+        : 'Evict PLE weights directly from GPU VRAM to Host RAM (~0.5 s, zero restart)';
+      btn.textContent = ple.released
+        ? `Restore Device PLE (${gib(ple.max_bytes)})`
+        : `Free ${gib(ple.held_bytes)} (Host PLE)`;
+    }
+    const ap = vc && vc.auto_policy ? vc.auto_policy : null;
+    if (ap && !plePolicyBusy) {
+      toggle.checked = !!ap.enabled;
+    }
+    toggle.disabled = plePolicyBusy || !rel.supported;
+    if (!ap || !ap.enabled) {
+      status.textContent = '';
+    } else if (ap.state === 'pressure') {
+      status.textContent = `pressure ${ap.pressure_seconds}/${ap.release_debounce_s}s`;
+    } else if (ap.state === 'reclaiming_wait') {
+      status.textContent = `reclaiming in ${Math.max(0, ap.reclaim_cooldown_s - ap.clear_seconds)}s`;
+    } else if (ap.state === 'released_manual') {
+      status.textContent = 'paused (manual release)';
+    } else if (ap.state === 'released_auto') {
+      status.textContent = 'auto-evicted · waiting for VRAM headroom';
+    } else if (ap.state === 'backoff') {
+      status.textContent = ap.last_error ? `retry backoff (${ap.last_error})` : 'retry backoff';
+    } else {
+      status.textContent = 'watching reserve';
+    }
+  }
+  const pleVramBtn = $('ple-vram-btn');
+  if (pleVramBtn) {
+    pleVramBtn.onclick = async () => {
+      if (pleBusy) return;
+      const release = !pleCurrentlyReleased;
+      pleBusy = true;
+      pleVramBtn.disabled = true;
+      pleVramBtn.textContent = release ? 'Moving PLE to Host…' : 'Restoring Device PLE…';
+      notify(release ? 'Evicting PLE table to Host RAM…' : 'Restoring PLE table to GPU VRAM…');
+      try {
+        const resp = await fetch(release ? '/api/vram/release' : '/api/vram/reclaim', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json', 'X-NInfer-Supervisor': '1'},
+          body: JSON.stringify({reason: release ? 'manual_release' : 'manual_reclaim'})
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'HTTP ' + resp.status);
+        const ms = Number.isFinite(data.elapsed_ms) ? ` in ${Math.round(data.elapsed_ms)} ms` : '';
+        notify(release
+          ? `PLE moved to Host RAM${ms}. GPU VRAM freed; overlays and HTTP server stayed live.`
+          : `PLE restored to GPU VRAM${ms}. Full Device-PLE decode speed active.`);
+        if (lastState) {
+          if (data.vram_control) lastState.vram_control = data.vram_control;
+          renderPleVramBar(lastState);
+        }
+        fetch('/api/state').then(r => r.ok ? r.json() : null).then(st => { if (st) render(st); }).catch(() => {});
+      } catch (err) {
+        notify('PLE VRAM transition failed: ' + err.message, true);
+      } finally {
+        pleBusy = false;
+        if (lastState) renderPleVramBar(lastState);
+      }
+    };
+  }
+  const pleAutoToggle = $('ple-auto-toggle');
+  if (pleAutoToggle) {
+    pleAutoToggle.onchange = async () => {
+      if (plePolicyBusy) return;
+      const enabled = pleAutoToggle.checked;
+      plePolicyBusy = true;
+      pleAutoToggle.disabled = true;
+      try {
+        const resp = await fetch('/api/vram/policy', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json', 'X-NInfer-Supervisor': '1'},
+          body: JSON.stringify({enabled})
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'HTTP ' + resp.status);
+        notify(enabled
+          ? 'Automatic PLE eviction enabled: PLE moves to Host RAM if VRAM drops below the desktop reserve.'
+          : 'Automatic PLE eviction disabled.');
+        if (lastState && data.vram_control) {
+          lastState.vram_control = data.vram_control;
+          renderPleVramBar(lastState);
+        }
+      } catch (err) {
+        pleAutoToggle.checked = !enabled;
+        notify('Could not update auto-eviction policy: ' + err.message, true);
+      } finally {
+        plePolicyBusy = false;
+        if (lastState) renderPleVramBar(lastState);
+      }
+    };
+  }
 
   // Log controls
   btnAutoscroll.onclick = () => {

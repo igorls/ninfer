@@ -2864,6 +2864,129 @@ int test_handler_exception_answers_error() {
     return f;
 }
 
+int test_vram_auto_ple_policy() {
+    using namespace ninfer::supervisor;
+    int f = 0;
+
+    // Default config omits vram_policy.
+    SupervisorConfig def;
+    def.engine.executable = "ninfer-serve.exe";
+    f += check(!config_to_json(def).contains("vram_policy"),
+               "default vram_policy is omitted from config_to_json");
+
+    // Non-default vram_policy round-trips through JSON.
+    def.vram_policy.enabled            = true;
+    def.vram_policy.release_debounce_s = 7;
+    def.vram_policy.reclaim_cooldown_s = 90;
+    def.vram_policy.reclaim_margin_gib = 3.5;
+    const auto reloaded = load_config_json(config_to_json(def).dump());
+    f += check(reloaded.vram_policy.enabled && reloaded.vram_policy.release_debounce_s == 7 &&
+                   reloaded.vram_policy.reclaim_cooldown_s == 90 &&
+                   reloaded.vram_policy.reclaim_margin_gib == 3.5,
+               "vram_policy round-trips through config JSON");
+
+    // State machine: disabled never acts.
+    constexpr std::uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+    AutoPleEvictionController ctl;
+    AutoPleObservation obs;
+    obs.engine_ready   = true;
+    obs.supported      = true;
+    obs.ple_released   = false;
+    obs.ple_held_bytes = 11 * GiB;
+    obs.ple_max_bytes  = 11 * GiB;
+    obs.reserve_bytes  = 8 * GiB;
+    obs.free_bytes     = 4 * GiB;
+    f += check(ctl.tick(obs, 1000) == AutoPleAction::None && ctl.state == "disabled",
+               "disabled auto-PLE controller does not act");
+
+    // Enabled: requires consecutive ticks >= release_debounce_s.
+    VramAutoPlePolicy pol;
+    pol.enabled            = true;
+    pol.release_debounce_s = 3;
+    pol.reclaim_cooldown_s = 2;
+    pol.reclaim_margin_gib = 2.0;
+    pol.failure_backoff_s  = 10;
+    ctl.set_policy(pol);
+    f += check(ctl.tick(obs, 2000) == AutoPleAction::None && ctl.pressure_seconds == 1,
+               "pressure tick 1 debounces");
+    f += check(ctl.tick(obs, 3000) == AutoPleAction::None && ctl.pressure_seconds == 2,
+               "pressure tick 2 debounces");
+    // Transient relief resets counter.
+    obs.free_bytes = 10 * GiB;
+    f += check(ctl.tick(obs, 4000) == AutoPleAction::None && ctl.pressure_seconds == 0 &&
+                   ctl.state == "idle",
+               "transient headroom relief resets pressure debounce");
+    // Three consecutive ticks trigger Release.
+    obs.free_bytes = 5 * GiB;
+    f += check(ctl.tick(obs, 5000) == AutoPleAction::None, "debounce 1/3");
+    f += check(ctl.tick(obs, 6000) == AutoPleAction::None, "debounce 2/3");
+    f += check(ctl.tick(obs, 7000) == AutoPleAction::Release, "debounce 3/3 triggers Release");
+
+    // Failure enters backoff and suppresses retries until retry_after_ms.
+    ctl.record_result(false, "host ram reserve", 7000);
+    f += check(ctl.tick(obs, 12000) == AutoPleAction::None && ctl.state == "backoff",
+               "failure enters backoff window");
+    f += check(ctl.tick(obs, 18000) == AutoPleAction::None && ctl.pressure_seconds == 1,
+               "pressure resumes after backoff expires");
+
+    // Manual release is NEVER overridden by auto-reclaim.
+    ctl.record_result(true, "", 19000);
+    obs.ple_released   = true;
+    obs.ple_held_bytes = 0;
+    obs.last_reason    = "manual_release";
+    obs.free_bytes     = 40 * GiB;
+    f += check(ctl.tick(obs, 20000) == AutoPleAction::None && ctl.state == "released_manual",
+               "manual release is preserved");
+    f += check(ctl.tick(obs, 21000) == AutoPleAction::None && ctl.state == "released_manual",
+               "manual release stays preserved across ticks");
+
+    // Auto release waits for ple_max + reserve + margin (11 + 8 + 2 = 21 GiB).
+    obs.last_reason = "auto_pressure";
+    obs.free_bytes  = 20 * GiB;
+    f += check(ctl.tick(obs, 22000) == AutoPleAction::None && ctl.state == "released_auto",
+               "auto release does not reclaim below margin");
+    obs.free_bytes = 22 * GiB;
+    f += check(ctl.tick(obs, 23000) == AutoPleAction::None && ctl.state == "reclaiming_wait",
+               "auto reclaim cooldown 1/2");
+    f += check(ctl.tick(obs, 24000) == AutoPleAction::Reclaim,
+               "auto reclaim cooldown 2/2 triggers Reclaim");
+
+    // HTTP proxy round-trip for /admin/vram/release and /admin/vram/reclaim.
+    httplib::Server server;
+    std::string seen_path;
+    nlohmann::json seen_body;
+    server.Post("/admin/vram/release", [&](const httplib::Request& req, httplib::Response& res) {
+        seen_path = req.path;
+        seen_body = nlohmann::json::parse(req.body, nullptr, false);
+        res.set_content(nlohmann::json{{"ok", true}, {"current", "host"}}.dump(), "application/json");
+    });
+    server.Post("/admin/vram/reclaim", [&](const httplib::Request& req, httplib::Response& res) {
+        seen_path = req.path;
+        seen_body = nlohmann::json::parse(req.body, nullptr, false);
+        res.set_content(nlohmann::json{{"ok", true}, {"current", "device"}}.dump(),
+                        "application/json");
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    std::thread th([&server] { server.listen_after_bind(); });
+    server.wait_until_ready();
+    EngineSpec eng;
+    eng.engine_host = "127.0.0.1";
+    eng.engine_port = port;
+    auto r1 = post_engine_vram_transition(eng, true, "auto_pressure");
+    f += check(r1.reachable && r1.status == 200 && seen_path == "/admin/vram/release" &&
+                   seen_body.value("tier", "") == "ple" &&
+                   seen_body.value("reason", "") == "auto_pressure",
+               "post_engine_vram_transition release posts /admin/vram/release");
+    auto r2 = post_engine_vram_transition(eng, false, "manual_reclaim");
+    f += check(r2.reachable && r2.status == 200 && seen_path == "/admin/vram/reclaim" &&
+                   seen_body.value("tier", "") == "ple" &&
+                   seen_body.value("reason", "") == "manual_reclaim",
+               "post_engine_vram_transition reclaim posts /admin/vram/reclaim");
+    server.stop();
+    th.join();
+    return f;
+}
+
 int main() {
     int failures = 0;
     failures += test_retired_flag_migration();
@@ -2923,6 +3046,7 @@ int main() {
     failures += test_engine_bench();
     failures += test_frontends_request();
     failures += test_frontend_host_apply();
+    failures += test_vram_auto_ple_policy();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

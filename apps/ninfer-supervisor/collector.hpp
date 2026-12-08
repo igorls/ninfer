@@ -88,6 +88,10 @@ public:
     nlohmann::json series_json();
     nlohmann::json throughput_series_json();
     nlohmann::json vram_control_json();
+    nlohmann::json auto_ple_status_json();
+    void set_auto_ple_policy(VramAutoPlePolicy policy);
+    [[nodiscard]] VramAutoPlePolicy auto_ple_policy();
+    void refresh_admin_vram_now();
     nlohmann::json insights_report();
     void note_engine_state(const std::string& state, const std::string& last_event);
 
@@ -131,6 +135,7 @@ private:
     // Caller holds mu_.
     void reset_live_request_log_locked();
     void observe_loop();
+    void maybe_step_auto_ple(const Collected& snap);
     void record_transitions(const Collected& snap);
     void persist_sample(const VramSample& s);
     void persist_event(const VramSeriesEvent& e);
@@ -197,6 +202,7 @@ private:
     nlohmann::json last_gpu_processes_ = {{"ok", false}, {"apps", nlohmann::json::array()}};
     HealthObserver health_observer_;
     EngineStateProvider engine_state_provider_;
+    AutoPleEvictionController auto_ple_;
 };
 
 } // namespace ninfer::supervisor

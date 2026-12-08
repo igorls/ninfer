@@ -82,6 +82,9 @@ public:
           speculative_positions_(options.speculative.backend == SpeculativeBackend::None
                                      ? 0
                                      : options.speculative.draft_tokens),
+          use_cuda_graph_(options.use_cuda_graph),
+          desktop_reserve_bytes_(options.desktop_reserve_bytes),
+          memory_headroom_bytes_(options.memory_headroom_bytes),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
           resources_(options.context_cache.enabled, std::move(context_cost)),
           slots_(max_concurrency_), capture_decisions_(max_concurrency_),
@@ -468,6 +471,28 @@ public:
             instance_.executor->release_overlay_graphs_if_unused();
         });
         (void)pending.get();
+    }
+
+    [[nodiscard]] PleResidencyStatus ple_residency_status() const {
+        return instance_.executor->ple_residency_status();
+    }
+
+    [[nodiscard]] PleResidencyTransition set_ple_residency(PlePlacement target) {
+        PleResidencyTransition result{};
+        auto pending = run_at_quiescence([this, target, &result] {
+            if (use_cuda_graph_) {
+                const auto before = instance_.executor->ple_residency_status();
+                if (before.supported && before.current != target) {
+                    resources_.release_all(*instance_.session);
+                    publish_runtime_stats();
+                }
+            }
+            result = instance_.executor->set_ple_residency(target, desktop_reserve_bytes_,
+                                                           memory_headroom_bytes_);
+            publish_runtime_stats();
+        });
+        (void)pending.get();
+        return result;
     }
 
 private:
@@ -1083,6 +1108,9 @@ private:
     const std::uint32_t max_concurrency_;
     const std::size_t max_outstanding_;
     const std::uint32_t speculative_positions_;
+    const bool use_cuda_graph_;
+    const std::size_t desktop_reserve_bytes_;
+    const std::size_t memory_headroom_bytes_;
     std::optional<SpeculativeStartupSummary> speculative_startup_;
     const std::chrono::milliseconds pending_timeout_;
     ResourceManagement resources_;

@@ -1,10 +1,14 @@
 #pragma once
 
 #include "models/qwen4_exp/ple/parameters.h"
+#include "core/buffer.h"
+#include "core/device.h"
 #include "core/nf4.h"
+#include "ninfer/ops/ple.h"
 
 #include <cstdlib>
 #include <memory>
+#include <variant>
 #include <vector>
 
 namespace ninfer::models::qwen4_exp::ple::host {
@@ -22,10 +26,21 @@ struct RowRequest {
 class Table {
 public:
     Table(const artifact::Reader&, const LookupParameters&);
+    // Direct D2H construction from GPU-resident PLE shards (zero disk I/O).
+    Table(const LookupParameters&, std::span<const ops::Nf4EmbeddingShard>, CudaExecutionView);
+    Table(const LookupParameters&, std::span<const ops::U4z8EmbeddingShard>, CudaExecutionView);
     Table(Table&&) noexcept            = default;
     Table& operator=(Table&&) noexcept = default;
     Table(const Table&)                = delete;
     Table& operator=(const Table&)     = delete;
+
+    // Direct H2D upload from Host RAM PLE into a freshly allocated DeviceBuffer (zero disk I/O).
+    void upload_to_device(
+        const LookupParameters&, DeviceContext&, DeviceBuffer& pages_out, DeviceBuffer& decode_out,
+        std::variant<std::vector<ops::Nf4EmbeddingShard>, std::vector<ops::U4z8EmbeddingShard>>&
+            shards_out) const;
+
+    [[nodiscard]] static std::size_t device_backing_bytes(const LookupParameters&);
 
     [[nodiscard]] std::uint32_t row_elements() const noexcept { return row_elements_; }
 

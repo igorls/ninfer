@@ -188,6 +188,14 @@ public:
         return engine_->list_overlays();
     }
 
+    [[nodiscard]] ninfer::PleResidencyStatus ple_residency_status() const {
+        return engine_->ple_residency_status();
+    }
+
+    [[nodiscard]] ninfer::PleResidencyTransition set_ple_residency(ninfer::PlePlacement target) const {
+        return engine_->set_ple_residency(target);
+    }
+
     [[nodiscard]] std::string artifact_id_hex() const { return engine_->artifact_id_hex(); }
 
     [[nodiscard]] ninfer::ModelSamplingDefaults sampling_defaults() const {

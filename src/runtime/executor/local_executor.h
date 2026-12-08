@@ -339,6 +339,36 @@ public:
         }
     }
 
+    [[nodiscard]] PleResidencyStatus ple_residency_status() const override {
+        if constexpr (requires { worker_->program().ple_residency_status(); }) {
+            return worker_->program().ple_residency_status();
+        } else {
+            return {.supported = false,
+                    .reason    = "this model does not support live PLE residency transitions"};
+        }
+    }
+
+    [[nodiscard]] PleResidencyTransition
+    set_ple_residency(PlePlacement target, std::size_t desktop_reserve_bytes,
+                      std::size_t headroom_bytes) override {
+        require_available();
+        if (pool_.busy())
+            throw std::logic_error("live PLE residency transition requires an idle executor");
+        if constexpr (requires {
+                          worker_->program().set_ple_residency(worker_->model(), target,
+                                                               desktop_reserve_bytes,
+                                                               headroom_bytes);
+                      }) {
+            auto result = worker_->program().set_ple_residency(
+                worker_->model(), target, desktop_reserve_bytes, headroom_bytes);
+            sample_resources(true);
+            return result;
+        } else {
+            throw std::invalid_argument(
+                "this model does not support live PLE residency transitions");
+        }
+    }
+
     [[nodiscard]] std::vector<OverlaySlotInfo> list_overlays() const override {
         if constexpr (requires { worker_->model().list_overlays(); }) {
             return worker_->model().list_overlays();

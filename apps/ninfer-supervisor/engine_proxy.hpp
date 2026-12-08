@@ -47,6 +47,8 @@ EngineJsonResponse load_engine_overlay(const EngineSpec& engine, const std::stri
 EngineJsonResponse unload_engine_overlay(const EngineSpec& engine, const std::string& id);
 EngineJsonResponse set_engine_default_overlay(const EngineSpec& engine,
                                               const nlohmann::json& payload);
+EngineJsonResponse post_engine_vram_transition(const EngineSpec& engine, bool release,
+                                               const std::string& reason);
 
 // The dashboard's API test bench: /api/engine/<engine route> forwards to that engine route.
 // Every method needs a local caller and the supervisor control header, like the engine controls,

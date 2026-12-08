@@ -32,6 +32,10 @@ public:
         return materialization_;
     }
 
+    [[nodiscard]] const artifact::MaterializationPlan& ple_materialization() const {
+        return ple_materialization_;
+    }
+
     [[nodiscard]] const ple::disk::Table& ple_table() const { return *ple_; }
 
     [[nodiscard]] const std::shared_ptr<const ple::disk::Table>& ple_table_owner() const {
@@ -54,6 +58,7 @@ private:
     const artifact::Reader* reader_;
     std::shared_ptr<const ModelDefinition> definition_;
     artifact::MaterializationPlan materialization_;
+    artifact::MaterializationPlan ple_materialization_;
     std::vector<Device> devices_, bank_devices_;
     std::shared_ptr<const ple::disk::Table> ple_;
     RankPlan rank_;

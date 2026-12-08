@@ -2574,3 +2574,54 @@ Hardware qualification (Linux, RTX 5090 32 GiB, Qwen4-35B-A3B uncalibrated Turbo
   `10.73 GiB` Host RAM.
 
 Open hardware qualification: `U4Z8_G16_FP16` real-artifact Host PLE run.
+
+### Fork extension: Live PLE residency eviction/reclaim & Supervisor VRAM control
+
+Added zero-restart live `Device PLE <-> Host PLE` residency transitions in `ninfer-serve` and
+1-click / optional automatic VRAM-pressure step-down controls in `ninfer-supervisor`:
+
+- **Engine & `qwen4_exp`**:
+  - Decoupled `DevicePleTable` GPU backing into its own independently freeable `DeviceBuffer`
+    (`ModelShard::evict_ple_to_host`, `ModelShard::reclaim_ple_to_device`) and added direct
+    VRAM <-> Host RAM transfer paths on `ple::host::Table` (NF4 and U4Z8, zero disk I/O).
+  - Reserved dual-mode PLE staging up front on discrete single-rank GPUs so live `Device <-> Host`
+    transitions require no `persistent_` or `context_` reallocation.
+  - Added `Engine::ple_residency_status()` and `Engine::set_ple_residency(PlePlacement)` executing
+    at Engine quiescence: enforces 8 GiB Host RAM reserve on eviction and desktop reserve +
+    headroom on reclaim, refuses eviction when `ple_engram_v1` overlays / DFlash2 / lookup drafts
+    are active, clears cached KV prefixes before CUDA Graph re-capture, and rolls back cleanly on
+    failure. All mounted non-engram overlays (`subspace_v1`, `lora_v1`, `kb_cartridge_v1`) and
+    HTTP server state survive intact.
+- **Serving (`/admin/vram`)**:
+  - `GET /admin/vram` publishes `tiers: [{name: "ple", released, held_bytes, min_bytes, max_bytes,
+    reclaimable_bytes, host_bytes}]`, `release: {supported, reason}`, `last_transition`, and
+    `last_reason`.
+  - Added `POST /admin/vram/release` and `POST /admin/vram/reclaim`.
+- **Supervisor (`ninfer-supervisor`)**:
+  - Added loopback + `X-NInfer-Supervisor: 1` endpoints `POST /api/vram/release`,
+    `POST /api/vram/reclaim`, and `POST /api/vram/policy`.
+  - Added compact PLE residency bar on the Monitor GPU memory card with 1-click Free/Restore button
+    and persisted optional `Auto-evict under VRAM pressure` toggle (`vram_policy` in
+    `supervisor.json`). Auto-pressure runs in `Collector::observe_loop()` (1 Hz, even with no
+    browser open), debounces sustained reserve breach before evicting (`reason: "auto_pressure"`),
+    reclaims only after headroom returns for the cooldown window, and never overrides a manual
+    release.
+
+Verification (Windows 11, MSVC 19.51, CUDA 13.3, RTX PRO 6000 Blackwell):
+
+- Unit tests pass: `ninfer_supervisor_test` (including `AutoPleEvictionController` state machine,
+  config JSON round-trip, and `/admin/vram/release|reclaim` proxy round-trip),
+  `ninfer_supervisor_dashboard_test`, `ninfer_ple_disk_prepare_host_test`,
+  `ninfer_qwen4_exp_startup_test`, `ninfer_qwen4_exp_packed_prefill_test`, and
+  `ninfer_http_overlays_test`.
+- Live E2E `ninfer-serve` verification on Qwen4-35B-A3B Turbo NVFP4 (`--spec mtp --draft-tokens 2`,
+  `--no-vision`, `--desktop-reserve 8GiB`):
+  - `POST /admin/vram/release`: `5,987 ms` engine (`6,009 ms` wall), NVML `memory.used` dropped
+    **`-11,112 MiB` (`-10.85 GiB`)** immediately (`held_bytes: 0`, `host_bytes: 10.73 GiB`).
+  - `POST /admin/vram/reclaim`: `3,157 ms` engine (`3,185 ms` wall), NVML `memory.used` restored
+    `+11,102 MiB` (`-10 MiB` net vs initial, zero leak; idempotent repeat returns `changed: false`).
+  - Greedy `/v1/chat/completions` (`temperature: 0`, 35 completion tokens) matched identically across
+    Device PLE #1 -> Host PLE -> Device PLE #2.
+
+Open verification: Linux build, RTX 5090 live release/reclaim run, `U4Z8_G16_FP16` live D2H/H2D
+transfer, and end-to-end Supervisor auto-pressure trigger under synthetic GPU load.

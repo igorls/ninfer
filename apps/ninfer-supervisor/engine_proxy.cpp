@@ -248,6 +248,16 @@ EngineJsonResponse set_engine_default_overlay(const EngineSpec& engine,
         client.Post("/admin/overlays/default", payload.dump(), "application/json"));
 }
 
+EngineJsonResponse post_engine_vram_transition(const EngineSpec& engine, bool release,
+                                               const std::string& reason) {
+    auto client = make_admin_client(engine, 45);
+    nlohmann::json body = {{"tier", "ple"}};
+    if (!reason.empty()) { body["reason"] = reason; }
+    return parse_engine_json_result(
+        client.Post(release ? "/admin/vram/release" : "/admin/vram/reclaim", body.dump(),
+                    "application/json"));
+}
+
 void add_engine_bench_routes(httplib::Server& server, EngineSpecProvider engine,
                              const std::atomic<bool>& stopping,
                              std::function<bool(const std::string& remote)> local_peer) {

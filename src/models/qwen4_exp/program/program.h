@@ -7,6 +7,8 @@
 #include "models/common/graph_preparation.h"
 
 namespace ninfer::models::qwen4_exp {
+class ModelShard;
+
 namespace execution {
 class Parameters;
 }
@@ -33,6 +35,10 @@ public:
     [[nodiscard]] bool needs_overlay_graph_refresh() const;
     void prepare_overlay_graphs();
     void release_overlay_graphs_if_unused();
+    [[nodiscard]] PleResidencyStatus ple_residency_status() const;
+    [[nodiscard]] PleResidencyTransition set_ple_residency(ModelShard&, PlePlacement target,
+                                                           std::size_t desktop_reserve_bytes,
+                                                           std::size_t headroom_bytes);
     void validate_work(const Work&, runtime::FrameKind) const;
     void start(runtime::ExecutionRequest<ExecutionTypes>&&);
     void validate_decision(runtime::ExecutionTicket, const runtime::DecisionInput&) const;

@@ -89,6 +89,7 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
             requests.push_back({part.object, devices[i],
                                 devices[i] == Device::cpu() ? artifact::HostAccess::CudaTransfer
                                                             : artifact::HostAccess::CpuOnly});
+    std::vector<artifact::PlacementRequest> ple_requests;
     if (ple_placement == ple::Placement::Device) {
         const auto& shards = definition->ple_parameters().shards;
         if (shards.empty())
@@ -102,18 +103,22 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
             if ((!nf4 && !u4z8) || shard.geometry.format != expected_format)
                 throw artifact::ArtifactError(
                     "Device PLE placement requires homogeneous paged NF4 or split-plane U4Z8 PLE shards");
-            requests.push_back({shard.object, cuda, artifact::HostAccess::CpuOnly});
+            ple_requests.push_back({shard.object, cuda, artifact::HostAccess::CpuOnly});
         }
         table.reset();
     }
     auto storage = artifact::plan_materialization(reader, requests);
+    artifact::MaterializationPlan ple_storage;
+    if (!ple_requests.empty()) ple_storage = artifact::plan_materialization(reader, ple_requests);
     if (ple_placement == ple::Placement::Disk && !table)
         table = std::make_shared<const ple::disk::Table>(reader, definition->ple_parameters());
     else if (ple_placement != ple::Placement::Disk)
         table.reset();
     auto rank = plan_single_rank(*definition, ple_placement);
-    return {reader,           std::move(definition), std::move(storage), std::move(devices),
-            std::move(banks), std::move(table),      std::move(rank)};
+    ResolvedLoadPlan out(reader, std::move(definition), std::move(storage), std::move(devices),
+                         std::move(banks), std::move(table), std::move(rank));
+    out.ple_materialization_ = std::move(ple_storage);
+    return out;
 }
 
 ResolvedLoadPlan resolve_rank_load(const artifact::Reader& reader,
@@ -182,12 +187,18 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
                                                           PleTable{std::move(plan.ple_)}));
     out->rank_ = std::move(plan.rank_);
     if (out->rank_.ple_placement == ple::Placement::Device) {
-        out->ple_ = build_device_ple_table(
+        auto ple_backing = artifact::materialize(
+            *plan.reader_, std::move(plan.ple_materialization_), device.transfer_view(), observer);
+        out->ple_load_stats_ = ple_backing.stats();
+        auto device_ple      = build_device_ple_table(
             *out->definition_, out->rank_, device, [&](std::size_t i) -> const WeightParent& {
                 const auto shard_id = out->rank_.ple_shards.begin + i;
-                return out->backing_.device_parent(
+                return ple_backing.device_parent(
                     out->definition_->ple_parameters().shards.at(shard_id).object);
             });
+        device_ple.backing_bytes = ple_backing.stats().device_capacity_bytes;
+        device_ple.backing.emplace<artifact::MaterializedArtifact>(std::move(ple_backing));
+        out->ple_ = std::move(device_ple);
     } else if (out->rank_.ple_placement == ple::Placement::Host) {
         out->ple_ = std::make_shared<const ple::host::Table>(*plan.reader_,
                                                              out->definition_->ple_parameters());
