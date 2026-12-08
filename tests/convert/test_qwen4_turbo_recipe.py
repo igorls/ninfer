@@ -13,7 +13,7 @@ from safetensors.torch import save_file
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import binding_parts
 from tools.convert import qwen4_exp
-from tools.convert.official_recipes import FP8, FP8_FP32, NF4, Q8, RECIPES
+from tools.convert.official_recipes import FP8, FP8_FP32, NF4, Q4, Q5, Q6, Q8, RECIPES
 from tools.convert.pipeline import convert
 from tools.convert.qwen4_calibrate import (
     build_calibration_document,
@@ -236,6 +236,26 @@ def test_qwen4_35b_a3b_pro6000_turbo_nvfp4_recipe_with_dflash2(tmp_path, with_ca
         # MTP dense projections are FP8.
         assert fmt_of("mtp/fc_embedding") == FP8
         assert fmt_of("mtp/fc_hidden") == FP8
+
+        # Vision projections use upstream Q4/Q5/Q6/Q8 quantization; norms/biases/pos stay BF16.
+        assert fmt_of("vision/patch_embedding") == Q6
+        assert fmt_of("vision/layers/0/attention/query") == Q4
+        assert fmt_of("vision/layers/0/attention/key") == Q4
+        assert fmt_of("vision/layers/0/attention/value") == Q4
+        qkv_ids = {
+            binding_parts(artifact.directory.bindings[f"vision/layers/0/attention/{r}"],
+                          artifact.by_id, f"vision/layers/0/attention/{r}")[0][0]
+            for r in ("query", "key", "value")
+        }
+        assert len(qkv_ids) == 1
+        assert fmt_of("vision/layers/0/attention/output") == Q5
+        assert fmt_of("vision/layers/0/mlp/fc1") == Q4
+        assert fmt_of("vision/layers/0/mlp/fc2") == Q5
+        assert fmt_of("vision/merger/fc1") == Q8
+        assert fmt_of("vision/merger/fc2") == Q8
+        assert fmt_of("vision/position_embedding") == "bf16"
+        assert fmt_of("vision/layers/0/norm1_weight") == "bf16"
+        assert fmt_of("vision/merger/norm_weight") == "bf16"
 
         # DFlash2 projections/codebooks are Q8; conv kernel projections stay BF16.
         assert fmt_of("dflash2/layers/0/attention/query") == Q8

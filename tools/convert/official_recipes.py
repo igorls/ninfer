@@ -50,7 +50,7 @@ def _assign(recipe, name, format, *, source=None, grouped=grouped_mse):
     recipe.assign(name, format=format, method=method, source=source)
 
 
-def _optional(model, recipe, grouped=grouped_mse):
+def _optional(model, recipe, grouped=grouped_mse, *, drafts=True):
     for name, parameter in model.parameters.items():
         if not parameter.projection:
             continue
@@ -66,7 +66,7 @@ def _optional(model, recipe, grouped=grouped_mse):
             else:
                 format = Q5
             _assign(recipe, name, format, grouped=grouped)
-        elif name.startswith(("mtp/", "dflash/", "dflash2/")):
+        elif drafts and name.startswith(("mtp/", "dflash/", "dflash2/")):
             if name.endswith(
                 (
                     "/moe/router",
@@ -79,7 +79,7 @@ def _optional(model, recipe, grouped=grouped_mse):
                 continue
             _assign(recipe, name, Q8, grouped=grouped)
     for backend in ("dflash", "dflash2"):
-        if backend not in model.components:
+        if not drafts or backend not in model.components:
             continue
         layers = model.components[backend]["config"]["num_hidden_layers"]
         for layer in range(layers):
@@ -735,10 +735,12 @@ def qwen4_35b_a3b_pro6000_turbo_nvfp4(model, recipe, sources):
       - Row-scaled FP8 (fp8_e4m3fn_row_bf16) for lm_head, token_embedding, all 81 HC
         down/up mixers, 40L shared experts (gate/up/down), and MTP dense projections.
       - Row-scaled FP8 (fp8_e4m3fn_row_fp32) for GDN/QSA mixers including QSA index_q/k.
-      - Precision-critical BF16/FP32 retained for all RMSNorms, HC inject weights,
-        MoE router/shared_score, GDN a/b projections & conv1d/a_log/dt_bias, PLE
-        projections & conv1d, and Vision.
-      - Resident Device Paged NF4 PLE for 96 GB RTX PRO 6000.
+      - Quantized 27-layer Vision encoder (Q6 patch_embedding, Q4 QKV/fc1, Q5 attn
+        output/fc2, Q8 merger; ~0.26 GiB vs ~0.83 GiB BF16, matching upstream).
+      - Precision-critical BF16/FP32 retained for all RMSNorms, Vision norms/biases/
+        position_embedding, HC inject weights, MoE router/shared_score, GDN a/b
+        projections & conv1d/a_log/dt_bias, and PLE projections & conv1d.
+      - Paged NF4 PLE (Device resident on 96 GB PRO 6000; Host RAM on 32 GB RTX 5090).
       - Optional MTP and DFlash2 companions sharing the FP8 token_embedding & lm_head.
     """
     _require_qwen4(model, moe=True)
@@ -758,6 +760,7 @@ def qwen4_35b_a3b_pro6000_turbo_nvfp4(model, recipe, sources):
         convolution_order="tap_channel",
     )
 
+    _optional(model, recipe, drafts=False)
     recipe.place("text/*", (0,))
     for component, order in (("vision", (1, 0)), ("mtp", (2, 0))):
         if component in model.components:
