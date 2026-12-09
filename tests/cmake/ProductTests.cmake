@@ -69,6 +69,12 @@ ninfer_add_test(ninfer_request_log_file_test
 ninfer_add_test(ninfer_model_residency_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_model_residency.cpp")
 
+ninfer_add_test(ninfer_embeddings_http_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_embeddings_http.cpp"
+          "${PROJECT_SOURCE_DIR}/src/serve/openai_embeddings.cpp"
+          "${PROJECT_SOURCE_DIR}/src/serve/ollama_embed.cpp"
+  LIBRARIES ninfer_product_config ninfer::json)
+
 ninfer_add_test(ninfer_expert_route_recorder_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_route_recorder.cpp"
   LIBRARIES ninfer_serve)
@@ -107,6 +113,8 @@ if(WIN32)
   endif()
   ninfer_add_test(ninfer_supervisor_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_ninfer_supervisor.cpp"
+            "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/engine_child.cpp"
+            "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/sidecar_manager.cpp"
             "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/frontend_server.cpp"
             "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/engine_proxy.cpp"
     LIBRARIES ninfer::httplib ninfer::json ninfer_product_config)

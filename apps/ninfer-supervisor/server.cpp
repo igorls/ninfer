@@ -638,6 +638,7 @@ nlohmann::json DashboardServer::state_json() {
             {"throughput", collector_.throughput_series_json()},
             {"health", std::move(health)},
             {"frontends", frontends_ != nullptr ? frontends_->status_json() : nlohmann::json::array()},
+            {"sidecars", sidecars_ != nullptr ? sidecars_->status_json() : nlohmann::json::array()},
             {"log_tail", log}};
 }
 
@@ -1071,6 +1072,40 @@ void DashboardServer::run() {
     svr.Post("/api/restart", [this, control](const httplib::Request& req, httplib::Response& res) {
         control(req, res, [this] { child_.restart(); });
     });
+
+    svr.Post(R"(/api/sidecars/([^/]+)/(start|stop|restart))",
+             [this](const httplib::Request& req, httplib::Response& res) {
+                 if (!control_allowed(req.remote_addr)) {
+                     res.status = 403;
+                     res.set_content(nlohmann::json{{"error", "control is loopback-only"}}.dump(),
+                                     "application/json; charset=utf-8");
+                     return;
+                 }
+                 if (!supervisor_control_header_ok(
+                         req.get_header_value(std::string(kSupervisorControlHeader)))) {
+                     res.status = 403;
+                     res.set_content(
+                         nlohmann::json{{"error", "missing X-NInfer-Supervisor header"}}.dump(),
+                         "application/json; charset=utf-8");
+                     return;
+                 }
+                 if (sidecars_ == nullptr) {
+                     res.status = 404;
+                     res.set_content(nlohmann::json{{"error", "no sidecars configured"}}.dump(),
+                                     "application/json; charset=utf-8");
+                     return;
+                 }
+                 const std::string id     = req.matches.size() > 1 ? req.matches[1].str() : "";
+                 const std::string action = req.matches.size() > 2 ? req.matches[2].str() : "";
+                 const SidecarControlResult result = sidecars_->control(id, action);
+                 if (result.status != 200) {
+                     res.status = result.status;
+                     res.set_content(nlohmann::json{{"error", result.error}}.dump(),
+                                     "application/json; charset=utf-8");
+                     return;
+                 }
+                 res.set_content(state_json().dump(), "application/json; charset=utf-8");
+             });
 
     svr.Post("/api/desktop-reserve", [this](const httplib::Request& req, httplib::Response& res) {
         auto error = [&res](int status, const char* message) {

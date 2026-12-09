@@ -4,6 +4,7 @@
 #include "dashboard.hpp"
 #include "engine_child.hpp"
 #include "frontend_server.hpp"
+#include "sidecar_manager.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -30,6 +31,7 @@ public:
     // The web frontends: their status for /api/state and the target of POST /api/frontends.
     // Set before run(); owned by main and alive until after run() returns.
     void set_frontend_host(FrontendHost* host) noexcept { frontends_ = host; }
+    void set_sidecar_manager(SidecarManager* sidecars) noexcept { sidecars_ = sidecars; }
 
 private:
     nlohmann::json state_json();
@@ -77,7 +79,8 @@ private:
     Collector& collector_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> listen_failed_{false};
-    FrontendHost* frontends_ = nullptr;
+    FrontendHost* frontends_    = nullptr;
+    SidecarManager* sidecars_   = nullptr;
     void* server_ = nullptr; // httplib::Server*
 };
 

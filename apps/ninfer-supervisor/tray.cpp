@@ -3,6 +3,7 @@
 #include "engine_proxy.hpp"
 
 #include "frontend_server.hpp"
+#include "sidecar_manager.hpp"
 
 #include "run_at_login.hpp"
 
@@ -356,6 +357,41 @@ void show_menu(HWND hwnd, TrayIcon* self) {
     } else {
         append_disabled(menu, kCmdRestart, L"Restart engine", L"monitor-only");
     }
+    if (SidecarManager* sidecars = self->sidecars(); sidecars != nullptr && !sidecars->empty()) {
+        const auto list = sidecars->summaries();
+        HMENU sc_menu   = CreatePopupMenu();
+        for (std::size_t i = 0; i < list.size() && i < kMaxSidecars; ++i) {
+            const auto& sc = list[i];
+            std::wstring state_str = L"stopped";
+            if (!sc.enabled) {
+                state_str = L"disabled";
+            } else if (sc.state == EngineState::Running) {
+                state_str = sc.health == "ok" ? L"running" : L"starting";
+            } else if (sc.state == EngineState::Starting) {
+                state_str = L"starting";
+            } else if (sc.state == EngineState::Halted) {
+                state_str = L"halted";
+            } else if (sc.state == EngineState::BackingOff) {
+                state_str = L"backing off";
+            }
+            const std::wstring title =
+                widen(sc.name) + L" (:" + std::to_wstring(sc.port) + L" · " + state_str + L")";
+            if (!sc.enabled || !self->manages_engine()) {
+                append_disabled(sc_menu, 0, title,
+                                !sc.enabled ? L"disabled" : L"monitor-only");
+                continue;
+            }
+            HMENU item_menu = CreatePopupMenu();
+            const bool sc_running =
+                sc.state == EngineState::Running || sc.state == EngineState::Starting;
+            AppendMenuW(item_menu, MF_STRING,
+                        sc_running ? tray_cmd_sidecar_stop(i) : tray_cmd_sidecar_start(i),
+                        sc_running ? L"Stop" : L"Start");
+            AppendMenuW(item_menu, MF_STRING, tray_cmd_sidecar_restart(i), L"Restart");
+            AppendMenuW(sc_menu, MF_POPUP, reinterpret_cast<UINT_PTR>(item_menu), title.c_str());
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sc_menu), L"Sidecars");
+    }
     AppendMenuW(menu, MF_STRING, kCmdQuit, L"Quit supervisor");
 
     SetForegroundWindow(hwnd);
@@ -379,6 +415,9 @@ void show_menu(HWND hwnd, TrayIcon* self) {
     case TrayAction::Idle: self->on_idle_chosen(action.value); break;
     case TrayAction::StartAtLogin: self->on_start_at_login_toggled(); break;
     case TrayAction::OpenFrontend: self->open_frontend(action.value); break;
+    case TrayAction::SidecarStart: self->control_sidecar(action.value, "start"); break;
+    case TrayAction::SidecarStop: self->control_sidecar(action.value, "stop"); break;
+    case TrayAction::SidecarRestart: self->control_sidecar(action.value, "restart"); break;
     case TrayAction::None: break;
     }
 }
@@ -574,6 +613,13 @@ void TrayIcon::open_frontend(int index) const {
     const FrontendLink& link = links[static_cast<std::size_t>(index)];
     if (link.state != FrontendState::Serving) { return; }
     ShellExecuteA(nullptr, "open", link.url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void TrayIcon::control_sidecar(int index, std::string_view action) {
+    if (sidecars_ == nullptr || index < 0) { return; }
+    const auto list = sidecars_->summaries();
+    if (static_cast<std::size_t>(index) >= list.size()) { return; }
+    (void)sidecars_->control(list[static_cast<std::size_t>(index)].id, action);
 }
 
 void TrayIcon::copy_dashboard_url() const {

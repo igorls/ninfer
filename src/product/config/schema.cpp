@@ -48,6 +48,8 @@ constexpr FieldSpec kFields[] = {
      Scope::Common, ConfigurationUnit::Bytes},
     {Field::PrefillChunk, "engine.prefill_chunk", "--prefill-chunk", "", "N|default",
      "Positive multiple of 128; default is resolved by the model.", Scope::Common},
+    {Field::MaxBatchTokens, "embedding.max_batch_tokens", "--max-batch-tokens", "", "N",
+     "Maximum packed tokens per embedding micro-batch / CUDA Graph bucket (8192).", Scope::Common},
     {Field::CudaGraph, "engine.cuda_graph", "--cuda-graph", "--no-cuda-graph", "",
      "Enable CUDA Graph execution."},
     {Field::GpuTiming, "observability.gpu_timing", "--gpu-timing", "--no-gpu-timing", "",
@@ -393,6 +395,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::Device:
         return integer(value, command_line, 0, std::numeric_limits<int>::max());
     case Field::MaxContext:
+    case Field::MaxBatchTokens:
     case Field::CheckpointInterval:
     case Field::MaxPendingRequests:
     case Field::MaxTokens:

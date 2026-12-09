@@ -1,5 +1,6 @@
 #pragma once
 
+#include "serve/embedding_service.h"
 #include "serve/generation_service.h"
 #include "serve/kb_cartridge.h"
 #include "serve/metrics.h"
@@ -67,25 +68,29 @@ httplib::Server::HandlerResponse handle_unrendered_http_error(const product::Ser
                                              std::string_view api_key) noexcept;
 
 using GenerationResidency = ModelResidency<GenerationService>;
+using EmbeddingResidency  = ModelResidency<EmbeddingService>;
 
 class HttpServer {
 public:
     // Builds one ready GenerationService: Engine load and warmup with the startup options. The
     // startup load and every reload after an idle unload run the same loader.
-    using ServiceLoader = std::function<std::unique_ptr<GenerationService>(LoadCause)>;
+    using ServiceLoader          = std::function<std::unique_ptr<GenerationService>(LoadCause)>;
+    using EmbeddingServiceLoader = std::function<std::unique_ptr<EmbeddingService>(LoadCause)>;
 
     HttpServer(product::ServeOptions options, std::shared_ptr<spdlog::logger> logger);
     ~HttpServer();
 
-    // Reserves the configured address before model loading. attach() runs the startup load and
-    // owns the service from then on; listen() enters the blocking accept loop on the
-    // already-bound socket. With --idle-unload the model can later be unloaded and reloaded
-    // while the socket keeps listening.
+    // Reserves the configured address before model loading. attach() / attach_embedding() runs
+    // the startup load and owns the service from then on; listen() enters the blocking accept
+    // loop on the already-bound socket. With --idle-unload the model can later be unloaded and
+    // reloaded while the socket keeps listening.
     bool bind();
     void attach(ServiceLoader loader);
+    void attach_embedding(EmbeddingServiceLoader loader);
     bool listen();
     void stop();
 
+    [[nodiscard]] EnginePurpose purpose() const noexcept { return purpose_; }
     [[nodiscard]] const std::string& public_model_id() const noexcept {
         return served_model_names_.id;
     }
@@ -122,6 +127,11 @@ private:
     // ApiException (503) when the load fails or the server is stopping. Every handler that
     // reaches service_ holds one for as long as it, or its streaming response, uses the model.
     [[nodiscard]] std::shared_ptr<GenerationResidency::Lease> acquire_model();
+    [[nodiscard]] std::shared_ptr<EmbeddingResidency::Lease> acquire_embedding_model();
+    [[nodiscard]] ResidencyStatus residency_status() const;
+    [[nodiscard]] bool has_residency() const noexcept {
+        return residency_ != nullptr || embedding_residency_ != nullptr;
+    }
     // The load error text can name local paths and device details, so only the authenticated
     // admin route includes it; the unauthenticated /health does not.
     [[nodiscard]] nlohmann::json residency_json(bool include_load_error) const;
@@ -131,6 +141,10 @@ private:
     void handle_admin_residency_set(const httplib::Request& req, httplib::Response& res);
     void attach_service(GenerationService& service, LoadCause cause);
     void detach_service(GenerationService& service);
+    void attach_embedding_service(EmbeddingService& service, LoadCause cause);
+    void detach_embedding_service(EmbeddingService& service);
+    void handle_openai_embeddings(const httplib::Request& req, httplib::Response& res);
+    void handle_ollama_embed(const httplib::Request& req, httplib::Response& res);
     // Writes the endpoint-shaped rejection and returns true when a configured key is missing or
     // wrong.
     [[nodiscard]] bool reject_unauthenticated(const httplib::Request& req,
@@ -205,10 +219,14 @@ private:
     void stop_stats_reporter();
 
     // The resident service. Written only by the residency's attach/detach hooks, which run while
-    // no lease exists; read only by a thread that holds a lease from residency_, so the lease's
-    // acquire/release ordering makes every read see the attached service.
-    GenerationService* service_ = nullptr;
+    // no lease exists; read only by a thread that holds a lease from residency_ /
+    // embedding_residency_, so the lease's acquire/release ordering makes every read see the
+    // attached service.
+    EnginePurpose purpose_                 = EnginePurpose::Generation;
+    GenerationService* service_            = nullptr;
     std::unique_ptr<GenerationResidency> residency_;
+    EmbeddingService* embedding_service_   = nullptr;
+    std::unique_ptr<EmbeddingResidency> embedding_residency_;
     std::string props_body_; // /props from the startup load; every reload uses the same options
     product::ServeOptions options_;
     ServedModelNames served_model_names_; // id is the public model id; aliases from --model-alias

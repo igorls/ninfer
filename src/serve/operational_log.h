@@ -14,6 +14,9 @@ class logger;
 
 namespace ninfer::serve {
 
+class EmbeddingService;
+class GenerationService;
+
 enum class OperationalSeverity : std::uint8_t {
     Info,
     Warning,
@@ -50,6 +53,7 @@ public:
     void http_failure(std::string_view endpoint, const RequestFailure& failure,
                       std::string_view request_id = {}) const;
     void engine_capacity(const GenerationService& service) const;
+    void embedding_capacity(const EmbeddingService& service) const;
     void warmup_started() const;
     void warmup_complete(double seconds) const;
     void warmup_failure(double seconds, std::string_view detail) const;

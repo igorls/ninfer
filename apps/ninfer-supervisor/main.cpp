@@ -5,6 +5,7 @@
 #include "logic.hpp"
 #include "run_at_login.hpp"
 #include "server.hpp"
+#include "sidecar_manager.hpp"
 #include "tray.hpp"
 #include "tray_prefs.hpp"
 #include "reserve_budget.hpp"
@@ -159,6 +160,8 @@ int main(int argc, char** argv) {
             cfg.port = port_override;
             ninfer::supervisor::validate_frontends(cfg.frontends, cfg.port,
                                                    cfg.engine.engine_port);
+            ninfer::supervisor::validate_sidecars(cfg.sidecars, cfg.port, cfg.engine.engine_port,
+                                                  cfg.frontends, cfg.monitor_only);
         }
         if (bind_any) { cfg.bind_any = true; }
         if (monitor_only) { cfg.monitor_only = true; }
@@ -257,11 +260,14 @@ int main(int argc, char** argv) {
         collector.set_auto_ple_policy(cfg.vram_policy);
         collector.start_series();
         ninfer::supervisor::DashboardServer server(cfg, child, collector);
+        ninfer::supervisor::SidecarManager sidecars(cfg);
+        server.set_sidecar_manager(&sidecars);
         // The live engine connection, so a key file or port saved through the dashboard reaches
         // the frontends' proxies without a supervisor restart.
         ninfer::supervisor::FrontendHost frontends([&child] { return child.config().engine; });
         server.set_frontend_host(&frontends);
         std::thread engine_thread([&] { child.run_loop(); });
+        sidecars.start_all();
         std::thread http_thread([&] { server.run(); });
         frontends.apply(cfg.frontends);
         std::cout << "ninfer-supervisor dashboard " << url << "\n";
@@ -270,11 +276,13 @@ int main(int argc, char** argv) {
                                           prefs_path, config_abs);
         tray.set_dashboard_listen_failed([&server] { return server.listen_failed(); });
         tray.set_frontends(&frontends);
+        tray.set_sidecars(&sidecars);
         if (announced_login_install) { tray.note_login_installed(); }
         tray.run();
         frontends.stop();
         server.stop();
         collector.stop_series();
+        sidecars.stop_all();
         child.request_quit();
         child.stop();
         if (http_thread.joinable()) { http_thread.join(); }

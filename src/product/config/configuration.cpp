@@ -156,6 +156,9 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
             else
                 value = std::uint64_t{e.prefill_chunk};
             break;
+        case Field::MaxBatchTokens:
+            value = std::uint64_t{e.embedding.max_batch_tokens};
+            break;
         case Field::GpuTiming:
             value = e.observability.gpu_timing;
             break;

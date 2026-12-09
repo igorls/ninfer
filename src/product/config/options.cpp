@@ -434,6 +434,9 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::PrefillChunk:
             engine.prefill_chunk = u32();
             break;
+        case Field::MaxBatchTokens:
+            engine.embedding.max_batch_tokens = u32();
+            break;
         case Field::GpuTiming:
             engine.observability.gpu_timing = boolean();
             break;

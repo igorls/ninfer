@@ -23,6 +23,7 @@ add_executable(ninfer-supervisor WIN32
   dashboard.cpp
   "${CMAKE_CURRENT_BINARY_DIR}/dashboard.rc"
   engine_child.cpp
+  sidecar_manager.cpp
   collector.cpp
   server.cpp
   frontend_server.cpp
