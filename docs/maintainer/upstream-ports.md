@@ -2780,6 +2780,32 @@ Release, Ninja, `embeddinggemma_2_bf16.ninfer`):
   - Concurrent batch saturation (`ninfer_bench_embed`, `8` threads × `batch=8 × 179 tok`):
     **`470.2k tok/s` (`2,606.5 docs/s`, `p50=22.67 ms`)** on OpenAI and **`446.6k tok/s`
     (`2,476.0 docs/s`, `p50=22.87 ms`)** on Ollama.
+- **Official HF `google/embeddinggemma-2` BF16 Conversion & Paired Benchmark vs vLLM `0.32.0`:**
+  - Verified native HF safetensors conversion directly on official ungated `google/embeddinggemma-2`
+    (`413` `language_model.*` BF16 tensors consumed verbatim, `341` physical tensors + `2` HF
+    tokenizer resources, `547.58 MiB` payload, zero converter changes). Against an independent
+    HF-BF16 FP64 oracle across `s1..s4` (`15 / 33 / 1,629 / 3` tok), official HF-BF16 `.ninfer`
+    achieved **`cos = 0.999985 / 0.999976 / 0.999981 / 0.999988`** (`3.4x–5.3x` lower `1 - cos`
+    error than GGUF `Q8_0`-derived weights, and closer to the FP64 oracle on all 4 prompts than
+    vLLM `0.32.0` BF16 at `0.999975 / 0.999965 / 0.999962 / 0.999977`).
+  - Paired keep-alive `POST /v1/embeddings` benchmark on RTX PRO 6000 against vLLM `0.32.0`
+    (`--runner pooling --dtype bfloat16 --language-model-only --max-model-len 8192
+    --max-num-batched-tokens 16384`, run on local WSL2 loopback to avoid cross-VM socket hops;
+    vLLM uses `TRITON_ATTN` without `torch.compile` or CUDA Graphs on `EmbeddingGemma2Model` and
+    without `orjson`):
+    - Cold ready / NVML VRAM delta: NInfer **`4.35 s`** / `~1.24 GiB` vs vLLM `62.86 s` / `+1.52 GiB`.
+    - Single-query keep-alive p50 (`22 / 79 / 308 / 1,230` tok): NInfer **`1.72 / 2.12 / 3.42 /
+      6.91 ms`** vs vLLM `49.30 / 52.14 / 54.72 / 65.12 ms` (**`9.4x–28.7x`**, or `6.9x–28.7x`
+      vs best of 2 passes).
+    - Batch `64` (`20,022` tok) & Batch `128` (`40,082` tok): NInfer **`317.0k / 317.2k tok/s`**
+      (`float`, `3.76x / 3.13x` vs vLLM `84.2k / 101.2k`) and **`406.6k / 426.8k tok/s`**
+      (`base64`, **`4.32x / 3.86x`** vs vLLM `94.2k / 110.4k`); Ragged `64` (`21,788` tok)
+      **`270.3k`** (`float`, `3.08x`) / **`325.0k tok/s`** (`base64`, `3.67x`).
+    - Concurrent `8t x 20` single (`64w`): NInfer **`1,664.0 qps`** (`p50=4.34 ms`, `max=5.71 ms`)
+      vs vLLM `63.4 qps` (`p50=126.4 ms`, best pass `79.0 qps`, **`21.1x–26.2x`**).
+    - Sustained `8t x batch 8` (`~314` tok): NInfer **`618.0k tok/s`** (`1,968 docs/s`,
+      `p50=29.0 ms`) vs vLLM `156.2k tok/s` (`497 docs/s`, `p50=119.2 ms`, **`3.96x`**, `4.14x`
+      with `base64`).
 
 Open hardware qualification: Linux build/qualification and physical RTX 5090 qualification remain
 unverified.
