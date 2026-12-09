@@ -1703,15 +1703,11 @@ public:
         auto pending = driver_.decode(
             members, budgets, constrained, [](const runtime::DecisionRequest& request) {
                 runtime::DecisionInput input{.stage = request.stage};
-                const auto stride = (request.vocabulary + 31U) / 32U;
                 for (const auto& row : request.rows) {
                     runtime::DecisionInput::Row mask;
                     mask.member         = row.member;
                     mask.positions      = row.drafts.size() + 1;
                     mask.dead_positions = 1;
-                    mask.words.resize(stride * mask.positions, 0);
-                    for (std::size_t column = 0; column < mask.positions; ++column)
-                        mask.words[column * stride] = 1;
                     input.rows.push_back(std::move(mask));
                 }
                 return input;

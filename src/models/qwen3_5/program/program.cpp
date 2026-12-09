@@ -341,13 +341,13 @@ void RankProgramImpl::validate_decision(runtime::ExecutionTicket ticket,
         return sampling.constrained && (!prefill || sampling.sample);
     };
     for (const auto& row : input.rows) {
+        const auto expected_positions =
+            prefill
+                ? 1U
+                : static_cast<std::uint32_t>(resources.frame.host_ingress.extents[row.member] + 1);
         if (row.member >= op.batch || validation_marks[row.member] == mark ||
             !needs_mask(row.member) ||
-            row.positions != (prefill
-                                  ? 1U
-                                  : static_cast<std::uint32_t>(
-                                        resources.frame.host_ingress.extents[row.member] + 1)) ||
-            row.words.size() != words * row.positions || (row.dead_positions >> row.positions) != 0)
+            !runtime::valid_decision_row(row, expected_positions, words))
             throw std::invalid_argument("Qwen3.5 decision mask has invalid shape or membership");
         validation_marks[row.member] = mark;
     }

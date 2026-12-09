@@ -545,6 +545,16 @@ std::optional<ConstraintObservation> OutputSession::constraint_observation() con
     return result;
 }
 
+void OutputSession::grammar_masks(std::span<const TokenId> drafts,
+                                  runtime::DecisionInput::Row& out) {
+    if (!constrained()) { throw std::logic_error("mask requested for unconstrained output"); }
+    auto batch                = impl_->grammar->masks(drafts);
+    out.dead_positions        = batch.dead_positions;
+    out.constrained_positions = batch.constrained_positions;
+    out.broadcast_key         = batch.broadcast_key;
+    out.words                 = std::move(batch.words);
+}
+
 std::uint32_t OutputSession::grammar_masks(std::span<const TokenId> drafts,
                                            std::span<std::uint32_t> words) {
     if (!constrained()) { throw std::logic_error("mask requested for unconstrained output"); }

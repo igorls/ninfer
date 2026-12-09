@@ -9,6 +9,7 @@
 #include "models/qwen4_exp/program/graph_kernels.h"
 #include "models/qwen4_exp/execution/text.h"
 #include "models/qwen4_exp/execution/mtp.h"
+#include "models/common/grammar_mask_upload.h"
 #include "models/common/graph/suite.h"
 #include "models/common/qwen/vision/vision.h"
 #include "models/common/vocabulary.h"
@@ -89,6 +90,7 @@ struct ComputeFrame {
     std::uint32_t control_offset = 0;
     std::optional<WorkRow> control_window;
     std::vector<std::uint32_t> dead_positions;
+    std::vector<models::GrammarMaskMode> row_mask_modes;
     runtime::CommandSequence retirement;
     GpuExecutionObservation gpu;
     AttentionWorkCounters attention;
@@ -240,6 +242,7 @@ public:
     std::optional<ContextFrame> context;
     std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
     std::vector<LaneShortlistState> lane_shortlist;
+    models::GrammarMaskUploadCache mask_cache;
     bool l2_persistence_enabled = false;
     bool drained = false;
 };

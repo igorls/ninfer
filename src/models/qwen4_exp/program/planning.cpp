@@ -183,7 +183,12 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
         out.pinned_draft_bytes =
             (o.speculative.draft_tokens + 1) * o.max_concurrency * sizeof(TokenId);
     if (out.persistent.buffers.sampled_ids) {
-        out.pinned_sampling_bytes = out.persistent.buffers.grammar_masks->region.bytes;
+        const auto mask_bytes = (out.persistent.buffers.grammar_masks->region.bytes + 255U) &
+                                ~std::size_t{255};
+        const auto config_bytes = out.persistent.buffers.sampling
+                                      ? out.persistent.buffers.sampling->region.bytes
+                                      : 0;
+        out.pinned_sampling_bytes = mask_bytes + config_bytes;
         const auto& buffers       = out.persistent.buffers;
         const auto& end =
             buffers.draft_confidences ? *buffers.draft_confidences : *buffers.output_counts;

@@ -15,6 +15,10 @@ ninfer_add_test(ninfer_qwen_tool_constraints_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/qwen/test_tool_constraints.cpp"
   LIBRARIES ninfer_model_control ninfer_grammar ninfer::json)
 
+ninfer_add_test(ninfer_grammar_mask_upload_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_grammar_mask_upload.cpp"
+  LIBRARIES ninfer_grammar ninfer_xgrammar ninfer_runtime_support)
+
 add_test(NAME ninfer_qwen_tool_schema_oracle_test
   COMMAND ${CMAKE_COMMAND} -E env
     "NINFER_TOOL_PROBE=$<TARGET_FILE:ninfer_qwen_tool_constraints_test>"

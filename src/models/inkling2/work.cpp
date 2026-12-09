@@ -384,9 +384,8 @@ void WorkContract::validate(const Work& work, const runtime::DecisionRequest& re
                 ? std::get<SpeculativeWork>(work.operation).draft_extents[r.member] + 1
                 : 1;
         require(r.member < rows.size() && requested[r.member] && !seen[r.member] &&
-                    r.positions == positions &&
-                    r.words.size() == positions * ((std::size_t(public_tokens) + 31) / 32) &&
-                    (std::uint64_t(r.dead_positions) >> positions) == 0,
+                    runtime::valid_decision_row(r, static_cast<std::uint32_t>(positions),
+                                                (std::size_t(public_tokens) + 31) / 32),
                 "decision mask extent");
         seen[r.member] = true;
     }

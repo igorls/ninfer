@@ -215,10 +215,11 @@ void exercise_rounds(NativeRankFixture& fixture, models::qwen::Frontend& fronten
                     const unsigned i = row.member;
                     check(row.drafts.size() == extents[i],
                                       "grammar received a wrong proposal prefix");
-                    auto& mask        = masks.rows.emplace_back();
-                    mask.member       = i;
-                    mask.positions    = row.drafts.size() + 1;
-                    const auto stride = (r.vocabulary + 31) / 32;
+                    auto& mask                 = masks.rows.emplace_back();
+                    mask.member                = i;
+                    mask.positions             = row.drafts.size() + 1;
+                    mask.constrained_positions = (std::uint32_t{1} << mask.positions) - 1;
+                    const auto stride          = (r.vocabulary + 31) / 32;
                     mask.words.resize(stride * mask.positions);
                     for (unsigned j = 0; j < mask.positions; ++j) {
                         const auto token = j < row.drafts.size() ? row.drafts[j] : 198;

@@ -5,6 +5,7 @@
 #include "ninfer/ops/kv_cache_append.h"
 
 #include "models/common/context/transfer.h"
+#include "models/common/grammar_mask_upload.h"
 #include "models/common/graph/suite.h"
 #include "models/common/qwen/vision/vision.h"
 #include "models/qwen3_5/program/program.h"
@@ -75,6 +76,7 @@ struct ComputeOperation {
     bool graph_started           = false;
     bool projected               = false;
     std::vector<std::uint32_t> dead_positions;
+    std::vector<models::GrammarMaskMode> row_mask_modes;
     PhysicalBatchShape shape;
     std::optional<runtime::DecisionInput> decision;
     std::optional<Commit> commit;
@@ -236,6 +238,7 @@ public:
     CudaEventTimer prefill_timer;
     runtime::ExecutionGpuTimer gpu_timer;
     std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
+    models::GrammarMaskUploadCache mask_cache;
     std::unique_ptr<models::DecodeGraphSuite> graphs;
     std::optional<GraphMemorySummary> graph_memory;
     std::size_t workspace_lifetime_peak = 0;

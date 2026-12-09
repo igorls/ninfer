@@ -148,7 +148,7 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
                         payload(batch, control_token_limit, 8ULL * control_token_limit)});
     const auto context = header + context::action_batch_capacity() + 128 + 88 +
                          TokenCounts::encoded_capacity(public_tokens) + 16 * batch;
-    const auto decision = header + 12 + batch * (20 + 4 * width * ((public_tokens + 31ULL) / 32));
+    const auto decision = header + 12 + batch * (32 + 4 * width * ((public_tokens + 31ULL) / 32));
     const auto commit   = header + 64 + batch * (64 + 20 * rank_count) + actions(batch, width);
     const auto context_rows = sizeof(Work) + sizeof(ContextWork) + sizeof(ResidencyBinding) +
                               4ULL * public_tokens + batch * sizeof(runtime::ResidencyId);
@@ -389,9 +389,8 @@ void WorkContract::validate(const Work& work, const runtime::DecisionRequest& re
                 ? std::get<SpeculativeWork>(work.operation).draft_extents[r.member] + 1
                 : 1;
         require(r.member < rows.size() && requested[r.member] && !seen[r.member] &&
-                    r.positions == positions &&
-                    r.words.size() == positions * ((std::size_t(public_tokens) + 31) / 32) &&
-                    (std::uint64_t(r.dead_positions) >> positions) == 0,
+                    runtime::valid_decision_row(r, static_cast<std::uint32_t>(positions),
+                                                (std::size_t(public_tokens) + 31) / 32),
                 "decision mask extent");
         seen[r.member] = true;
     }

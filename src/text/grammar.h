@@ -37,10 +37,26 @@ private:
 class GrammarStateConstraint {
 public:
     virtual ~GrammarStateConstraint()                  = default;
-    virtual void filter(std::span<std::uint32_t> mask) = 0;
+    // Returns true if any allowed token bit in mask was cleared.
+    virtual bool filter(std::span<std::uint32_t> mask) = 0;
     virtual bool accept(std::string_view bytes)        = 0;
     virtual void confirm() noexcept                    = 0;
     virtual void discard() noexcept                    = 0;
+};
+
+// Compact result of a grammar lookahead transaction.
+// - constrained_positions == 0: no position needs a mask (all reachable positions are unconstrained,
+//   or dead/terminated); broadcast_key == 0 and words is empty.
+// - broadcast_key != 0: every reachable non-dead position shares one identical constrained mask
+//   stored once in words (size == mask_words()). Keys are unique across sessions (>= 2).
+// - constrained_positions != 0 && broadcast_key == 0: per-position compact layout storing one mask
+//   per set bit in constrained_positions in ascending position order; unset bits are unconstrained
+//   or dead/unreachable.
+struct GrammarMaskBatch {
+    std::uint32_t dead_positions        = 0;
+    std::uint32_t constrained_positions = 0;
+    std::uint64_t broadcast_key         = 0;
+    std::vector<std::uint32_t> words;
 };
 
 // One immutable vocabulary/compiler per model; one transactional matcher per request.
@@ -49,6 +65,7 @@ public:
     ~GrammarSession();
     GrammarSession(GrammarSession&&) noexcept;
     GrammarSession& operator=(GrammarSession&&) noexcept;
+    [[nodiscard]] GrammarMaskBatch masks(std::span<const std::int32_t> drafts);
     [[nodiscard]] std::uint32_t masks(std::span<const std::int32_t> drafts,
                                       std::span<std::uint32_t> words);
     void accept(std::int32_t token);

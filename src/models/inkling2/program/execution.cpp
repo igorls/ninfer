@@ -88,7 +88,7 @@ void RankProgramImpl::forward() {
             const auto bucket =
                 ops::select_context_bucket(std::max(1U, f.batch.max_visible_tokens));
             const bool device_decision = do_sample && f.decision.has_value();
-            if (device_decision) upload_sampling();
+            if (device_decision) upload_sampling(/*pre_ingress=*/true);
             (void)graphs->start_target(
                 *f.graph_route, {.bucket = bucket, .head = do_sample, .decision = device_decision});
             trace_forward();

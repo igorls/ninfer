@@ -10,7 +10,10 @@
 #include "regex_converter.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -226,8 +229,13 @@ public:
 
 class GrammarSession::Impl {
 public:
+    struct CachedMask {
+        std::uint64_t key = 0;
+        std::vector<std::uint32_t> words;
+    };
+
     Impl(const xgrammar::CompiledGrammar& grammar, int vocab)
-        : matcher(grammar), vocabulary(vocab), words((vocab + 31) / 32) {}
+        : matcher(grammar), vocabulary(vocab), words((vocab + 31) / 32), scratch(words) {}
 
     xgrammar::GrammarMatcher matcher;
     int vocabulary;
@@ -236,17 +244,130 @@ public:
     ConstraintObservation observed;
     std::shared_ptr<const GrammarVocabulary> token_bytes;
     std::unique_ptr<GrammarStateConstraint> state;
+    std::vector<std::uint32_t> scratch;
+    std::array<CachedMask, 2> cache{};
+    std::size_t cache_next = 0;
 
-    void fill(std::span<std::uint32_t> target) {
+    static std::uint64_t next_mask_key() noexcept {
+        // 0 = unknown/per-position, 1 = reserved for device all-ones fill, >= 2 = exact mask keys.
+        static std::atomic<std::uint64_t> counter{2};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Returns true iff at least one token in [0, vocabulary) is disallowed.
+    bool fill(std::span<std::uint32_t> target) {
         if (matcher.IsTerminated()) {
             std::fill(target.begin(), target.end(), 0);
-            return;
+            return true;
         }
         std::int64_t shape[] = {1, static_cast<std::int64_t>(words)};
         DLTensor tensor{target.data(), {kDLCPU, 0}, 2, {kDLInt, 32, 1}, shape, nullptr, 0};
-        matcher.FillNextTokenBitmask(&tensor);
+        bool constrained = matcher.FillNextTokenBitmask(&tensor);
         if (vocabulary % 32) { target.back() &= (1u << (vocabulary % 32)) - 1u; }
-        if (state) state->filter(target);
+        if (state && state->filter(target)) { constrained = true; }
+        return constrained;
+    }
+
+    std::uint64_t intern_mask(std::span<const std::uint32_t> mask) {
+        const std::size_t bytes = words * sizeof(std::uint32_t);
+        for (const auto& entry : cache) {
+            if (entry.key != 0 && entry.words.size() == words &&
+                std::memcmp(entry.words.data(), mask.data(), bytes) == 0) {
+                return entry.key;
+            }
+        }
+        auto& slot = cache[cache_next];
+        cache_next ^= 1;
+        slot.key = next_mask_key();
+        slot.words.assign(mask.begin(), mask.end());
+        return slot.key;
+    }
+
+    GrammarMaskBatch evaluate(std::span<const std::int32_t> drafts,
+                              std::uint32_t* unconstrained_out = nullptr) {
+        if (drafts.size() >= 32 || tentative) {
+            throw std::logic_error("invalid grammar lookahead transaction");
+        }
+        WorkTimer timer(observed.timings_collected, observed.mask_seconds);
+        int advanced                     = 0;
+        bool reachable                   = true;
+        bool all_same                    = false;
+        bool saw_unconstrained           = false;
+        std::uint64_t first_key          = 0;
+        std::size_t constrained_count    = 0;
+        std::uint32_t unconstrained_mask = 0;
+        GrammarMaskBatch result;
+        const auto expand_broadcast = [&] {
+            if (!all_same) return;
+            all_same = false;
+            if (constrained_count > 1) {
+                result.words.reserve(constrained_count * words);
+                for (std::size_t k = 1; k < constrained_count; ++k) {
+                    result.words.insert(result.words.end(), result.words.begin(),
+                                        result.words.begin() + static_cast<std::ptrdiff_t>(words));
+                }
+            }
+        };
+        try {
+            for (std::size_t position = 0; position <= drafts.size(); ++position) {
+                bool constrained_pos = false;
+                if (reachable && !matcher.IsTerminated()) {
+                    constrained_pos = fill(scratch);
+                    ++observed.mask_positions;
+                    if (constrained_pos) {
+                        if (std::all_of(scratch.begin(), scratch.end(),
+                                        [](auto word) { return word == 0; })) {
+                            result.dead_positions |= 1u << position;
+                            reachable       = false;
+                            constrained_pos = false;
+                        } else if (constrained_count == 0 && !saw_unconstrained) {
+                            all_same  = true;
+                            first_key = intern_mask(scratch);
+                            result.words.assign(scratch.begin(), scratch.end());
+                            result.constrained_positions |= 1u << position;
+                            ++constrained_count;
+                        } else if (all_same &&
+                                   std::memcmp(result.words.data(), scratch.data(),
+                                               words * sizeof(std::uint32_t)) == 0) {
+                            // Identical to position 0's broadcast mask; no copy or cache churn.
+                            result.constrained_positions |= 1u << position;
+                            ++constrained_count;
+                        } else {
+                            expand_broadcast();
+                            result.words.insert(result.words.end(), scratch.begin(),
+                                                scratch.end());
+                            result.constrained_positions |= 1u << position;
+                            ++constrained_count;
+                        }
+                    } else {
+                        saw_unconstrained = true;
+                        unconstrained_mask |= 1u << position;
+                        expand_broadcast();
+                    }
+                }
+                if (position == drafts.size()) { break; }
+                // Rejected proposals are expected; advance only through the allowed token set.
+                const auto draft = drafts[position];
+                if (reachable && !matcher.IsTerminated() && draft >= 0 && draft < vocabulary &&
+                    (!constrained_pos || (scratch[draft / 32] & (1u << (draft % 32))) != 0) &&
+                    matcher.AcceptToken(draft)) {
+                    ++advanced;
+                    if (state && !state->accept(token_bytes->pieces()[draft]))
+                        throw std::logic_error("grammar state mask admitted an invalid draft");
+                } else {
+                    reachable = false;
+                }
+            }
+        } catch (...) {
+            if (advanced) { matcher.Rollback(advanced); }
+            if (state) state->discard();
+            throw;
+        }
+        if (advanced) { matcher.Rollback(advanced); }
+        if (state) state->discard();
+        result.broadcast_key = (all_same && result.constrained_positions != 0) ? first_key : 0;
+        if (unconstrained_out) *unconstrained_out = unconstrained_mask;
+        return result;
     }
 };
 
@@ -393,52 +514,36 @@ GrammarSession& GrammarSession::operator=(GrammarSession&&) noexcept = default;
 
 std::size_t GrammarSession::mask_words() const noexcept { return impl_->words; }
 
+GrammarMaskBatch GrammarSession::masks(std::span<const std::int32_t> drafts) {
+    return impl_->evaluate(drafts);
+}
+
 std::uint32_t GrammarSession::masks(std::span<const std::int32_t> drafts,
                                     std::span<std::uint32_t> words) {
     if (drafts.size() >= 32 || impl_->tentative ||
         words.size() != (drafts.size() + 1) * impl_->words) {
         throw std::logic_error("invalid grammar lookahead transaction");
     }
-    WorkTimer timer(impl_->observed.timings_collected, impl_->observed.mask_seconds);
-    int advanced       = 0;
-    bool reachable     = true;
-    std::uint32_t dead = 0;
-    try {
-        for (std::size_t position = 0; position <= drafts.size(); ++position) {
-            auto mask = words.subspan(position * impl_->words, impl_->words);
-            if (reachable && !impl_->matcher.IsTerminated()) {
-                impl_->fill(mask);
-                ++impl_->observed.mask_positions;
-                if (std::all_of(mask.begin(), mask.end(), [](auto word) { return word == 0; })) {
-                    dead |= 1u << position;
-                    reachable = false;
-                    mask[0]   = 1;
-                }
-            } else {
-                std::fill(mask.begin(), mask.end(), 0);
-                mask[0] = 1;
+    std::uint32_t unconstrained = 0;
+    const auto batch            = impl_->evaluate(drafts, &unconstrained);
+    std::size_t src_offset      = 0;
+    for (std::size_t position = 0; position <= drafts.size(); ++position) {
+        auto mask = words.subspan(position * impl_->words, impl_->words);
+        if ((batch.constrained_positions & (1u << position)) != 0) {
+            const std::size_t offset = batch.broadcast_key != 0 ? 0 : src_offset;
+            std::copy_n(batch.words.data() + offset, impl_->words, mask.data());
+            if (batch.broadcast_key == 0) src_offset += impl_->words;
+        } else if ((unconstrained & (1u << position)) != 0) {
+            std::fill(mask.begin(), mask.end(), ~std::uint32_t{0});
+            if (impl_->vocabulary % 32) {
+                mask.back() &= (1u << (impl_->vocabulary % 32)) - 1u;
             }
-            if (position == drafts.size()) { break; }
-            // Rejected proposals are expected; advance only through the allowed token set.
-            const auto draft = drafts[position];
-            if (reachable && !impl_->matcher.IsTerminated() && draft >= 0 &&
-                draft < impl_->vocabulary && (mask[draft / 32] & (1u << (draft % 32))) != 0 &&
-                impl_->matcher.AcceptToken(draft)) {
-                ++advanced;
-                if (impl_->state && !impl_->state->accept(impl_->token_bytes->pieces()[draft]))
-                    throw std::logic_error("grammar state mask admitted an invalid draft");
-            } else {
-                reachable = false;
-            }
+        } else {
+            std::fill(mask.begin(), mask.end(), 0);
+            mask[0] = 1;
         }
-    } catch (...) {
-        if (advanced) { impl_->matcher.Rollback(advanced); }
-        if (impl_->state) impl_->state->discard();
-        throw;
     }
-    if (advanced) { impl_->matcher.Rollback(advanced); }
-    if (impl_->state) impl_->state->discard();
-    return dead;
+    return batch.dead_positions;
 }
 
 void GrammarSession::accept(std::int32_t token) { accept(std::span(&token, 1)); }

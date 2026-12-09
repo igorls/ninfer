@@ -69,8 +69,11 @@ void work_contract() {
             "prefill counters lost the packed row or token count");
 
     const rt::DecisionRequest request{.vocabulary = spec.public_tokens, .rows = {{0, {}}}};
-    rt::DecisionInput input{.rows = {{0, 1, 0, std::vector<std::uint32_t>(9, ~0U)}}};
+    rt::DecisionInput input{.rows = {{0, 1, 0, 1, 0, std::vector<std::uint32_t>(9, ~0U)}}};
     spec.validate(work, request, input);
+    spec.validate(work, request, rt::DecisionInput{.rows = {{0, 1, 0, 0, 0, {}}}});
+    spec.validate(work, request,
+                  rt::DecisionInput{.rows = {{0, 1, 0, 1, 7, std::vector<std::uint32_t>(9, ~0U)}}});
     auto result = q4::ComputeResult{
         {{.processed = 3, .tokens = {5}}, {.processed = 8}, {.tokens = {6}}, {.processed = 1}}};
     q4::Commit commit;

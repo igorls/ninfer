@@ -184,6 +184,7 @@ struct FrameHostLayout {
     std::optional<TensorRegion> visual_indices;
     std::optional<TensorRegion> control_tokens;
     std::optional<TensorRegion> masks;
+    std::optional<TensorRegion> sampling_update;
     std::optional<TensorRegion> drafts;
     std::optional<TensorRegion> step_positions, step_rope_positions, step_valid_columns;
     std::optional<TensorRegion> score_logprobs, score_targets, score_argmax, score_best, score_hidden;
@@ -290,7 +291,7 @@ public:
     Tensor host_visual_indices;
     Tensor host_control_tokens;
     Tensor control_ids;
-    Tensor host_masks, host_drafts, host_score_logprobs;
+    Tensor host_masks, host_sampling_update, host_drafts, host_score_logprobs;
     Tensor host_score_targets, host_score_argmax, host_score_best, host_score_hidden;
     Tensor host_prompt_hidden;
     Tensor host_step_positions, host_step_rope_positions, host_step_valid_columns;

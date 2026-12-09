@@ -56,8 +56,9 @@ void packed_work_contract() {
             "prefill membership lost its attention owners");
 
     const rt::DecisionRequest request{.vocabulary = 64, .rows = {{0, {}}}};
-    const rt::DecisionInput input{.rows = {{0, 1, 0, {0xFFFFFFFFU, 0xFFFFFFFFU}}}};
+    const rt::DecisionInput input{.rows = {{0, 1, 0, 1, 0, {0xFFFFFFFFU, 0xFFFFFFFFU}}}};
     contract.validate(work, request, input);
+    contract.validate(work, request, rt::DecisionInput{.rows = {{0, 1, 0, 0, 0, {}}}});
     const glm::ComputeResult result{{
         {.processed = 3, .tokens = {42}},
         {.processed = 5},

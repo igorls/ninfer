@@ -24,7 +24,8 @@ void RankProgramImpl::enqueue_round_readout() {
             auto columns = logits.slice(1, slot, 1).view({logits.ne[0], 1});
             auto sampled = tokens.slice(0, slot, 1).view({1});
             std::optional<Tensor> allowed;
-            if (row.constrained) {
+            if (row.constrained && slot < static_cast<int>(f.row_mask_modes.size()) &&
+                f.row_mask_modes[slot] != models::GrammarMaskMode::Unconstrained) {
                 auto masks = device_tensor(*buffers.grammar_masks);
                 allowed    = masks.slice(2, slot, 1).slice(1, 0, 1).view({masks.ne[0], 1});
             }
@@ -47,9 +48,12 @@ void RankProgramImpl::enqueue_round_readout() {
                            .view({logits.ne[0], count});
         auto sampled = tokens.slice(1, b, 1).slice(0, 0, count).view({count});
         std::optional<Tensor> allowed;
-        if (row.constrained) {
+        if (row.constrained && b < static_cast<int>(f.row_mask_modes.size()) &&
+            f.row_mask_modes[b] != models::GrammarMaskMode::Unconstrained) {
             auto masks = device_tensor(*buffers.grammar_masks);
-            allowed = masks.slice(2, b, 1).slice(1, 0, count).view({masks.ne[0], count});
+            const int mask_cols =
+                f.row_mask_modes[b] == models::GrammarMaskMode::Broadcast ? 1 : count;
+            allowed = masks.slice(2, b, 1).slice(1, 0, mask_cols).view({masks.ne[0], mask_cols});
         }
         resources.readout->enqueue_round(b, columns, sampled, allowed ? &*allowed : nullptr,
             parameters.profile->public_tokens, row.logprobs, cuda);

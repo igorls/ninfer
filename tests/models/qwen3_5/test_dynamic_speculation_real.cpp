@@ -141,8 +141,9 @@ void adaptive_rounds(const char* artifact, bool graph, bool startup_fit) {
                 auto& mask           = input.rows.emplace_back();
                 mask.member          = row.member;
                 attempts[row.member] = row.drafts.size();
-                mask.positions       = row.drafts.size() + 1;
-                const auto stride    = (request.vocabulary + 31) / 32;
+                mask.positions             = row.drafts.size() + 1;
+                mask.constrained_positions = (std::uint32_t{1} << mask.positions) - 1;
+                const auto stride          = (request.vocabulary + 31) / 32;
                 mask.words.resize(stride * mask.positions);
                 for (unsigned j = 0; j < mask.positions; ++j) {
                     TokenId token = replacement;
@@ -366,8 +367,9 @@ void masked_decode(EngineOptions options, bool expect_offload) {
                     runtime::DecisionInput result{.stage = r.stage};
                     auto& row         = result.rows.emplace_back();
                     row.member        = 0;
-                    row.positions     = verified + 1;
-                    const auto stride = (r.vocabulary + 31) / 32;
+                    row.positions             = verified + 1;
+                    row.constrained_positions = (std::uint32_t{1} << row.positions) - 1;
+                    const auto stride         = (r.vocabulary + 31) / 32;
                     row.words.resize(stride * row.positions);
                     for (unsigned j = 0; j < row.positions; ++j)
                         row.words[j * stride + 198 / 32] = 1U << (198 % 32);
@@ -445,8 +447,9 @@ void offloaded_graph(const char* artifact, bool graph) {
                       "zero-window grammar row requested draft masks");
                 runtime::DecisionInput input{.stage = r.stage};
                 auto& mask     = input.rows.emplace_back();
-                mask.member    = 1;
-                mask.positions = 1;
+                mask.member                = 1;
+                mask.positions             = 1;
+                mask.constrained_positions = 1;
                 mask.words.resize((r.vocabulary + 31) / 32);
                 mask.words[0] = 1;
                 return input;

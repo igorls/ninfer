@@ -47,8 +47,9 @@ public:
         committed_    = mark();
     }
 
-    void filter(std::span<std::uint32_t> mask) override {
-        if (cursor_.phase == Phase::Body) return;
+    bool filter(std::span<std::uint32_t> mask) override {
+        if (cursor_.phase == Phase::Body) return false;
+        bool restricted   = false;
         const auto before = mark();
         for (const auto id : endings_) {
             if (!(mask[id / 32] & (1u << (id % 32)))) continue;
@@ -60,13 +61,17 @@ public:
                 bytes.find(kParamOpen) == std::string::npos)
                 continue;
             try {
-                if (!consume(bytes)) mask[id / 32] &= ~(1u << (id % 32));
+                if (!consume(bytes)) {
+                    mask[id / 32] &= ~(1u << (id % 32));
+                    restricted = true;
+                }
             } catch (...) {
                 restore(before);
                 throw;
             }
             restore(before);
         }
+        return restricted;
     }
 
     bool accept(std::string_view bytes) override {

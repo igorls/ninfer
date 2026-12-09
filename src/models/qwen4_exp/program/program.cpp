@@ -52,6 +52,11 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
                             static_cast<std::int32_t>(p.profile->config.text.moe.top_k),
                             static_cast<std::int32_t>(p.profile->config.text.moe.experts));
     }
+    if (resources.plan.persistent.buffers.grammar_masks) {
+        mask_cache.reset(shape.max_concurrency,
+                         static_cast<std::size_t>(
+                             resources.plan.persistent.buffers.grammar_masks->shape[1]));
+    }
     initialize_shortlist();
 }
 

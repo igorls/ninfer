@@ -590,7 +590,10 @@ void native_work() {
     wire::Encoder ragged;
     runtime::protocol::encode(ragged, runtime::DecisionRequest{1, 64, {{2, {}}, {0, {9, 10}}}});
     runtime::protocol::encode(
-        ragged, runtime::DecisionInput{1, {{2, 1, 0, {3, 7}}, {0, 3, 0, {1, 2, 3, 4, 5, 6}}}});
+        ragged,
+        runtime::DecisionInput{
+            1,
+            {{2, 1, 0, 1, 42, {3, 7}}, {0, 3, 0, 7, 0, {1, 2, 3, 4, 5, 6}}}});
     const auto ragged_bytes = std::move(ragged).take();
     wire::Decoder ragged_in(ragged_bytes);
     const auto lookahead = runtime::protocol::decision_request(ragged_in);
@@ -600,17 +603,35 @@ void native_work() {
                 lookahead.rows[0].member == 2 && lookahead.rows[0].drafts.empty() &&
                 lookahead.rows[1].drafts == std::vector<TokenId>{9, 10} &&
                 supplied.rows[0].member == 2 && supplied.rows[0].positions == 1 &&
+                supplied.rows[0].constrained_positions == 1 &&
+                supplied.rows[0].broadcast_key == 42 &&
                 supplied.rows[1].member == 0 && supplied.rows[1].positions == 3 &&
+                supplied.rows[1].constrained_positions == 7 &&
+                supplied.rows[1].broadcast_key == 0 &&
                 supplied.rows[1].words == std::vector<std::uint32_t>{1, 2, 3, 4, 5, 6},
             "ragged speculative decisions lost member identity or valid columns");
     runtime::DecisionRequest request{0, 250, {{0, {5, 6}}}};
-    runtime::DecisionInput masks{0, {{0, 3, 0, std::vector<std::uint32_t>(24, UINT32_MAX)}}};
+    runtime::DecisionInput masks{0, {{0, 3, 0, 7, 0, std::vector<std::uint32_t>(24, UINT32_MAX)}}};
     contract.validate(work, request, masks);
+    // Unconstrained (0 words), broadcast (1 mask), and mixed (2 of 3 positions) are all valid.
+    contract.validate(work, request, runtime::DecisionInput{0, {{0, 3, 0, 0, 0, {}}}});
+    contract.validate(
+        work, request,
+        runtime::DecisionInput{0, {{0, 3, 0, 7, 100, std::vector<std::uint32_t>(8, UINT32_MAX)}}});
+    contract.validate(
+        work, request,
+        runtime::DecisionInput{0, {{0, 3, 0, 6, 0, std::vector<std::uint32_t>(16, UINT32_MAX)}}});
     auto extra = request;
     extra.rows[0].drafts.push_back(7);
     rejects([&] { contract.validate(work, extra, masks); });
     masks.rows[0].words.pop_back();
     rejects([&] { contract.validate(work, request, masks); });
+    rejects([&] {
+        contract.validate(work, request,
+                          runtime::DecisionInput{
+                              0, {{0, 3, 0, 7, runtime::kAllOnesGrammarMaskKey,
+                                   std::vector<std::uint32_t>(8, UINT32_MAX)}}});
+    });
     q::ComputeResult result{{{.drafts            = 2,
                               .accepted_drafts   = 1,
                               .tokens            = {5, 6},

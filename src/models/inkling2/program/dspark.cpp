@@ -139,7 +139,7 @@ void RankProgramImpl::prepare_speculative(const SpeculativeWork& work) {
         const auto& route        = f.graph_route.emplace(f.physical.shape, g.verify_width, 0,
                                                          g.head_columns, g.graph_entry);
         const auto target_bucket = ops::select_context_bucket(f.batch.max_visible_tokens);
-        if (!readback) upload_sampling();
+        if (!readback) upload_sampling(/*pre_ingress=*/true);
         (void)graphs->start_target(
             route, {
                        .bucket   = target_bucket,
