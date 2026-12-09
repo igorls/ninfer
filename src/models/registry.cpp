@@ -34,6 +34,9 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
             "Inkling2ForCausalLM is disabled in this build (NINFER_ENABLE_INKLING2=OFF)");
 #endif
     }
+    if (architecture == "GemmaEmbedding2" && model_type == "gemma_embedding2") {
+        return Architecture::GemmaEmbedding2;
+    }
     throw std::invalid_argument("unsupported architecture/config pair " +
                                 std::string(architecture) + "/" + std::string(model_type));
 }
@@ -62,6 +65,8 @@ std::string_view architecture_name(Architecture architecture) noexcept {
         return "Qwen4ExpForCausalLM";
     case Architecture::Inkling2:
         return "Inkling2ForCausalLM";
+    case Architecture::GemmaEmbedding2:
+        return "GemmaEmbedding2";
     }
     return {};
 }
