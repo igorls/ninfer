@@ -2625,3 +2625,66 @@ Verification (Windows 11, MSVC 19.51, CUDA 13.3, RTX PRO 6000 Blackwell):
 
 Open verification: Linux build, RTX 5090 live release/reclaim run, `U4Z8_G16_FP16` live D2H/H2D
 transfer, and end-to-end Supervisor auto-pressure trigger under synthetic GPU load.
+
+### Fork optimization & serving fix: Compact grammar mask upload skip & System One telemetry/cancellation
+
+Integrated two independent improvements on top of `workstation` (`60192b0f4`):
+
+- **Compact grammar mask upload & VRAM slot caching (`src/text/grammar.{h,cpp}`, `src/models/common/grammar_mask_upload.h`, `src/runtime/executor/{contract.h,protocol.cpp}`, `qwen4_exp`, `qwen3_5`, `glm5next`, `inkling2`)**:
+  - Replaced unconditional per-position full-vocabulary bitmask uploads (~31 KiB/position) with a
+    three-mode `GrammarMaskBatch` / `DecisionInput::Row` (`constrained_positions`, `broadcast_key`,
+    `words`) contract and per-lane `GrammarMaskUploadCache` with zero CUDA kernel changes:
+    1. **Unconstrained (`constrained_positions == 0`)**: when XGrammar `FillNextTokenBitmask`
+       returns false and no `GrammarStateConstraint` filters the mask, emits 0 words, uploads 0
+       bytes, and clears `SamplingMask{nullptr, 0}` / `allowed = nullptr`.
+    2. **Broadcast + VRAM slot cache (`broadcast_key >= 2`)**: when every reachable non-dead draft
+       position shares one identical constrained mask (verified by `std::memcmp`, with position-0
+       interning so rejected speculative transitions never evict reasoning-prefix masks such as
+       `<think>`), emits one mask (`stride = 0`), uploads once on cache miss, and uploads 0 bytes
+       on subsequent rounds while the key stays resident in lane slot `(b, 0)`.
+    3. **Mixed per-position (`broadcast_key == 0`)**: compacts only constrained positions in
+       ascending order, coalesces contiguous H2D runs, and fills unconstrained slots on-device via
+       `cudaMemsetAsync(..., 0xFF)` (cached under `kAllOnesGrammarMaskKey = 1`).
+  - Preserves exact token-mask semantics, draft lookahead acceptance/rollback, `dead_positions`,
+    `mask_positions`, and exact H2D `mask_upload_bytes` reporting, plus CUDA Graph stream-order
+    safety via disjoint pinned `SamplingConfig` staging (`sampling_ingress()` tail in `qwen4_exp`,
+    `host_sampling_update` in `qwen3_5`, `sampling_config_staging` in `glm5next`/`inkling2`, and
+    direct pre-ingress writes before fused `start_target` in `inkling2`). Distributed wire framing
+    and `WorkContract::payload_capacity` (+12 B/row) are updated in lockstep.
+- **System One prefix telemetry deduplication & clean cancellation settlement (`src/serve/typesafe_systemone*.{h,cpp}`)**:
+  - Added `SystemOneOutcomeAccumulator` so multi-branch fan-out records deduplicated billed
+    `prompt_tokens` (unchanged HTTP `usage.input_tokens` billing), sums actual GPU
+    `computed_prefill_tokens`, and reports only the primary branch's inter-request
+    `reused_prompt_tokens` (with Wave-0 fallback if cancelled before the primary branch runs),
+    guaranteeing `0 <= prefix_cache_hit_tokens <= prompt_tokens`,
+    `prefix_cache_hit_tokens + computed_prefill_tokens == prompt_tokens` on completed requests, and
+    `prefix_reuse_path = Checkpoint` iff `reused > 0`.
+  - Settled client disconnects / `FinishReason::Cancelled` across branch waves, escalations, and
+    Box greedy/confidence reads cleanly as `FinishReason::Cancelled` / HTTP 499 instead of logging
+    spurious internal 500 errors (`"System One branch returned no candidate distribution"`), while
+    isolating sibling-error aborts (`wave_aborted`) from client cancellation and suppressing
+    premature `request_rejected` entries on extra-worker errors while branch 0 drains.
+
+Source integration & Windows verification (Windows 11, MSVC 19.51, CUDA 13.3 `sm_120a`, Release, Ninja):
+
+- Built 11 targets cleanly (`ninfer-serve`, `ninfer`, `ninfer_grammar_test`,
+  `ninfer_grammar_mask_upload_test`, `ninfer_typesafe_schema_test`, `ninfer_request_log_test`,
+  `ninfer_supervisor_test`, `ninfer_qwen_tool_constraints_test`, `ninfer_qwen_frontend_test`,
+  `ninfer_qwen4_exp_packed_prefill_test`, `ninfer_http_overlays_test`).
+- All 9/9 unit CTests pass (`13.29 s` total, `CUDA_VISIBLE_DEVICES=-1`):
+  - `ninfer_grammar_test` (`0.15 s`): unconstrained skip, mixed draft windows, `<think>` broadcast
+    dedup & rollback stability, dead-position compact batches.
+  - `ninfer_grammar_mask_upload_test` (`0.14 s`): custom `GrammarStateConstraint` soundness,
+    200-position Qwen `<think>` broadcast -> 1-mask / 99.5% upload skip vs bit-exact oracle,
+    `<tool_call>` JSON entry/invalidation, mixed unconstrained+constrained cache protocol.
+  - `ninfer_typesafe_schema_test` (`0.65 s`), `ninfer_request_log_test` (`0.45 s`),
+    `ninfer_supervisor_test` (`8.28 s`): deduplicated multi-branch prefix invariants, Wave-0
+    `!have_primary_` fallback, cancelled branch/box settlement, and Supervisor `ClientActivityLog`.
+  - `ninfer_qwen_frontend_test` (`1.13 s`), `ninfer_qwen_tool_constraints_test` (`0.29 s`),
+    `ninfer_qwen4_exp_packed_prefill_test` (`0.63 s`), `ninfer_http_overlays_test` (`0.45 s`).
+
+Open hardware qualification: live GPU E2E `ninfer-serve` verification of thinking+tools
+`mask_upload_bytes` reduction and System One cold/warm/cancelled request logs on RTX PRO 6000
+Blackwell (deferred because the shared workstation GPU had `20.84 GiB` free VRAM, below the
+`31 GiB` safety threshold required to launch an isolated Host-PLE test server without encroaching
+on the desktop reserve), Linux build, distributed protocol build/test, and RTX 5090 qualification.
