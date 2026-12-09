@@ -433,30 +433,59 @@ void RankProgramImpl::request_decision() {
 }
 
 void RankProgramImpl::upload_sampling() {
-    auto& f            = *compute;
+    auto& f = *compute;
+    if (f.decision->rows.empty()) return;
     const auto& layout = frame;
     const auto rows    = work_rows(f.request.work);
     auto mask_host     = host(*layout.grammar_masks);
     auto mask_device   = resources.tensor(*layout.grammar_masks);
+    const auto words   = static_cast<std::size_t>(layout.grammar_masks->shape[0]);
     runtime::DecisionConsumed consumed{f.request.ticket, f.decision->stage, {}};
     std::vector<const runtime::DecisionInput::Row*> masks(rows.size());
     for (const auto& mask : f.decision->rows) masks.at(mask.member) = &mask;
     const auto members = f.sampling_members();
+    bool any_constrained = false;
+    auto* staged = static_cast<ops::SamplingConfig*>(sampling_config_staging.data());
+    if (layout.sampling && !members.empty()) {
+        std::copy_n(static_cast<const ops::SamplingConfig*>(host(*layout.sampling).data),
+                    members.size(), staged);
+    }
     for (std::size_t b = 0; b < members.size(); ++b) {
         const auto logical = members[b];
         const auto& row    = rows[logical];
         if (row.constrained) {
+            any_constrained  = true;
             const auto* mask = masks[logical];
             if (!mask) throw std::logic_error("GLM5Next missing decision mask");
             auto dst = mask_device.slice(2, b, 1), src = mask_host.slice(2, b, 1);
-            std::copy(mask->words.begin(), mask->words.end(),
-                      static_cast<std::uint32_t*>(src.data));
-            const auto bytes = mask->words.size() * sizeof(std::uint32_t);
-            copy_bytes_async({dst.data, bytes, cuda.device()},
-                             {src.data, bytes, Device::cpu(), true}, cuda);
+            const auto applied = mask_cache.apply(
+                b, *mask, static_cast<const std::uint32_t*>(dst.data), words,
+                [&](std::size_t start_pos, std::size_t count,
+                    std::span<const std::uint32_t> data) {
+                    auto dst_dev  = dst.slice(1, static_cast<int>(start_pos),
+                                              static_cast<int>(count));
+                    auto dst_host = src.slice(1, static_cast<int>(start_pos),
+                                              static_cast<int>(count));
+                    std::copy(data.begin(), data.end(), static_cast<std::uint32_t*>(dst_host.data));
+                    copy_bytes_async({dst_dev.data, data.size_bytes(), cuda.device()},
+                                     {dst_host.data, data.size_bytes(), Device::cpu(), true}, cuda);
+                },
+                [&](std::size_t start_pos, std::size_t count) {
+                    auto dst_dev = dst.slice(1, static_cast<int>(start_pos),
+                                             static_cast<int>(count));
+                    CUDA_CHECK(cudaMemsetAsync(dst_dev.data, 0xFF,
+                                               count * words * sizeof(std::uint32_t),
+                                               cuda.stream()));
+                });
+            if (layout.sampling) staged[b].mask = applied.mask;
             f.result.rows[logical].dead_positions = mask->dead_positions;
-            consumed.rows.push_back({logical, bytes});
+            consumed.rows.push_back({logical, applied.uploaded_bytes});
         }
+    }
+    if (any_constrained && layout.sampling && !members.empty()) {
+        const auto bytes = members.size() * sizeof(ops::SamplingConfig);
+        copy_bytes_async({resources.tensor(*layout.sampling).data, bytes, cuda.device()},
+                         {staged, bytes, Device::cpu(), true}, cuda);
     }
     if (!consumed.rows.empty()) events.emplace_back(std::move(consumed));
 }

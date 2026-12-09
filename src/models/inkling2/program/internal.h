@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/grammar_mask_upload.h"
 #include "models/common/graph/suite.h"
 #include "models/inkling2/execution/text.h"
 #include "models/inkling2/execution/dspark.h"
@@ -59,6 +60,7 @@ struct ComputeFrame {
     // Fork: columns of the last traced target forward, recorded at its host synchronization.
     ExpertRouteKind trace_kind = ExpertRouteKind::Decode;
     std::vector<execution::RouteTraceColumn> trace_columns;
+    std::vector<models::GrammarMaskMode> row_mask_modes;
 
     [[nodiscard]] std::span<const std::uint32_t> sampling_members() const noexcept {
         return packed ? packed->sampled_members : physical.members;
@@ -149,7 +151,7 @@ public:
     void prepare_packed_inputs(const ForwardWork&);
     [[nodiscard]] ops::RaggedSequenceView upload_ragged(const RaggedLayout&, std::int32_t segments);
     void set_sampling_config(const WorkRow&, std::int32_t slot);
-    void upload_sampling();
+    void upload_sampling(bool pre_ingress = false);
     [[nodiscard]] execution::BatchView decode_batch(std::int32_t tokens, std::int32_t rows,
                                                     std::uint32_t visible);
     void select_frame(PhysicalBatchShape);
@@ -178,6 +180,8 @@ public:
     std::unique_ptr<ContextFrame> context;
     std::vector<std::optional<runtime::ExecutionMember>> bindings;
     std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
+    models::GrammarMaskUploadCache mask_cache;
+    PinnedHostBuffer sampling_config_staging;
     runtime::ExecutionGpuTimer timer;
     std::optional<CudaEventTimer> prefill_timer;
     CudaCompletionEvent compute_done, context_done, drafts_done;

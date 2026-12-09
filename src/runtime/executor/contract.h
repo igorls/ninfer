@@ -2,6 +2,7 @@
 
 #include "runtime/contract/execution.h"
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -82,17 +83,46 @@ struct DecisionRequest {
     std::vector<Row> rows;
 };
 
+// Reserved device-resident mask key indicating an all-ones (unconstrained) GPU fill.
+// Session-generated exact mask keys start at 2; 0 denotes unknown/per-position.
+inline constexpr std::uint64_t kAllOnesGrammarMaskKey = 1;
+
 struct DecisionInput {
     struct Row {
-        std::uint32_t member         = 0;
-        std::uint32_t positions      = 0;
-        std::uint32_t dead_positions = 0;
+        std::uint32_t member                = 0;
+        std::uint32_t positions             = 0;
+        std::uint32_t dead_positions        = 0;
+        std::uint32_t constrained_positions = 0;
+        std::uint64_t broadcast_key         = 0;
         std::vector<std::uint32_t> words;
     };
 
     std::uint32_t stage = 0;
     std::vector<Row> rows;
 };
+
+[[nodiscard]] inline bool valid_decision_row(const DecisionInput::Row& row,
+                                             std::uint32_t expected_positions,
+                                             std::size_t words_per_position) noexcept {
+    if (expected_positions == 0 || expected_positions > 32 ||
+        row.positions != expected_positions) {
+        return false;
+    }
+    if ((std::uint64_t(row.dead_positions) >> expected_positions) != 0 ||
+        (std::uint64_t(row.constrained_positions) >> expected_positions) != 0) {
+        return false;
+    }
+    if ((row.dead_positions & row.constrained_positions) != 0) { return false; }
+    if (row.constrained_positions == 0) {
+        return row.broadcast_key == 0 && row.words.empty();
+    }
+    if (row.broadcast_key != 0) {
+        return row.broadcast_key != kAllOnesGrammarMaskKey &&
+               row.words.size() == words_per_position;
+    }
+    return row.words.size() ==
+           static_cast<std::size_t>(std::popcount(row.constrained_positions)) * words_per_position;
+}
 
 template <class Types>
 struct ExecutionRequest {

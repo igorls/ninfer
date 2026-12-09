@@ -82,9 +82,10 @@ struct Driver {
         const glm::ExecutionUnit unit{h, glm::ExecutionUnitKind::Prefill, 0};
         const auto decide = [&](const runtime::DecisionRequest& req) {
             runtime::DecisionInput input{.stage = req.stage};
-            auto& m     = input.rows.emplace_back();
-            m.member    = 0;
-            m.positions = 1;
+            auto& m                 = input.rows.emplace_back();
+            m.member                = 0;
+            m.positions             = 1;
+            m.constrained_positions = 1;
             m.words.resize((req.vocabulary + 31) / 32);
             license(m, 0, req.vocabulary, anchor);
             return input;
@@ -130,9 +131,10 @@ struct Driver {
                 const auto i = r.member;
                 check(i < b && r.drafts.size() <= limits[i], "draft exceeded its permission");
                 out.drafts[i]  = r.drafts;
-                auto& mask     = input.rows.emplace_back();
-                mask.member    = i;
-                mask.positions = r.drafts.size() + 1;
+                auto& mask                 = input.rows.emplace_back();
+                mask.member                = i;
+                mask.positions             = r.drafts.size() + 1;
+                mask.constrained_positions = (std::uint32_t{1} << mask.positions) - 1;
                 mask.words.resize(mask.positions * ((req.vocabulary + 31) / 32));
                 for (unsigned j = 0; j < mask.positions; ++j) {
                     auto id = j < r.drafts.size() ? r.drafts[j] : TokenId(198 + i);

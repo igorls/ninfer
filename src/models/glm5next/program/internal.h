@@ -1,4 +1,5 @@
 #pragma once
+#include "models/common/grammar_mask_upload.h"
 #include "models/common/graph/suite.h"
 #include "models/common/vocabulary.h"
 #include "models/glm5next/execution/mtp.h"
@@ -180,6 +181,8 @@ public:
     std::unique_ptr<ContextFrame> context;
     std::vector<std::optional<runtime::ExecutionMember>> bindings;
     std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
+    models::GrammarMaskUploadCache mask_cache;
+    PinnedHostBuffer sampling_config_staging;
     runtime::ExecutionGpuTimer timer;
     std::optional<CudaEventTimer> prefill_timer;
     CudaCompletionEvent compute_done, context_done, drafts_done;

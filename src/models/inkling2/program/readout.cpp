@@ -55,8 +55,12 @@ void RankProgramImpl::enqueue_round_readout() {
         auto columns = logits.slice(2, b, 1).slice(1, 0, count).view({vocabulary, count});
         auto sampled = ids.slice(1, b, 1).slice(0, 0, count).view({count});
         std::optional<Tensor> allowed;
-        if (row.constrained)
-            allowed = masks.slice(2, b, 1).slice(1, 0, count).view({masks.ne[0], count});
+        if (row.constrained && slot < f.row_mask_modes.size() &&
+            f.row_mask_modes[slot] != models::GrammarMaskMode::Unconstrained) {
+            const int mask_cols =
+                f.row_mask_modes[slot] == models::GrammarMaskMode::Broadcast ? 1 : count;
+            allowed = masks.slice(2, b, 1).slice(1, 0, mask_cols).view({masks.ne[0], mask_cols});
+        }
         resources.readout->enqueue_round(extent(logical), columns, sampled,
                                          allowed ? &*allowed : nullptr,
                                          extent(parameters.profile->public_tokens), row.logprobs,

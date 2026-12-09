@@ -35,6 +35,9 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& values, const Sequ
     compute_actions =
         std::make_unique<context::ContextMigration>(device, *storage, device.execution_view());
     context_actions = std::make_unique<context::ContextMigration>(device, *storage);
+    if (resources.frame.masks.data) {
+        mask_cache.reset(max_concurrency, static_cast<std::size_t>(resources.frame.masks.ne[1]));
+    }
     if (plan.moe) {
         std::vector<const moe::Parameters*> layers;
         for (const auto& block : parameters.text.layers)

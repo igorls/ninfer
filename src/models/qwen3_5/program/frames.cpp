@@ -297,6 +297,11 @@ FrameLayout plan_frames(LayoutBuilder& builder, const FrameSpec& spec) {
     if (out.masks) {
         out.host.masks =
             add(host, DType::I32, {out.masks->shape[0], width, batch}, "Host grammar masks");
+        out.host.sampling_update =
+            add(host, DType::I32,
+                {static_cast<std::int32_t>(sizeof(ops::SamplingConfig) / sizeof(std::int32_t)),
+                 batch},
+                "Host sampling config update");
     }
     if (spec.draft_window) {
         out.host.drafts = add(host, DType::I32, {width - 1, batch}, "Host draft handoff");
@@ -411,6 +416,8 @@ ExecutionFrame::ExecutionFrame(MemorySpan backing, const FrameLayout& layout)
     if (layout.host.visual_indices) host_visual_indices = layout.host.visual_indices->bind(host);
     if (layout.host.control_tokens) host_control_tokens = layout.host.control_tokens->bind(host);
     if (layout.host.masks) host_masks = layout.host.masks->bind(host);
+    if (layout.host.sampling_update)
+        host_sampling_update = layout.host.sampling_update->bind(host);
     if (layout.host.drafts) host_drafts = layout.host.drafts->bind(host);
     if (layout.host.score_logprobs) host_score_logprobs = layout.host.score_logprobs->bind(host);
     if (layout.host.score_targets) host_score_targets = layout.host.score_targets->bind(host);

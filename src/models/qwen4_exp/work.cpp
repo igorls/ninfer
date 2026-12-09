@@ -134,7 +134,7 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
                   payload(batch, control_token_limit, 8ULL * control_token_limit)});
     const auto context = header + context::action_batch_capacity() + 128 + 88 +
                          TokenCounts::encoded_capacity(public_tokens) + 16 * batch;
-    const auto decision = header + 12 + batch * (20 + 4 * width * ((public_tokens + 31ULL) / 32));
+    const auto decision = header + 12 + batch * (32 + 4 * width * ((public_tokens + 31ULL) / 32));
     const auto commit   = header + 64 + batch * (64 + 20 * rank_count) + actions(batch, width);
     const auto context_rows = sizeof(Work) + sizeof(ContextWork) + sizeof(ResidencyBinding) +
                               4ULL * public_tokens + batch * sizeof(runtime::ResidencyId);
@@ -420,8 +420,7 @@ void validate_decision_rows(const runtime::DecisionInput& input, std::uint32_t s
     std::vector<std::uint8_t> seen(positions.size());
     for (const auto& row : input.rows) {
         if (row.member >= positions.size() || seen[row.member] || !positions[row.member] ||
-            row.positions != positions[row.member] || row.words.size() != words * row.positions ||
-            (row.positions < 32 && (row.dead_positions >> row.positions)))
+            !runtime::valid_decision_row(row, positions[row.member], words))
             throw std::invalid_argument(
                 "Qwen4Exp decision mask shape or membership is inconsistent");
         seen[row.member] = true;

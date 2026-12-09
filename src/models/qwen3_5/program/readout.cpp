@@ -32,9 +32,14 @@ void RankProgramImpl::enqueue_round_readout(ComputeOperation& operation) {
                            .view({frame.spec.output_rows, count});
         auto sampled = tokens.slice(1, row, 1).slice(0, 0, count).view({count});
         std::optional<Tensor> allowed;
-        if (sampling.constrained)
-            allowed = frame.masks.slice(2, row, 1).slice(1, 0, count)
-                          .view({frame.masks.ne[0], count});
+        if (sampling.constrained &&
+            static_cast<std::size_t>(row) < operation.row_mask_modes.size() &&
+            operation.row_mask_modes[row] != models::GrammarMaskMode::Unconstrained) {
+            const int mask_cols =
+                operation.row_mask_modes[row] == models::GrammarMaskMode::Broadcast ? 1 : count;
+            allowed = frame.masks.slice(2, row, 1).slice(1, 0, mask_cols)
+                          .view({frame.masks.ne[0], mask_cols});
+        }
         resources.readout->enqueue_round(row, columns, sampled, allowed ? &*allowed : nullptr,
             static_cast<int>(parameters.profile->public_tokens), sampling.logprobs,
             device.execution_view());

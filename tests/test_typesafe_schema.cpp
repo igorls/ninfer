@@ -1636,6 +1636,256 @@ int main() {
         failures += check(caught == "err-1", "run_branch_wave propagates lowest-index wait error");
     }
 
+    // Multi-branch parent_outcome telemetry accounting invariants and cancellation handling.
+    {
+        const auto make_branch_outcome = [](int prompt_tokens, std::uint32_t reused,
+                                            std::uint32_t computed,
+                                            ninfer::FinishReason reason =
+                                                ninfer::FinishReason::OutputLimit,
+                                            std::uint64_t engine_id = 1,
+                                            std::optional<double> first_token = 0.01) {
+            GenerationOutcome o;
+            o.prompt_tokens                 = prompt_tokens;
+            o.completion_tokens             = reason == ninfer::FinishReason::Cancelled ? 0 : 1;
+            o.finish_reason                 = reason;
+            o.service_prepare_seconds       = 0.002;
+            o.stats.engine_request_id       = engine_id;
+            o.stats.reused_prompt_tokens    = reused;
+            o.stats.computed_prefill_tokens = computed;
+            o.stats.prefix_reuse_path =
+                reused > 0 ? ninfer::PrefixReusePath::Checkpoint : ninfer::PrefixReusePath::Root;
+            o.stats.timings.first_token_seconds = first_token;
+            o.stats.timings.prefill_seconds     = 0.005;
+            o.stats.timings.decode_seconds      = 0.001;
+            return o;
+        };
+
+        // 1) Warm shared state across 10 branches (BentoKit production pattern):
+        //    branch 0 hits 2489 cached tokens + computes 7; 9 sibling branches hit 2489 + compute
+        //    6..7 tokens each. Dedup prompt = 2553, hit = 2489 (<= prompt), computed = 64,
+        //    reused + computed == prompt_tokens, path == Checkpoint.
+        SystemOneOutcomeAccumulator warm;
+        std::int64_t warm_billed = 0;
+        const std::array<std::uint32_t, 10> warm_fresh{7, 7, 7, 7, 6, 6, 6, 6, 6, 6};
+        for (std::size_t k = 0; k < warm_fresh.size(); ++k) {
+            const auto o = make_branch_outcome(static_cast<int>(2489 + warm_fresh[k]), 2489,
+                                               warm_fresh[k], ninfer::FinishReason::OutputLimit,
+                                               100 + k, 0.010 + 0.001 * static_cast<double>(k));
+            warm.record(o, k == 0);
+            warm_billed +=
+                systemone_billed_input_tokens(o.prompt_tokens, o.stats.reused_prompt_tokens, k == 0);
+        }
+        const GenerationOutcome warm_final = warm.finalize(0.08);
+        failures += check(
+            warm_billed == 2553 && warm_final.prompt_tokens == 2553 &&
+                warm_final.stats.reused_prompt_tokens == 2489 &&
+                warm_final.stats.computed_prefill_tokens == 64 &&
+                warm_final.stats.reused_prompt_tokens <=
+                    static_cast<std::uint32_t>(warm_final.prompt_tokens) &&
+                warm_final.stats.reused_prompt_tokens + warm_final.stats.computed_prefill_tokens ==
+                    static_cast<std::uint32_t>(warm_final.prompt_tokens) &&
+                warm_final.stats.prefix_reuse_path == ninfer::PrefixReusePath::Checkpoint &&
+                warm_final.completion_tokens == 10 && warm_final.stats.engine_request_id == 100,
+            "warm multi-branch System One keeps hit <= prompt, hit + computed == prompt, and matches billed input_tokens");
+
+        // 2) Cold shared state across 3 branches (BentoKit production pattern):
+        //    branch 0 computes full 1210 tokens from root and publishes state; branches 1 & 2
+        //    hit branch 0's intra-request state checkpoint (725 + 724) and compute 20 + 23.
+        //    Dedup prompt = 1253, inter-request hit = 0, computed = 1253, path == Root.
+        SystemOneOutcomeAccumulator cold;
+        const auto cold0 = make_branch_outcome(1210, 0, 1210, ninfer::FinishReason::OutputLimit, 200);
+        const auto cold1 = make_branch_outcome(745, 725, 20, ninfer::FinishReason::OutputLimit, 201);
+        const auto cold2 = make_branch_outcome(747, 724, 23, ninfer::FinishReason::OutputLimit, 202);
+        cold.record(cold0, true);
+        cold.record(cold1, false);
+        cold.record(cold2, false);
+        const std::int64_t cold_billed =
+            systemone_billed_input_tokens(cold0.prompt_tokens, cold0.stats.reused_prompt_tokens, true) +
+            systemone_billed_input_tokens(cold1.prompt_tokens, cold1.stats.reused_prompt_tokens, false) +
+            systemone_billed_input_tokens(cold2.prompt_tokens, cold2.stats.reused_prompt_tokens, false);
+        const GenerationOutcome cold_final = cold.finalize(0.12);
+        failures += check(
+            cold_billed == 1253 && cold_final.prompt_tokens == 1253 &&
+                cold_final.stats.reused_prompt_tokens == 0 &&
+                cold_final.stats.computed_prefill_tokens == 1253 &&
+                cold_final.stats.prefix_reuse_path == ninfer::PrefixReusePath::Root,
+            "cold multi-branch System One reports 0 inter-request cache hits and root reuse path");
+
+        // 3) Policy Averaged out-of-order Wave 0 completion: non-primary branches finish before
+        //    primary; result must be deterministic and identical to in-order recording.
+        const auto pol_native =
+            make_branch_outcome(1050, 1000, 50, ninfer::FinishReason::OutputLimit, 300, 0.015);
+        const auto pol_letter =
+            make_branch_outcome(1040, 1000, 40, ninfer::FinishReason::OutputLimit, 301, 0.012);
+        const auto pol_framed =
+            make_branch_outcome(1060, 0, 1060, ninfer::FinishReason::OutputLimit, 302, 0.020);
+        SystemOneOutcomeAccumulator in_order;
+        in_order.record(pol_native, true);
+        in_order.record(pol_letter, false);
+        in_order.record(pol_framed, false);
+        SystemOneOutcomeAccumulator out_of_order;
+        out_of_order.record(pol_framed, false);
+        out_of_order.record(pol_letter, false);
+        out_of_order.record(pol_native, true);
+        const GenerationOutcome pol_a = in_order.finalize(0.05);
+        const GenerationOutcome pol_b = out_of_order.finalize(0.05);
+        failures += check(
+            pol_a.prompt_tokens == 2150 && pol_a.stats.reused_prompt_tokens == 1000 &&
+                pol_a.stats.computed_prefill_tokens == 1150 &&
+                pol_a.stats.prefix_reuse_path == ninfer::PrefixReusePath::Checkpoint &&
+                pol_b.prompt_tokens == pol_a.prompt_tokens &&
+                pol_b.stats.reused_prompt_tokens == pol_a.stats.reused_prompt_tokens &&
+                pol_b.stats.computed_prefill_tokens == pol_a.stats.computed_prefill_tokens &&
+                pol_b.stats.prefix_reuse_path == pol_a.stats.prefix_reuse_path &&
+                pol_b.stats.engine_request_id == 300 &&
+                pol_b.stats.timings.first_token_seconds == std::optional<double>(0.012),
+            "out-of-order Wave 0 completion produces deterministic primary accounting and earliest TTFT");
+
+        // 4) Mid-prefill cancellation: partial prefill must not fabricate cache hits, and any
+        //    cancelled branch marks the coalesced outcome Cancelled.
+        SystemOneOutcomeAccumulator partial_cancel;
+        partial_cancel.record(
+            make_branch_outcome(1000, 500, 120, ninfer::FinishReason::Cancelled, 400, std::nullopt),
+            true);
+        partial_cancel.record(
+            make_branch_outcome(1000, 500, 0, ninfer::FinishReason::Cancelled, 401, std::nullopt),
+            false);
+        const GenerationOutcome partial_final = partial_cancel.finalize(0.03);
+        failures += check(
+            partial_cancel.any_cancelled() &&
+                partial_final.finish_reason == ninfer::FinishReason::Cancelled &&
+                partial_final.prompt_tokens == 1500 &&
+                partial_final.stats.reused_prompt_tokens == 500 &&
+                partial_final.stats.computed_prefill_tokens == 120 &&
+                partial_final.stats.reused_prompt_tokens +
+                        partial_final.stats.computed_prefill_tokens <=
+                    static_cast<std::uint32_t>(partial_final.prompt_tokens) &&
+                !partial_final.stats.timings.first_token_seconds.has_value(),
+            "mid-prefill cancelled branches preserve actual work and stay <= prompt_tokens");
+
+        // Later branch cancellation after primary succeeded still settles as Cancelled.
+        SystemOneOutcomeAccumulator late_cancel;
+        late_cancel.record(make_branch_outcome(1000, 900, 100, ninfer::FinishReason::OutputLimit, 410),
+                           true);
+        late_cancel.record(
+            make_branch_outcome(1010, 900, 4, ninfer::FinishReason::Cancelled, 411, std::nullopt),
+            false);
+        const GenerationOutcome late_final = late_cancel.finalize(0.04);
+        failures += check(late_final.finish_reason == ninfer::FinishReason::Cancelled &&
+                              late_final.stats.reused_prompt_tokens == 900 &&
+                              late_final.stats.computed_prefill_tokens == 104,
+                          "late branch cancellation marks parent outcome Cancelled");
+
+        // Wave 0 non-primary branch only (e.g. short Averaged+reasoning_budget Choice where
+        // Letter publishes in Wave 0 and cancels before primary Native runs in Wave 1): preserves
+        // the first recorded branch's cached prefix in both prompt_tokens and reused_prompt_tokens.
+        SystemOneOutcomeAccumulator no_primary;
+        no_primary.record(
+            make_branch_outcome(1040, 1000, 40, ninfer::FinishReason::OutputLimit, 420, 0.01),
+            false);
+        const GenerationOutcome no_primary_single = no_primary.finalize(0.03, true);
+        failures += check(
+            no_primary_single.finish_reason == ninfer::FinishReason::Cancelled &&
+                no_primary_single.prompt_tokens == 1040 &&
+                no_primary_single.stats.reused_prompt_tokens == 1000 &&
+                no_primary_single.stats.computed_prefill_tokens == 40 &&
+                no_primary_single.stats.prefix_reuse_path == ninfer::PrefixReusePath::Checkpoint,
+            "cancellation before primary branch preserves Wave 0 branch cached prefix");
+        no_primary.record(
+            make_branch_outcome(1060, 1000, 60, ninfer::FinishReason::Cancelled, 421, std::nullopt),
+            false);
+        const GenerationOutcome no_primary_multi = no_primary.finalize(0.04, true);
+        failures += check(
+            no_primary_multi.prompt_tokens == 1100 &&
+                no_primary_multi.stats.reused_prompt_tokens == 1000 &&
+                no_primary_multi.stats.computed_prefill_tokens == 100 &&
+                no_primary_multi.stats.reused_prompt_tokens +
+                        no_primary_multi.stats.computed_prefill_tokens ==
+                    static_cast<std::uint32_t>(no_primary_multi.prompt_tokens) &&
+                no_primary_multi.stats.prefix_reuse_path == ninfer::PrefixReusePath::Checkpoint,
+            "multiple non-primary branches before primary still satisfy reused + computed == prompt");
+
+        // 5) Candidate logprob extraction: cancelled branch settles cleanly (nullopt), while a
+        //    non-cancelled branch missing its distribution still throws the genuine error.
+        GenerationOutcome valid_branch;
+        valid_branch.finish_reason = ninfer::FinishReason::OutputLimit;
+        valid_branch.token_logprobs.push_back(TokenLogprobPosition{
+            .candidates = {TokenLogprobEntry{.token_id = 1, .logprob = -0.2F, .raw_logprob = -0.3F},
+                           TokenLogprobEntry{.token_id = 2, .logprob = -1.5F, .raw_logprob = -1.7F}}});
+        const auto valid_lp = extract_systemone_candidate_logprobs(valid_branch, 2, false);
+        failures += check(valid_lp.has_value() && valid_lp->size() == 2 &&
+                              std::abs((*valid_lp)[0] - (-0.3)) < 1e-6 &&
+                              std::abs((*valid_lp)[1] - (-1.7)) < 1e-6,
+                          "valid branch extracts expected candidate logprobs");
+
+        GenerationOutcome cancelled_branch;
+        cancelled_branch.finish_reason = ninfer::FinishReason::Cancelled;
+        failures += check(!extract_systemone_candidate_logprobs(cancelled_branch, 2, false).has_value(),
+                          "cancelled branch with empty token_logprobs returns nullopt without throwing");
+
+        GenerationOutcome empty_non_cancelled;
+        empty_non_cancelled.finish_reason = ninfer::FinishReason::OutputLimit;
+        failures += check(!extract_systemone_candidate_logprobs(empty_non_cancelled, 2, true).has_value(),
+                          "client-cancelled missing distribution returns nullopt");
+        std::string missing_branch_err;
+        try {
+            (void)extract_systemone_candidate_logprobs(empty_non_cancelled, 2, false);
+        } catch (const std::runtime_error& ex) { missing_branch_err = ex.what(); }
+        failures += check(missing_branch_err == "System One branch returned no candidate distribution",
+                          "non-cancelled branch missing distribution preserves genuine internal error");
+
+        std::string wrong_count_err;
+        try {
+            (void)extract_systemone_candidate_logprobs(valid_branch, 3, false);
+        } catch (const std::runtime_error& ex) { wrong_count_err = ex.what(); }
+        failures += check(wrong_count_err == "System One branch returned no candidate distribution",
+                          "non-cancelled branch with wrong candidate count preserves genuine error");
+
+        // 6) Box read digit extraction: cancelled read settles cleanly (nullopt), while
+        //    non-cancelled missing/short reads preserve genuine errors.
+        GenerationOutcome valid_box_read;
+        valid_box_read.finish_reason = ninfer::FinishReason::OutputLimit;
+        TokenLogprobPosition box_pos;
+        for (int d = 0; d < 10; ++d) {
+            box_pos.candidates.push_back(
+                TokenLogprobEntry{.token_id = static_cast<ninfer::TokenId>(d),
+                                  .raw_logprob = d == 4 ? 0.0F : -100.0F});
+        }
+        valid_box_read.token_logprobs.push_back(box_pos);
+        const auto box_digits = extract_systemone_box_read_digits(valid_box_read, false);
+        failures += check(box_digits.has_value() && std::abs((*box_digits)[4] - 1.0) < 1e-6,
+                          "valid box read extracts 10-digit distribution");
+
+        GenerationOutcome cancelled_box_read;
+        cancelled_box_read.finish_reason = ninfer::FinishReason::Cancelled;
+        failures += check(!extract_systemone_box_read_digits(cancelled_box_read, false).has_value(),
+                          "cancelled box read returns nullopt without throwing");
+
+        GenerationOutcome empty_box_read;
+        empty_box_read.finish_reason = ninfer::FinishReason::OutputLimit;
+        failures += check(!extract_systemone_box_read_digits(empty_box_read, true).has_value(),
+                          "client-cancelled empty box read returns nullopt without throwing");
+        std::string missing_box_err;
+        try {
+            (void)extract_systemone_box_read_digits(empty_box_read, false);
+        } catch (const std::runtime_error& ex) { missing_box_err = ex.what(); }
+        failures += check(missing_box_err == "System One box read returned no distribution",
+                          "non-cancelled box read missing distribution preserves genuine error");
+
+        GenerationOutcome short_box_read;
+        short_box_read.finish_reason = ninfer::FinishReason::OutputLimit;
+        short_box_read.token_logprobs.push_back(TokenLogprobPosition{
+            .candidates = {TokenLogprobEntry{.token_id = 0, .raw_logprob = 0.0F}}});
+        failures += check(!extract_systemone_box_read_digits(short_box_read, true).has_value(),
+                          "client-cancelled short box read returns nullopt without throwing");
+        std::string short_box_err;
+        try {
+            (void)extract_systemone_box_read_digits(short_box_read, false);
+        } catch (const std::runtime_error& ex) { short_box_err = ex.what(); }
+        failures += check(short_box_err == "System One box read returned no digit distribution",
+                          "non-cancelled box read with short candidates preserves genuine error");
+    }
+
     if (failures == 0) {
         std::cout << "PASS: all typesafe schema tests succeeded\n";
     } else {

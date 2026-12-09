@@ -4,6 +4,7 @@
 #include "ninfer/ops/indexing.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 
@@ -631,31 +632,52 @@ void RankProgramImpl::request_decision() {
 }
 
 void RankProgramImpl::install_sampling(bool speculative) {
+    (void)speculative;
     auto& f             = *compute;
     const auto& buffers = resources.buffers();
     const auto batch    = f.packed ? f.packed->sampled_members.size() : f.rows.size();
     const auto member   = [&](std::size_t slot) {
         return f.packed ? std::size_t(f.packed->sampled_members[slot]) : slot;
     };
-    const auto words = (parameters.profile->public_tokens + 31) / 32;
-    const auto width = speculative ? f.verify->width : 1;
-    auto* masks      = static_cast<std::uint32_t*>(resources.sampling_ingress().data);
+    const auto words     = (parameters.profile->public_tokens + 31) / 32;
+    const auto max_width = static_cast<std::size_t>(buffers.grammar_masks->shape[1]);
+    auto* masks          = static_cast<std::uint32_t*>(resources.sampling_ingress().data);
     f.dead_positions.assign(f.rows.size(), 0);
+    f.row_mask_modes.assign(batch, models::GrammarMaskMode::Unconstrained);
+    std::array<ops::SamplingMask, kMaximumConcurrency> row_masks{};
+    bool any_constrained = false;
     runtime::DecisionConsumed consumed{f.request.ticket, f.decision->stage, {}};
     for (std::size_t b = 0; b < batch; ++b) {
         const auto m = member(b);
         if (f.rows[m].constrained) {
+            any_constrained  = true;
             const auto found = std::find_if(f.decision->rows.begin(), f.decision->rows.end(),
                                             [&](const auto& row) { return row.member == m; });
             if (found == f.decision->rows.end())
                 throw std::logic_error("missing sampling mask row");
-            auto* destination = masks + b * width * words;
-            std::copy(found->words.begin(), found->words.end(), destination);
-            auto mask = device_tensor(*buffers.grammar_masks).slice(2, b, 1);
-            copy_bytes_async({mask.data, found->words.size() * 4, cuda.device()},
-                             {destination, found->words.size() * 4, Device::cpu(), true}, cuda);
+            auto device_row = device_tensor(*buffers.grammar_masks).slice(2, b, 1);
+            auto* host_row  = masks + b * max_width * words;
+            const auto applied = mask_cache.apply(
+                b, *found, static_cast<const std::uint32_t*>(device_row.data), words,
+                [&](std::size_t start_pos, std::size_t count, std::span<const std::uint32_t> src) {
+                    auto* dst_host = host_row + start_pos * words;
+                    std::copy(src.begin(), src.end(), dst_host);
+                    auto dst_dev = device_row.slice(1, static_cast<int>(start_pos),
+                                                    static_cast<int>(count));
+                    copy_bytes_async({dst_dev.data, src.size_bytes(), cuda.device()},
+                                     {dst_host, src.size_bytes(), Device::cpu(), true}, cuda);
+                },
+                [&](std::size_t start_pos, std::size_t count) {
+                    auto dst_dev = device_row.slice(1, static_cast<int>(start_pos),
+                                                    static_cast<int>(count));
+                    CUDA_CHECK(cudaMemsetAsync(dst_dev.data, 0xFF,
+                                               count * words * sizeof(std::uint32_t),
+                                               cuda.stream()));
+                });
+            f.row_mask_modes[b] = applied.mode;
+            row_masks[b]        = applied.mask;
             f.dead_positions[m] = found->dead_positions;
-            consumed.rows.push_back({static_cast<std::uint32_t>(m), found->words.size() * 4});
+            consumed.rows.push_back({static_cast<std::uint32_t>(m), applied.uploaded_bytes});
         }
     }
     if (!consumed.rows.empty()) events.emplace_back(std::move(consumed));
@@ -685,10 +707,7 @@ void RankProgramImpl::install_sampling(bool speculative) {
                     device_tensor(*buffers.prompt_presence)
                         .slice(1, row.member.residency.lane.value, 1)
                         .data);
-            if (row.constrained)
-                configs[b].mask = {static_cast<const std::uint32_t*>(
-                                       device_tensor(*buffers.grammar_masks).slice(2, b, 1).data),
-                                   static_cast<int>(words)};
+            if (row.constrained) configs[b].mask = row_masks[b];
             positions[b] = row.sampling_position;
             static_cast<int*>(host_tensor(buffers.batch.count_slots).data)[b] =
                 row.member.residency.lane.value;
@@ -712,6 +731,24 @@ void RankProgramImpl::install_sampling(bool speculative) {
                                                   buffers.batch.sampling_positions.region.bytes -
                                                   buffers.batch.count_slots.region.offset);
         }
+    } else if (any_constrained && buffers.sampling) {
+        // Stage updated SamplingConfig masks in the dedicated sampling_ingress tail (disjoint from
+        // resources.ingress(), which the target graph's install_decode DMA may still read) and
+        // enqueue before decide() on the same stream.
+        const auto mask_bytes =
+            (resources.plan.persistent.buffers.grammar_masks->region.bytes + 255U) &
+            ~std::size_t{255};
+        auto* staged = reinterpret_cast<ops::SamplingConfig*>(
+            static_cast<std::byte*>(resources.sampling_ingress().data) + mask_bytes);
+        const auto* base =
+            static_cast<const ops::SamplingConfig*>(host_tensor(*buffers.sampling).data);
+        std::copy_n(base, batch, staged);
+        for (std::size_t b = 0; b < batch; ++b) {
+            if (f.rows[member(b)].constrained) staged[b].mask = row_masks[b];
+        }
+        const auto bytes = batch * sizeof(ops::SamplingConfig);
+        copy_bytes_async({device_tensor(*buffers.sampling).data, bytes, cuda.device()},
+                         {staged, bytes, Device::cpu(), true}, cuda);
     }
 }
 

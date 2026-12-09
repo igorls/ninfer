@@ -178,6 +178,8 @@ void encode(wire::Encoder& out, const DecisionInput& input) {
         out.u32(row.member);
         out.u32(row.positions);
         out.u32(row.dead_positions);
+        out.u32(row.constrained_positions);
+        out.u64(row.broadcast_key);
         out.u64(row.words.size());
         for (auto word : row.words) out.u32(word);
     }
@@ -186,11 +188,13 @@ void encode(wire::Encoder& out, const DecisionInput& input) {
 DecisionInput decision_input(wire::Decoder& in) {
     DecisionInput out;
     out.stage = in.u32();
-    out.rows.resize(in.count(20));
+    out.rows.resize(in.count(32));
     for (auto& row : out.rows) {
-        row.member         = in.u32();
-        row.positions      = in.u32();
-        row.dead_positions = in.u32();
+        row.member                = in.u32();
+        row.positions             = in.u32();
+        row.dead_positions        = in.u32();
+        row.constrained_positions = in.u32();
+        row.broadcast_key         = in.u64();
         row.words.resize(in.count(4));
         for (auto& word : row.words) word = in.u32();
     }

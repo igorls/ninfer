@@ -1,6 +1,7 @@
 #include "serve/operational_log.h"
 #include "core/platform.h"
 #include "serve/request_log.h"
+#include "serve/typesafe_systemone.h"
 
 #include <nlohmann/json.hpp>
 
@@ -1148,6 +1149,66 @@ int main() {
     }
     input.close();
     std::filesystem::remove(log_path);
+
+    // Coalesced System One request_done records: multi-branch warm, cold, and cancelled outcomes
+    // must satisfy prefix_cache_hit_tokens <= prompt_tokens and honest finish/reuse reporting.
+    {
+        RequestLogContext sys1_context = context;
+        sys1_context.protocol          = "typesafe_systemone";
+        sys1_context.message_count     = 2;
+
+        SystemOneOutcomeAccumulator warm_acc;
+        for (int b = 0; b < 5; ++b) {
+            GenerationOutcome branch;
+            branch.prompt_tokens                    = 2500;
+            branch.completion_tokens                = 1;
+            branch.finish_reason                    = ninfer::FinishReason::OutputLimit;
+            branch.stats.reused_prompt_tokens       = 2490;
+            branch.stats.computed_prefill_tokens    = 10;
+            branch.stats.prefix_reuse_path          = ninfer::PrefixReusePath::Checkpoint;
+            branch.stats.timings.prefill_seconds    = 0.005;
+            branch.stats.timings.first_token_seconds = 0.010;
+            warm_acc.record(branch, b == 0);
+        }
+        const GenerationOutcome warm_outcome = warm_acc.finalize(0.05);
+        const Json warm_done =
+            Json::parse(format_request_done_json("server-test", 200001, sys1_context, warm_outcome));
+        const auto& warm_res = warm_done.at("result");
+        failures += check(warm_res.at("prompt_tokens") == 2540 &&
+                              warm_res.at("prefix_cache_hit_tokens") == 2490 &&
+                              warm_res.at("computed_prefill_tokens") == 50 &&
+                              warm_res.at("prefix_reuse_path") == "checkpoint",
+                          "System One warm multi-branch JSONL must keep hit <= prompt and sum cleanly");
+        const OperationalRecord warm_op = render_request_done(sys1_context, warm_outcome);
+        failures += check(warm_op.severity == OperationalSeverity::Info &&
+                              warm_op.message.find("98.0%, checkpoint") != std::string::npos,
+                          "System One warm operational log cache percentage must stay <= 100%");
+
+        SystemOneOutcomeAccumulator cancelled_acc;
+        GenerationOutcome cancelled_branch;
+        cancelled_branch.prompt_tokens                 = 1250;
+        cancelled_branch.completion_tokens             = 0;
+        cancelled_branch.finish_reason                 = ninfer::FinishReason::Cancelled;
+        cancelled_branch.stats.reused_prompt_tokens    = 0;
+        cancelled_branch.stats.computed_prefill_tokens = 256;
+        cancelled_branch.stats.prefix_reuse_path       = ninfer::PrefixReusePath::Root;
+        cancelled_branch.stats.timings.prefill_seconds = 0.05;
+        cancelled_acc.record(cancelled_branch, true);
+        const GenerationOutcome cancelled_outcome = cancelled_acc.finalize(0.06, true);
+        const Json sys1_cancel_done               = Json::parse(
+            format_request_done_json("server-test", 200002, sys1_context, cancelled_outcome));
+        failures += check(sys1_cancel_done.at("event") == "request_done" &&
+                              sys1_cancel_done.at("result").at("finish_reason") == "cancelled" &&
+                              sys1_cancel_done.at("result").at("prompt_tokens") == 1250 &&
+                              sys1_cancel_done.at("result").at("prefix_cache_hit_tokens") == 0 &&
+                              sys1_cancel_done.at("result").at("computed_prefill_tokens") == 256 &&
+                              sys1_cancel_done.at("timings_seconds").at("ttft").is_null(),
+                          "cancelled System One request must log request_done cancelled, not error");
+        const OperationalRecord cancel_op = render_request_done(sys1_context, cancelled_outcome);
+        failures += check(cancel_op.severity == OperationalSeverity::Info &&
+                              cancel_op.message.find("cancelled") != std::string::npos,
+                          "cancelled System One operational log must be informational cancelled");
+    }
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

@@ -99,10 +99,11 @@ struct Driver {
                 const auto v = row.drafts.size();
                 check(b < n && v == std::min(limits[b], k), "wrong draft extent in grammar input");
                 verified[b]       = v;
-                auto& m           = masks.rows.emplace_back();
-                m.member          = b;
-                m.positions       = v + 1;
-                const auto stride = (req.vocabulary + 31) / 32;
+                auto& m                 = masks.rows.emplace_back();
+                m.member                = b;
+                m.positions             = v + 1;
+                m.constrained_positions = (std::uint32_t{1} << m.positions) - 1;
+                const auto stride       = (req.vocabulary + 31) / 32;
                 m.words.resize(m.positions * stride);
                 for (unsigned j = 0; j < m.positions; ++j) {
                     auto id                       = j == v ? TokenId{198} : row.drafts[j];

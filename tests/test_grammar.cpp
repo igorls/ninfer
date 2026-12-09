@@ -253,6 +253,121 @@ void check_draft_lookahead() {
     session->confirm();
     require(allows(mask(*session), 3), "generation failed after rejected draft lookahead");
 }
+
+void check_compact_unconstrained_and_dedup() {
+    // No forbidden special tokens: EOS=3 is a stop token, tokens 0..2 and 4 are ordinary.
+    // Grammar allows arbitrary ("a" | "b")* prose followed optionally by "<t>" "a" "b".
+    // Before "<t>", ALL 5 vocabulary tokens are allowed -> XGrammar FillNextTokenBitmask() == false.
+    ninfer::text::GrammarCompiler open_compiler({"a", "b", "ab", "", "<t>"}, {3}, 1024 * 1024);
+    auto open = compile(open_compiler, "root ::= (\"a\" | \"b\")* (\"<t>\" \"ab\")?", {}, {});
+
+    // 1. Purely unconstrained single and multi-position windows produce 0 mask words.
+    {
+        const auto single = open->masks({});
+        require(single.dead_positions == 0 && single.constrained_positions == 0 &&
+                    single.broadcast_key == 0 && single.words.empty(),
+                "unconstrained single position must skip mask payload");
+        const std::array<std::int32_t, 3> prose_drafts{0, 1, 2};
+        const auto multi = open->masks(prose_drafts);
+        require(multi.dead_positions == 0 && multi.constrained_positions == 0 &&
+                    multi.broadcast_key == 0 && multi.words.empty(),
+                "unconstrained draft window must skip mask payload");
+        // Verify dense unpack returns all 5 valid bits set (and padding bits cleared).
+        std::vector<std::uint32_t> dense(4 * open->mask_words(), 0);
+        require(open->masks(prose_drafts, dense) == 0, "unconstrained dense unpack failed");
+        for (std::size_t p = 0; p < 4; ++p) {
+            require(dense[p] == 0x1Fu, "unconstrained dense mask did not allow exact vocab");
+        }
+    }
+
+    // 2. Mixed window: unconstrained pos 0, draft enters "<t>", constrained pos 1..2, then pos 3
+    //    completes (only EOS allowed -> still constrained).
+    {
+        const std::array<std::int32_t, 3> mixed_drafts{4, 0, 1}; // "<t>", "a", "b"
+        const auto batch = open->masks(mixed_drafts);
+        require(batch.dead_positions == 0 && batch.constrained_positions == 0b1110u &&
+                    batch.broadcast_key == 0 && batch.words.size() == 3 * open->mask_words(),
+                "mixed unconstrained->constrained window produced wrong compact layout");
+        // Pos 1 (after "<t>"): allows "a" (0) and "ab" (2).
+        require(batch.words[0] == ((1u << 0) | (1u << 2)),
+                "pos 1 constrained mask after <t> differs from oracle");
+        // Pos 2 (after "<t>a"): allows only "b" (1).
+        require(batch.words[1] == (1u << 1),
+                "pos 2 constrained mask after <t>a differs from oracle");
+        // Pos 3 (after "<t>ab"): allows only EOS (3).
+        require(batch.words[2] == (1u << 3),
+                "pos 3 constrained mask after <t>ab differs from oracle");
+        // Rollback must restore unconstrained state at pos 0.
+        const auto after = open->masks({});
+        require(after.constrained_positions == 0 && after.words.empty(),
+                "mixed window lookahead did not roll back unconstrained state");
+    }
+
+    // 3. Mixed window: constrained pos 0 -> draft exits to unconstrained pos 1..2.
+    {
+        const std::array<std::int32_t, 2> drafts{4, 0}; // "<t>", "a"
+        // After "<t>", every vocab token ("a", "b", "ab", EOS, "<t>") is allowed.
+        auto exit_open =
+            compile(open_compiler, "root ::= \"<t>\" (\"a\" | \"b\" | \"<t>\")*", {}, {});
+        const auto batch = exit_open->masks(drafts);
+        require(batch.dead_positions == 0 && batch.constrained_positions == 0b0001u &&
+                    batch.broadcast_key == 0 && batch.words.size() == exit_open->mask_words(),
+                "constrained->unconstrained window failed to omit unconstrained suffix");
+        require(batch.words[0] == (1u << 4), "pos 0 constrained mask differs from oracle");
+        // Rollback must preserve constrained pos 0.
+        const auto after = exit_open->masks({});
+        require(after.constrained_positions == 1u && after.broadcast_key != 0 &&
+                    after.words.size() == 1 && after.words[0] == (1u << 4),
+                "constrained->unconstrained rollback damaged state");
+    }
+
+    // 4. Repeated identical constrained masks (simulating real Qwen4 <think> prose with special
+    //    tokens and forbidden EOS): broadcast_key deduplicates within a round AND stays stable
+    //    across consecutive committed rounds, then transitions cleanly across </think>.
+    {
+        // Vocab includes forbidden special token (id=4) and EOS (id=3) -> FillNextTokenBitmask
+        // returns true on every position, but all <think> prose positions have identical bitmask.
+        ninfer::text::GrammarCompiler think_compiler({"a", "b", "</think>", "", "", "{", "}"},
+                                                     {3}, 1024 * 1024);
+        auto session = compile(think_compiler, "root ::= \"{}\"", "</think>", {});
+        const std::array<std::int32_t, 3> think_drafts{0, 1, 0};
+        const auto r1 = session->masks(think_drafts);
+        require(r1.dead_positions == 0 && r1.constrained_positions == 0b1111u &&
+                    r1.broadcast_key >= 2 && r1.words.size() == session->mask_words(),
+                "identical <think> prose window did not deduplicate into one broadcast mask");
+        // Commit 2 prose tokens; next round must emit the exact same broadcast_key!
+        session->accept(std::array<std::int32_t, 2>{0, 1});
+        session->confirm();
+        const auto r2 = session->masks(think_drafts);
+        require(r2.dead_positions == 0 && r2.constrained_positions == 0b1111u &&
+                    r2.broadcast_key == r1.broadcast_key && r2.words == r1.words,
+                "consecutive <think> prose round did not reuse broadcast_key");
+        // Mixed transition window: pos 0..1 in <think>, draft 1 is </think> (id=2),
+        // pos 2 requires '{' (id=5), pos 3 requires '}' (id=6).
+        const std::array<std::int32_t, 3> cross_drafts{0, 2, 5};
+        const auto cross = session->masks(cross_drafts);
+        require(cross.dead_positions == 0 && cross.constrained_positions == 0b1111u &&
+                    cross.broadcast_key == 0 && cross.words.size() == 4 * session->mask_words(),
+                "crossing </think> did not expand out of broadcast mode");
+        require(cross.words[0] == r1.words[0] && cross.words[1] == r1.words[0] &&
+                    cross.words[2] == (1u << 5) && cross.words[3] == (1u << 6),
+                "crossing </think> expanded masks differ from oracle");
+        // Rollback must preserve <think> state and stable broadcast_key.
+        const auto r3 = session->masks(think_drafts);
+        require(r3.broadcast_key == r1.broadcast_key,
+                "rollback after </think> transition broke <think> broadcast key");
+    }
+
+    // 5. Dead position detection in compact batch (pos 0 constrained, pos 1 dead, pos 2 unreachable).
+    {
+        ninfer::text::GrammarCompiler limited({"a", ""}, {1}, 1024 * 1024);
+        auto dead = compile(limited, "root ::= \"ab\"", {}, {});
+        const auto batch = dead->masks(std::array<std::int32_t, 2>{0, 0});
+        require(batch.dead_positions == 0b0010u && batch.constrained_positions == 0b0001u &&
+                    batch.broadcast_key >= 2 && batch.words.size() == 1 && batch.words[0] == 1u,
+                "dead position compact batch lost dead bit or constrained anchor");
+    }
+}
 } // namespace
 
 int main() {
@@ -262,6 +377,7 @@ int main() {
         check_compiled_grammar_lifetime();
         check_mid_token_exclusion();
         check_draft_lookahead();
+        check_compact_unconstrained_and_dedup();
         std::vector<std::string> vocab;
         for (int byte = 0; byte < 256; ++byte) { vocab.emplace_back(1, static_cast<char>(byte)); }
         vocab.emplace_back();                        // EOS

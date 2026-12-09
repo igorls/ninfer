@@ -2,6 +2,7 @@
 
 #include "ninfer/types.h"
 #include "runtime/contract/request.h"
+#include "runtime/executor/contract.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -128,6 +129,7 @@ public:
     void observe_constraint(bool timings, double prepare_seconds) noexcept;
     void constraint_uploaded(std::size_t bytes) noexcept;
     [[nodiscard]] std::optional<ConstraintObservation> constraint_observation() const;
+    void grammar_masks(std::span<const TokenId> drafts, runtime::DecisionInput::Row& out);
     [[nodiscard]] std::uint32_t grammar_masks(std::span<const TokenId> drafts,
                                               std::span<std::uint32_t> words);
     [[nodiscard]] std::vector<GeneratedToolCall> take_tool_calls() noexcept;

@@ -18,9 +18,14 @@ bool same_member(const runtime::ExecutionMember& a, const runtime::ExecutionMemb
 RankProgramImpl::RankProgramImpl(const execution::Parameters& p, std::unique_ptr<Resources> r,
                                  DeviceContext& d)
     : parameters(p), device(d), cuda(d.execution_view()), owner(std::move(r)), resources(*owner),
-      shape(resources.plan.shape), frame(resources.plan.frame), timer(d, shape.gpu_timing),
-      compute_done(d), context_done(d), drafts_done(d) {
+      shape(resources.plan.shape), frame(resources.plan.frame),
+      sampling_config_staging(frame.sampling ? frame.sampling->region.bytes : 0),
+      timer(d, shape.gpu_timing), compute_done(d), context_done(d), drafts_done(d) {
     bindings.resize(shape.max_concurrency);
+    if (frame.grammar_masks) {
+        mask_cache.reset(shape.max_concurrency,
+                         static_cast<std::size_t>(frame.grammar_masks->shape[1]));
+    }
     if (p.profile != resources.plan.profile)
         throw std::invalid_argument("Inkling2 resources have another profile");
     if (shape.gpu_timing) prefill_timer.emplace(d);

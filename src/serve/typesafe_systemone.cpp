@@ -1753,4 +1753,135 @@ nlohmann::ordered_json systemone_model_entries(std::string_view served_model_id,
     return models;
 }
 
+void SystemOneOutcomeAccumulator::record(const GenerationOutcome& outcome, bool is_primary) {
+    const bool first_recorded = (branch_count_ == 0);
+    const bool primary        = is_primary && !have_primary_;
+    ++branch_count_;
+
+    if (outcome.finish_reason == ninfer::FinishReason::Cancelled) { any_cancelled_ = true; }
+    const auto prompt = static_cast<std::uint32_t>(std::max(0, outcome.prompt_tokens));
+    const std::uint32_t clamped_reused = std::min(outcome.stats.reused_prompt_tokens, prompt);
+    if (first_recorded) {
+        outcome_.finish_reason           = outcome.finish_reason;
+        outcome_.stats.engine_request_id = outcome.stats.engine_request_id;
+        outcome_.service_prepare_seconds = outcome.service_prepare_seconds;
+        first_reused_tokens_             = clamped_reused;
+    }
+    if (primary) {
+        have_primary_                    = true;
+        outcome_.stats.engine_request_id = outcome.stats.engine_request_id;
+        outcome_.service_prepare_seconds = outcome.service_prepare_seconds;
+        if (!any_cancelled_) { outcome_.finish_reason = outcome.finish_reason; }
+        primary_reused_tokens_ = clamped_reused;
+    }
+    if (any_cancelled_) { outcome_.finish_reason = ninfer::FinishReason::Cancelled; }
+
+    if (outcome.stats.timings.first_token_seconds) {
+        if (!outcome_.stats.timings.first_token_seconds ||
+            *outcome.stats.timings.first_token_seconds <
+                *outcome_.stats.timings.first_token_seconds) {
+            outcome_.stats.timings.first_token_seconds = outcome.stats.timings.first_token_seconds;
+        }
+    }
+
+    deduplicated_prompt_tokens_ += systemone_billed_input_tokens(
+        outcome.prompt_tokens, outcome.stats.reused_prompt_tokens, primary);
+    total_completion_tokens_ += std::max(0, outcome.completion_tokens);
+    total_reasoning_tokens_ += std::max(0, outcome.reasoning_tokens);
+    total_computed_prefill_ += outcome.stats.computed_prefill_tokens;
+    outcome_.stats.timings.prepare_seconds = std::max(outcome_.stats.timings.prepare_seconds,
+                                                      outcome.stats.timings.prepare_seconds);
+    outcome_.stats.timings.vision_seconds += outcome.stats.timings.vision_seconds;
+    outcome_.stats.timings.prefill_seconds += outcome.stats.timings.prefill_seconds;
+    outcome_.stats.timings.decode_seconds += outcome.stats.timings.decode_seconds;
+    outcome_.stats.thinking.model_thinking_tokens += outcome.stats.thinking.model_thinking_tokens;
+    outcome_.stats.thinking.injected_tokens += outcome.stats.thinking.injected_tokens;
+    outcome_.stats.thinking.applied =
+        outcome_.stats.thinking.applied || outcome.stats.thinking.applied;
+}
+
+GenerationOutcome SystemOneOutcomeAccumulator::finalize(double wall_seconds,
+                                                        bool force_cancelled) const {
+    GenerationOutcome final_outcome = outcome_;
+    if (any_cancelled_ || force_cancelled) {
+        final_outcome.finish_reason = ninfer::FinishReason::Cancelled;
+    }
+
+    std::int64_t total_prompt = deduplicated_prompt_tokens_;
+    std::uint32_t reused_raw  = primary_reused_tokens_;
+    if (!have_primary_ && branch_count_ > 0) {
+        total_prompt += static_cast<std::int64_t>(first_reused_tokens_);
+        reused_raw = first_reused_tokens_;
+    }
+
+    const std::int64_t prompt_clamped = std::clamp<std::int64_t>(
+        total_prompt, 0, static_cast<std::int64_t>(std::numeric_limits<int>::max()));
+    final_outcome.prompt_tokens = static_cast<int>(prompt_clamped);
+    final_outcome.completion_tokens = static_cast<int>(std::clamp<std::int64_t>(
+        total_completion_tokens_, 0, static_cast<std::int64_t>(std::numeric_limits<int>::max())));
+    final_outcome.reasoning_tokens = static_cast<int>(std::clamp<std::int64_t>(
+        total_reasoning_tokens_, 0, static_cast<std::int64_t>(std::numeric_limits<int>::max())));
+
+    final_outcome.stats.computed_prefill_tokens = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        total_computed_prefill_,
+        static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())));
+    const std::uint32_t reused =
+        std::min<std::uint32_t>(reused_raw, static_cast<std::uint32_t>(prompt_clamped));
+    final_outcome.stats.reused_prompt_tokens = reused;
+    final_outcome.stats.prefix_reuse_path =
+        reused > 0 ? ninfer::PrefixReusePath::Checkpoint : ninfer::PrefixReusePath::Root;
+
+    const double safe_wall =
+        (std::isfinite(wall_seconds) && wall_seconds > 0.0) ? wall_seconds : 0.0;
+    const double prepare_seconds =
+        std::min(std::max(0.0, final_outcome.service_prepare_seconds), safe_wall);
+    final_outcome.service_prepare_seconds      = prepare_seconds;
+    final_outcome.stats.timings.total_seconds = std::max(0.0, safe_wall - prepare_seconds);
+    return final_outcome;
+}
+
+std::optional<std::vector<double>>
+extract_systemone_candidate_logprobs(const GenerationOutcome& outcome, std::size_t expected,
+                                     bool client_cancelled) {
+    if (outcome.finish_reason == ninfer::FinishReason::Cancelled) { return std::nullopt; }
+    if (outcome.token_logprobs.empty() ||
+        outcome.token_logprobs.front().candidates.size() != expected) {
+        if (client_cancelled) { return std::nullopt; }
+        throw std::runtime_error("System One branch returned no candidate distribution");
+    }
+    std::vector<double> logprobs;
+    logprobs.reserve(expected);
+    for (const auto& candidate : outcome.token_logprobs.front().candidates) {
+        logprobs.push_back(static_cast<double>(
+            std::isfinite(candidate.raw_logprob) ? candidate.raw_logprob : candidate.logprob));
+    }
+    return logprobs;
+}
+
+SystemOneDigits extract_systemone_box_digits(const TokenLogprobPosition& position) {
+    if (position.candidates.size() != 10) {
+        throw std::runtime_error("System One box read returned no digit distribution");
+    }
+    SystemOneDigits digits{};
+    for (std::size_t d = 0; d < digits.size(); ++d) {
+        const double raw = position.candidates[d].raw_logprob;
+        digits[d]        = std::isfinite(raw) ? std::exp(raw) : 0.0;
+    }
+    return digits;
+}
+
+std::optional<SystemOneDigits> extract_systemone_box_read_digits(const GenerationOutcome& outcome,
+                                                                 bool client_cancelled) {
+    if (outcome.finish_reason == ninfer::FinishReason::Cancelled) { return std::nullopt; }
+    if (outcome.token_logprobs.empty()) {
+        if (client_cancelled) { return std::nullopt; }
+        throw std::runtime_error("System One box read returned no distribution");
+    }
+    if (outcome.token_logprobs.front().candidates.size() != 10) {
+        if (client_cancelled) { return std::nullopt; }
+        throw std::runtime_error("System One box read returned no digit distribution");
+    }
+    return extract_systemone_box_digits(outcome.token_logprobs.front());
+}
+
 } // namespace ninfer::serve

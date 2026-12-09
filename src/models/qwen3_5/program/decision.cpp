@@ -127,20 +127,53 @@ void RankProgramImpl::launch_decision(ComputeOperation& operation) {
     const int batch   = static_cast<int>(operation.batch);
     const int rows    = frame.spec.output_rows;
     const auto* packed = operation.packed_prefill ? &*frame.packed_prefill : nullptr;
-    if (operation.decision) {
+    operation.row_mask_modes.assign(operation.batch, models::GrammarMaskMode::Unconstrained);
+    if (operation.decision && !operation.decision->rows.empty()) {
+        const auto words = static_cast<std::size_t>(frame.masks.ne[0]);
         runtime::DecisionConsumed consumed{operation.request.ticket, operation.decision_stage, {}};
+        const auto count = packed ? static_cast<std::size_t>(operation.packed_prefill->sampled_count)
+                                  : static_cast<std::size_t>(operation.batch);
+        auto* staged = static_cast<ops::SamplingConfig*>(frame.host_sampling_update.data);
+        const auto* base_configs =
+            packed ? packed->host_sampling.data() : frame.host_ingress.sampling.data();
+        std::copy_n(base_configs, count, staged);
         for (const auto& input : operation.decision->rows) {
             const auto row  = static_cast<int>(input.member);
             const auto slot = packed ? packed->sample_slots[row] : row;
             auto host       = frame.host_masks.slice(2, slot, 1);
             auto target     = frame.masks.slice(2, slot, 1);
-            std::copy(input.words.begin(), input.words.end(),
-                      static_cast<std::uint32_t*>(host.data));
-            const auto bytes = input.words.size() * sizeof(std::uint32_t);
-            CUDA_CHECK(cudaMemcpyAsync(target.data, host.data, bytes, cudaMemcpyHostToDevice,
-                                       device.stream()));
+            const auto applied = mask_cache.apply(
+                static_cast<std::size_t>(slot), input,
+                static_cast<const std::uint32_t*>(target.data), words,
+                [&](std::size_t start_pos, std::size_t run_count,
+                    std::span<const std::uint32_t> src) {
+                    auto dst_host =
+                        host.slice(1, static_cast<int>(start_pos), static_cast<int>(run_count));
+                    auto dst_dev =
+                        target.slice(1, static_cast<int>(start_pos), static_cast<int>(run_count));
+                    std::copy(src.begin(), src.end(), static_cast<std::uint32_t*>(dst_host.data));
+                    CUDA_CHECK(cudaMemcpyAsync(dst_dev.data, dst_host.data, src.size_bytes(),
+                                               cudaMemcpyHostToDevice, device.stream()));
+                },
+                [&](std::size_t start_pos, std::size_t run_count) {
+                    auto dst_dev =
+                        target.slice(1, static_cast<int>(start_pos), static_cast<int>(run_count));
+                    CUDA_CHECK(cudaMemsetAsync(dst_dev.data, 0xFF,
+                                               run_count * words * sizeof(std::uint32_t),
+                                               device.stream()));
+                });
+            operation.row_mask_modes[row] = applied.mode;
+            staged[slot].mask             = applied.mask;
             operation.dead_positions[row] = input.dead_positions;
-            consumed.rows.push_back({input.member, bytes});
+            consumed.rows.push_back({input.member, applied.uploaded_bytes});
+        }
+        if (!operation.decision->rows.empty()) {
+            const void* device_sampling =
+                packed ? static_cast<const void*>(packed->sampling)
+                       : static_cast<const void*>(frame.sampling);
+            CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(device_sampling), staged,
+                                       count * sizeof(ops::SamplingConfig), cudaMemcpyHostToDevice,
+                                       device.stream()));
         }
         events.emplace_back(std::move(consumed));
     }
