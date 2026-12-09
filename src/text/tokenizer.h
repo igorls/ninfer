@@ -19,6 +19,7 @@ namespace ninfer::text {
 struct EncodeOptions {
     bool parse_added_tokens = true;
     std::size_t max_tokens  = std::numeric_limits<std::size_t>::max();
+    bool add_special_tokens = false;
 };
 
 struct DecodeOptions {
@@ -57,12 +58,28 @@ struct BpeMergeEntry {
     int result        = -1;
 };
 
-enum class BpeSplit : std::uint8_t { LetterMarkDigit1, LetterDigit1, LetterDigit3, O200k };
+enum class BpeSplit : std::uint8_t {
+    LetterMarkDigit1,
+    LetterDigit1,
+    LetterDigit3,
+    O200k,
+    SplitSpaceMergedWithPrevious,
+};
+
+enum class BpeAlphabet : std::uint8_t {
+    ByteLevel,
+    UnicodeByteFallback,
+};
 
 struct BpePipeline {
-    bool normalize_nfc = false;
-    BpeSplit split     = BpeSplit::LetterMarkDigit1;
-    bool ignore_merges = false;
+    bool normalize_nfc           = false;
+    bool replace_space_metaspace = false;
+    BpeSplit split               = BpeSplit::LetterMarkDigit1;
+    BpeAlphabet alphabet         = BpeAlphabet::ByteLevel;
+    bool ignore_merges           = false;
+    bool byte_fallback           = false;
+    bool fuse_unk                = false;
+    int unk_token_id             = -1;
 };
 
 struct TokenBytesHash {
@@ -165,6 +182,12 @@ public:
     [[nodiscard]] bool is_special_token(int id) const noexcept;
     [[nodiscard]] bool is_valid_token(int id) const noexcept;
     [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
+    [[nodiscard]] std::span<const int> post_prefix_token_ids() const noexcept {
+        return post_prefix_ids_;
+    }
+    [[nodiscard]] std::span<const int> post_suffix_token_ids() const noexcept {
+        return post_suffix_ids_;
+    }
 
 private:
     std::vector<std::string> decoded_token_bytes_;
@@ -174,6 +197,10 @@ private:
     TokenBytesMap whole_token_ids_;
     BpeMergeTable bpe_merge_rules_;
     std::array<int, 256> byte_token_ids_{};
+    std::array<int, 128> ascii_token_ids_{};
+    std::unordered_map<std::int32_t, int> codepoint_token_ids_;
+    std::vector<int> post_prefix_ids_;
+    std::vector<int> post_suffix_ids_;
     // False for the letters-only word split some Qwen exports store in tokenizer.json.
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<std::size_t>, 256> added_token_candidates_;
