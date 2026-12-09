@@ -312,22 +312,25 @@ private:
         }
     }
 
+    bool mark_error(const std::shared_ptr<PendingRequest>& req,
+                    std::exception_ptr error) noexcept {
+        std::lock_guard req_lock(req->mutex);
+        if (req->done) { return false; }
+        req->error = std::move(error);
+        req->done  = true;
+        return true;
+    }
+
     bool complete_with_error(const std::shared_ptr<PendingRequest>& req,
                              std::exception_ptr error) noexcept {
-        bool transitioned = false;
-        {
-            std::lock_guard req_lock(req->mutex);
-            if (!req->done) {
-                req->error   = std::move(error);
-                req->done    = true;
-                transitioned = true;
-            }
-        }
+        const bool transitioned = mark_error(req, std::move(error));
         req->cv.notify_all();
         return transitioned;
     }
 
-    std::uint64_t fail_all_pending(std::exception_ptr error) noexcept {
+    std::uint64_t fail_all_pending(std::exception_ptr error,
+                                   std::vector<std::shared_ptr<PendingRequest>>* deferred_notify =
+                                       nullptr) noexcept {
         std::deque<std::shared_ptr<PendingRequest>> remaining;
         std::deque<std::unique_ptr<MeasurementRequest>> remaining_meas;
         {
@@ -337,7 +340,14 @@ private:
         }
         std::uint64_t newly_failed = 0;
         for (const auto& req : remaining) {
-            if (complete_with_error(req, error)) { ++newly_failed; }
+            if (deferred_notify) {
+                if (mark_error(req, error)) {
+                    ++newly_failed;
+                    deferred_notify->push_back(req);
+                }
+            } else if (complete_with_error(req, error)) {
+                ++newly_failed;
+            }
         }
         for (auto& m : remaining_meas) {
             try {
@@ -560,16 +570,22 @@ private:
                     failed_          = true;
                     active_requests_ = 0;
                 }
+                std::vector<std::shared_ptr<PendingRequest>> to_notify;
+                to_notify.reserve(batch.size());
                 std::uint64_t failed_requests = 0;
                 for (const auto& item : batch) {
-                    if (complete_with_error(item.request, exec_error)) { ++failed_requests; }
+                    if (mark_error(item.request, exec_error)) {
+                        ++failed_requests;
+                        to_notify.push_back(item.request);
+                    }
                 }
-                failed_requests += fail_all_pending(exec_error);
+                failed_requests += fail_all_pending(exec_error, &to_notify);
                 {
                     std::lock_guard lock(queue_mutex_);
                     stats_failed_ += failed_requests;
                 }
                 publish(/*force_physical_sample=*/true);
+                for (const auto& req : to_notify) { req->cv.notify_all(); }
                 if (on_fatal_error_) {
                     try {
                         on_fatal_error_(exec_error, error_text);
