@@ -52,17 +52,17 @@ std::size_t checked_add_size(std::size_t a, std::size_t b) {
 
 ops::AttentionHeadGeometry swa_geometry(const Config& c) noexcept {
     return ops::AttentionHeadGeometry{
-        static_cast<std::int32_t>(c.num_attention_heads),
-        static_cast<std::int32_t>(c.swa_num_key_value_heads),
-        static_cast<std::int32_t>(c.swa_head_dim),
+        .head_dim    = static_cast<std::int32_t>(c.swa_head_dim),
+        .query_heads = static_cast<std::int32_t>(c.num_attention_heads),
+        .kv_heads    = static_cast<std::int32_t>(c.swa_num_key_value_heads),
     };
 }
 
 ops::AttentionHeadGeometry full_geometry(const Config& c) noexcept {
     return ops::AttentionHeadGeometry{
-        static_cast<std::int32_t>(c.num_attention_heads),
-        static_cast<std::int32_t>(c.full_num_key_value_heads),
-        static_cast<std::int32_t>(c.full_head_dim),
+        .head_dim    = static_cast<std::int32_t>(c.full_head_dim),
+        .query_heads = static_cast<std::int32_t>(c.num_attention_heads),
+        .kv_heads    = static_cast<std::int32_t>(c.full_num_key_value_heads),
     };
 }
 
