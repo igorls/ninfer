@@ -13,7 +13,11 @@ struct Simd : common::cpu::avx2::F32 {
 };
 } // namespace
 
+template <Geometry geometry>
 void run_avx2(void* argument, const CpuWorkerContext& worker) noexcept {
-    compute<Simd>(argument, worker);
+    compute<geometry, Simd>(argument, worker);
 }
+
+template void run_avx2<h2560_i640_e512_k10>(void*, const CpuWorkerContext&) noexcept;
+template void run_avx2<h2048_i512_e256_k8>(void*, const CpuWorkerContext&) noexcept;
 } // namespace ninfer::ops::detail::moe_cpu::nvfp4

@@ -20,6 +20,12 @@ ninfer_add_op_test(ninfer_moe_cpu_nvfp4_test
 set_tests_properties(ninfer_moe_cpu_nvfp4_test PROPERTIES
   ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" RESOURCE_LOCK cpu_team)
 
+ninfer_add_op_test(ninfer_moe_cpu_nvfp4_h2048_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/cpu/test_nvfp4_h2048.cpp"
+  LIBRARIES ninfer_moe_cpu ninfer_cpu_executor)
+set_tests_properties(ninfer_moe_cpu_nvfp4_h2048_test PROPERTIES
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" RESOURCE_LOCK cpu_team)
+
 # Qualify every compiled arithmetic route through the public CPU entry. Restricted
 # dispatch belongs only to these test archives, never to the production interface.
 get_target_property(moe_cpu_sources ninfer_moe_cpu SOURCES)
@@ -40,6 +46,11 @@ foreach(isa IN ITEMS avx2 fma)
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/cpu/test_nvfp4.cpp"
     LIBRARIES ninfer_moe_cpu_${isa}_qualification ninfer_cpu_executor)
   set_tests_properties(ninfer_moe_cpu_nvfp4_${isa}_test PROPERTIES
+    ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" RESOURCE_LOCK cpu_team)
+  ninfer_add_op_test(ninfer_moe_cpu_nvfp4_h2048_${isa}_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/cpu/test_nvfp4_h2048.cpp"
+    LIBRARIES ninfer_moe_cpu_${isa}_qualification ninfer_cpu_executor)
+  set_tests_properties(ninfer_moe_cpu_nvfp4_h2048_${isa}_test PROPERTIES
     ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" RESOURCE_LOCK cpu_team)
 endforeach()
 
