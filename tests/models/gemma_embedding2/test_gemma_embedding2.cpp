@@ -669,6 +669,69 @@ void test_embedding_core_coalescing_splitting_and_cancel() {
 
     core.request_stop();
     require(!core.is_available(), "unavailable after request_stop");
+
+    // 8. Fatal batch failure counts each unique failed request (including coalesced + queued).
+    {
+        auto fail_prog     = std::make_unique<MockProgram>();
+        auto* fail_mock    = fail_prog.get();
+        runtime::EmbeddingInstance<MockTypes> fail_instance(
+            def, ge2::Frontend(tok, cfg, /*max_context=*/64), std::move(fail_prog), rank_desc, {});
+        runtime::EmbeddingCore<runtime::EmbeddingInstance<MockTypes>> fail_core(fail_instance,
+                                                                                opts);
+
+        std::mutex fmu;
+        std::condition_variable fcv;
+        bool in_first  = false;
+        bool go_first  = false;
+        std::atomic<int> call_idx{0};
+        fail_mock->on_batch_start = [&](std::span<const ge2::EmbeddingBatchSequence>) {
+            const int n = call_idx.fetch_add(1);
+            if (n == 0) {
+                std::unique_lock lk(fmu);
+                in_first = true;
+                fcv.notify_all();
+                fcv.wait(lk, [&] { return go_first; });
+            } else {
+                throw std::runtime_error("injected fatal gpu error");
+            }
+        };
+
+        std::thread ok_caller([&] {
+            (void)fail_core.embed(EmbeddingRequest{.inputs = {std::vector<TokenId>{5, 6}}});
+        });
+        {
+            std::unique_lock lk(fmu);
+            fcv.wait(lk, [&] { return in_first; });
+        }
+
+        std::atomic<int> caught{0};
+        std::thread c1([&] {
+            try {
+                (void)fail_core.embed(EmbeddingRequest{
+                    .inputs = {std::vector<TokenId>{5, 6}, std::vector<TokenId>{7, 8}}});
+            } catch (const std::runtime_error&) { ++caught; }
+        });
+        std::thread c2([&] {
+            try {
+                (void)fail_core.embed(EmbeddingRequest{.inputs = {std::vector<TokenId>{9, 10}}});
+            } catch (const std::runtime_error&) { ++caught; }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        {
+            std::lock_guard lk(fmu);
+            go_first = true;
+        }
+        fcv.notify_all();
+        ok_caller.join();
+        c1.join();
+        c2.join();
+
+        require(caught.load() == 2, "both coalesced callers received fatal exception");
+        const auto fail_snap = fail_core.snapshot();
+        require(fail_snap.status == EngineStatus::Failed, "failed status published");
+        require(fail_snap.runtime.requests.failed == 2,
+                "stats_failed counts unique failed requests (2)");
+    }
 }
 
 #if !defined(NINFER_GEMMA_EMBEDDING2_HOST_ONLY)
@@ -754,6 +817,31 @@ int run_gpu_test() {
     require(snap.ranks.size() == 1 && snap.ranks[0].memory.allocations.device_weights_bytes > 0 &&
                 snap.ranks[0].memory.allocations.workspace_device_bytes > 0,
             "snapshot reports GPU VRAM allocations");
+
+    // Eager execution path (use_cuda_graph = false): exercises preallocated eager layout & parity.
+    {
+        EngineOptions eager_opts{};
+        eager_opts.artifact_path              = env_path;
+        eager_opts.purpose                    = EnginePurpose::Embedding;
+        eager_opts.max_context                = 8192;
+        eager_opts.embedding.max_batch_tokens = 8192;
+        eager_opts.embedding.max_batch_seqs   = 256;
+        eager_opts.use_cuda_graph             = false;
+
+        Engine eager_engine(std::move(eager_opts));
+        EmbeddingRequest eager_req{};
+        for (const auto& t : texts) { eager_req.inputs.push_back(t); }
+        const auto eager_res = eager_engine.embed(std::move(eager_req));
+        require(eager_res.dimensions == 768 && eager_res.embeddings.size() == texts.size() * 768U,
+                "eager batch-3 output shape");
+        for (std::size_t i = 0; i < texts.size(); ++i) {
+            const std::span<const float> row(eager_res.embeddings.data() + i * 768U, 768U);
+            require(std::fabs(l2_norm(row) - 1.0F) < 1e-4F, "eager unit L2 norm");
+            const float cos = cosine_similarity(singles[i], row);
+            require(cos >= 0.9999F,
+                    "eager matches graph batch-1 (cos=" + std::to_string(cos) + ")");
+        }
+    }
 
     std::cout << "[PASS] GemmaEmbedding2 GPU parity test passed\n";
     return 0;

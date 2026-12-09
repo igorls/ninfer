@@ -312,19 +312,22 @@ private:
         }
     }
 
-    void complete_with_error(const std::shared_ptr<PendingRequest>& req,
+    bool complete_with_error(const std::shared_ptr<PendingRequest>& req,
                              std::exception_ptr error) noexcept {
+        bool transitioned = false;
         {
             std::lock_guard req_lock(req->mutex);
             if (!req->done) {
-                req->error = std::move(error);
-                req->done  = true;
+                req->error   = std::move(error);
+                req->done    = true;
+                transitioned = true;
             }
         }
         req->cv.notify_all();
+        return transitioned;
     }
 
-    void fail_all_pending(std::exception_ptr error) noexcept {
+    std::uint64_t fail_all_pending(std::exception_ptr error) noexcept {
         std::deque<std::shared_ptr<PendingRequest>> remaining;
         std::deque<std::unique_ptr<MeasurementRequest>> remaining_meas;
         {
@@ -332,14 +335,16 @@ private:
             remaining.swap(queue_);
             remaining_meas.swap(measurement_queue_);
         }
+        std::uint64_t newly_failed = 0;
         for (const auto& req : remaining) {
-            complete_with_error(req, error);
+            if (complete_with_error(req, error)) { ++newly_failed; }
         }
         for (auto& m : remaining_meas) {
             try {
                 m->completion.set_exception(error);
             } catch (...) {}
         }
+        return newly_failed;
     }
 
     void publish(bool force_physical_sample = false) {
@@ -554,12 +559,16 @@ private:
                     std::lock_guard lock(queue_mutex_);
                     failed_          = true;
                     active_requests_ = 0;
-                    ++stats_failed_;
                 }
+                std::uint64_t failed_requests = 0;
                 for (const auto& item : batch) {
-                    complete_with_error(item.request, exec_error);
+                    if (complete_with_error(item.request, exec_error)) { ++failed_requests; }
                 }
-                fail_all_pending(exec_error);
+                failed_requests += fail_all_pending(exec_error);
+                {
+                    std::lock_guard lock(queue_mutex_);
+                    stats_failed_ += failed_requests;
+                }
                 publish(/*force_physical_sample=*/true);
                 if (on_fatal_error_) {
                     try {

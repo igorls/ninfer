@@ -673,8 +673,8 @@ BatchExecutionStats Program::execute_batch(std::span<const EmbeddingBatchSequenc
         const std::optional<std::size_t> bucket_idx =
             options_.use_cuda_graph ? select_graph_bucket(bucket_caps_, t_real) : std::nullopt;
 
-        const Tensor* out_fp32_ptr = nullptr;
-        const Tensor* proj_buf_ptr = nullptr;
+        const void* out_fp32_data = nullptr;
+        const void* proj_buf_data = nullptr;
         BatchExecutionStats stats{};
         stats.seqs   = static_cast<std::uint32_t>(s_real);
         stats.tokens = static_cast<std::uint32_t>(t_real);
@@ -682,8 +682,8 @@ BatchExecutionStats Program::execute_batch(std::span<const EmbeddingBatchSequenc
         if (bucket_idx && s_real <= buckets_[*bucket_idx].s_cap) {
             auto& bucket = buckets_[*bucket_idx];
             bucket.executable.launch(exec.stream());
-            out_fp32_ptr        = &bucket.views.out_fp32;
-            proj_buf_ptr        = &bucket.views.proj_buf;
+            out_fp32_data         = bucket.views.out_fp32.data;
+            proj_buf_data         = bucket.views.proj_buf.data;
             stats.used_cuda_graph = true;
             stats.bucket_cap      = bucket.t_cap;
             ++graph_launches_;
@@ -695,8 +695,8 @@ BatchExecutionStats Program::execute_batch(std::span<const EmbeddingBatchSequenc
                 d_ids_base_.slice(0, 0, t_real), d_positions_base_.slice(0, 0, t_real),
                 d_cu_seqlens_base_.slice(0, 0, s_real + 1), d_num_seqs_base_, d_total_tokens_base_);
             run_forward(eager_views, t_real, s_real, exec);
-            out_fp32_ptr        = &eager_views.out_fp32;
-            proj_buf_ptr        = &eager_views.proj_buf;
+            out_fp32_data         = eager_views.out_fp32.data;
+            proj_buf_data         = eager_views.proj_buf.data;
             stats.used_cuda_graph = false;
             stats.bucket_cap      = t_real;
             ++eager_launches_;
@@ -706,8 +706,7 @@ BatchExecutionStats Program::execute_batch(std::span<const EmbeddingBatchSequenc
             const std::size_t out_bytes =
                 static_cast<std::size_t>(s_real) * native_dim * sizeof(float);
             copy_bytes_async(pinned_out_fp32_.span().subspan(0, out_bytes),
-                             ConstMemorySpan(out_fp32_ptr->data, out_bytes, device_->device()),
-                             exec);
+                             ConstMemorySpan(out_fp32_data, out_bytes, device_->device()), exec);
             device_->synchronize();
             unpack_outputs(sequences, true, static_cast<const float*>(pinned_out_fp32_.data()),
                            nullptr);
@@ -715,8 +714,7 @@ BatchExecutionStats Program::execute_batch(std::span<const EmbeddingBatchSequenc
             const std::size_t out_bytes =
                 static_cast<std::size_t>(s_real) * native_dim * sizeof(std::uint16_t);
             copy_bytes_async(pinned_out_bf16_.span().subspan(0, out_bytes),
-                             ConstMemorySpan(proj_buf_ptr->data, out_bytes, device_->device()),
-                             exec);
+                             ConstMemorySpan(proj_buf_data, out_bytes, device_->device()), exec);
             device_->synchronize();
             unpack_outputs(sequences, false, nullptr,
                            static_cast<const std::uint16_t*>(pinned_out_bf16_.data()));
