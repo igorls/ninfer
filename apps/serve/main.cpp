@@ -1,6 +1,7 @@
 #include "product/logging/logging.h"
 #include "product/logging/configuration.h"
 #include "product/logging/startup_log.h"
+#include "serve/embedding_service.h"
 #include "serve/generation_service.h"
 #include "serve/http_server.h"
 #include "product/config/options.h"
@@ -56,6 +57,10 @@ int main(int argc, char** argv) {
     bool serving = false;
 
     try {
+        const ninfer::EnginePurpose detected_purpose =
+            ninfer::serve::detect_artifact_purpose(options.launch.engine.artifact_path);
+        options.launch.engine.purpose = detected_purpose;
+
         ninfer::product::log_configuration(*logger, ninfer::product::configuration_view(options));
         ninfer::serve::HttpServer server(options, logger);
         if (!server.bind()) {
@@ -65,27 +70,52 @@ int main(int argc, char** argv) {
 
         // One ready service from the startup options. The startup load runs it here; with
         // --idle-unload the first request after an unload runs it again on a request thread.
-        server.attach([&options, &startup_log, &operational_log](ninfer::serve::LoadCause) {
-            auto service = std::make_unique<ninfer::serve::GenerationService>(
-                options, startup_log.observer());
-            startup_log.engine_ready(service->startup_report().load);
-            operational_log.engine_capacity(*service);
+        if (detected_purpose == ninfer::EnginePurpose::Embedding) {
+            server.attach_embedding(
+                [&options, &startup_log, &operational_log](ninfer::serve::LoadCause) {
+                    auto service = std::make_unique<ninfer::serve::EmbeddingService>(
+                        options, startup_log.observer());
+                    startup_log.engine_ready(service->startup_report().load);
+                    operational_log.embedding_capacity(*service);
 
-            using Clock                            = std::chrono::steady_clock;
-            const Clock::time_point warmup_started = Clock::now();
-            operational_log.warmup_started();
-            try {
-                service->warmup();
-            } catch (const std::exception& exception) {
-                const double seconds =
-                    std::chrono::duration<double>(Clock::now() - warmup_started).count();
-                operational_log.warmup_failure(seconds, exception.what());
-                throw;
-            }
-            operational_log.warmup_complete(
-                std::chrono::duration<double>(Clock::now() - warmup_started).count());
-            return service;
-        });
+                    using Clock                            = std::chrono::steady_clock;
+                    const Clock::time_point warmup_started = Clock::now();
+                    operational_log.warmup_started();
+                    try {
+                        service->warmup();
+                    } catch (const std::exception& exception) {
+                        const double seconds =
+                            std::chrono::duration<double>(Clock::now() - warmup_started).count();
+                        operational_log.warmup_failure(seconds, exception.what());
+                        throw;
+                    }
+                    operational_log.warmup_complete(
+                        std::chrono::duration<double>(Clock::now() - warmup_started).count());
+                    return service;
+                });
+        } else {
+            server.attach([&options, &startup_log, &operational_log](ninfer::serve::LoadCause) {
+                auto service = std::make_unique<ninfer::serve::GenerationService>(
+                    options, startup_log.observer());
+                startup_log.engine_ready(service->startup_report().load);
+                operational_log.engine_capacity(*service);
+
+                using Clock                            = std::chrono::steady_clock;
+                const Clock::time_point warmup_started = Clock::now();
+                operational_log.warmup_started();
+                try {
+                    service->warmup();
+                } catch (const std::exception& exception) {
+                    const double seconds =
+                        std::chrono::duration<double>(Clock::now() - warmup_started).count();
+                    operational_log.warmup_failure(seconds, exception.what());
+                    throw;
+                }
+                operational_log.warmup_complete(
+                    std::chrono::duration<double>(Clock::now() - warmup_started).count());
+                return service;
+            });
+        }
 
         std::signal(SIGINT, handle_signal);
         std::signal(SIGTERM, handle_signal);

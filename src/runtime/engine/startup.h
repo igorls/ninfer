@@ -1,7 +1,9 @@
 #pragma once
 
 #include "runtime/engine/instance.h"
+#include "runtime/engine/embedding_core.h"
 #include "runtime/engine/context_cache/context_cost.h"
+#include "models/gemma_embedding2/runtime_types.h"
 #if NINFER_ENABLE_QWEN3_5
 #    include "models/qwen3_5/runtime_types.h"
 #endif
@@ -26,7 +28,8 @@ using ActiveModel = std::variant<
 #if NINFER_ENABLE_INKLING2
     std::unique_ptr<InferenceInstance<models::inkling2::RuntimeTypes>>,
 #endif
-    std::unique_ptr<InferenceInstance<models::qwen4_exp::RuntimeTypes>>>;
+    std::unique_ptr<InferenceInstance<models::qwen4_exp::RuntimeTypes>>,
+    std::unique_ptr<EmbeddingInstance<models::gemma_embedding2::RuntimeTypes>>>;
 
 struct ConstructedModel {
     ActiveModel instance;

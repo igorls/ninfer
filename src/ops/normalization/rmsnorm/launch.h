@@ -8,6 +8,7 @@ enum class Instance {
     D128Block256,
     D128Block512,
     D256,
+    D512Warp,
     D2048,
     D5120,
     D10240,

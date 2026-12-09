@@ -105,6 +105,8 @@ docker run --rm \
 | `POST /v1/score` | closed-set scoring of isolated questions against one shared prefix |
 | `POST /v1/hidden_states` | per-token hidden states of a prompt at up to 8 layers, from one prefill pass |
 | `POST /v1/rerank` | Jina-shaped document reranking scored by an in-process System One Choice |
+| `POST /v1/embeddings` | OpenAI-compatible dense text embeddings (`float` / `base64`, Matryoshka `dimensions`, strict overflow) |
+| `POST /api/embed` | Ollama-compatible dense text embeddings (`truncate` default `true`, Matryoshka `dimensions`) |
 | `POST /v1/responses` | OpenAI Responses Core generation, state, typed Items, and SSE |
 | `POST /v1/responses/input_tokens` | Responses prompt-token count without generation |
 | `GET /v1/responses/{id}` | retrieve a locally stored terminal Response |
@@ -2321,3 +2323,38 @@ Request JSONL schema is 31. Benchmark readers must use the matching source schem
 and correlate terminal records by response/request identity. Shared Context pool
 occupancy and request versus retained ownership are reported from actual backing;
 estimated token capacity is diagnostic and is not a fixed scheduling quota.
+
+## Embeddings
+
+When `ninfer-serve` loads an encoder-only embedding v3 artifact (such as `GemmaEmbedding2`), the
+Engine runs in `EnginePurpose::Embedding` mode with dynamic ragged micro-batching and bucketed
+CUDA Graph replay (`32..8192` tokens by default; oversized single sequences up to `max_context`
+fall back to eager execution, and oversized multi-document batches split transparently across the
+batch token cap). Generation endpoints (`POST /v1/chat/completions`, `/v1/responses`,
+`/v1/messages`, `/v1/score`, `/v1/rerank`, `/v1/systemone`, `/v1/hidden_states`) return HTTP 400
+on an embedding server, and embedding endpoints return HTTP 400 on a generation server.
+
+```bash
+./build/rtx5090-release/apps/ninfer-serve models/embeddinggemma_2_bf16.ninfer \
+  --host 127.0.0.1 \
+  --port 8081 \
+  --max-batch-tokens 8192
+```
+
+- `--max-batch-tokens N` sets the maximum ragged token capacity packed per GPU forward step
+  (default `8192`).
+- `POST /v1/embeddings` follows the OpenAI embeddings contract:
+  - `input`: single string, array of strings, single array of token IDs, or array of token-ID
+    arrays (pre-tokenized inputs are forwarded verbatim).
+  - `encoding_format`: `"float"` (default) or `"base64"` (IEEE-754 little-endian `float32`).
+  - `dimensions`: optional Matryoshka truncation (`1..output_dim`, re-applying L2 normalization).
+  - Strict context validation: any sequence exceeding `max_model_len` returns HTTP 400.
+- `POST /api/embed` follows the Ollama embeddings contract:
+  - `input`: single string or array of strings.
+  - `truncate`: defaults to `true` (truncates inputs to `max_model_len`, preserving framing tokens);
+    `truncate: false` returns HTTP 400 on overflow.
+  - `dimensions`: optional Matryoshka truncation (`1..output_dim`, re-normalized).
+  - Returns `embeddings`, `prompt_eval_count`, `total_duration`, and `load_duration`.
+
+`ninfer-supervisor` also supports running embedding servers alongside a primary generation engine
+via the `sidecars[]` configuration list.

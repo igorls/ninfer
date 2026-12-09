@@ -43,6 +43,77 @@ inline std::string engine_connect_host(const EngineSpec& spec) {
     return spec.engine_host;
 }
 
+// A co-resident auxiliary service (e.g. a dedicated embedding server on :8011 alongside the main
+// LLM on :8010) managed by the same supervisor with its own EngineChild lifecycle and health loop.
+struct SidecarSpec {
+    std::string id;
+    std::string name;
+    std::string executable;
+    std::vector<std::string> args;
+    std::string workdir;
+    std::string engine_host = "127.0.0.1";
+    int engine_port         = 8011;
+    std::string api_key_file;
+    bool enabled            = true;
+    bool auto_start         = true;
+};
+
+inline std::string sidecar_connect_host(const SidecarSpec& spec) {
+    if (spec.engine_host == "0.0.0.0") { return "127.0.0.1"; }
+    if (spec.engine_host == "::") { return "::1"; }
+    return spec.engine_host;
+}
+
+inline bool valid_sidecar_id(std::string_view id) {
+    if (id.empty() || id.size() > 64) { return false; }
+    const unsigned char first = static_cast<unsigned char>(id.front());
+    const bool first_ok =
+        (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') ||
+        (first >= '0' && first <= '9');
+    if (!first_ok) { return false; }
+    if (id.find("..") != std::string_view::npos) { return false; }
+    for (const unsigned char c : id) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+inline void validate_sidecars(const std::vector<SidecarSpec>& sidecars, int supervisor_port,
+                              int engine_port, const std::vector<FrontendSpec>& frontends,
+                              bool monitor_only) {
+    std::set<std::string> seen_ids;
+    std::set<int> used_ports;
+    used_ports.insert(supervisor_port);
+    used_ports.insert(engine_port);
+    for (const auto& fe : frontends) { used_ports.insert(fe.port); }
+    for (const auto& sc : sidecars) {
+        if (!valid_sidecar_id(sc.id)) {
+            throw std::invalid_argument("sidecar id '" + sc.id +
+                                        "' must be 1..64 characters of [A-Za-z0-9._-]");
+        }
+        if (!seen_ids.insert(sc.id).second) {
+            throw std::invalid_argument("duplicate sidecar id '" + sc.id + "'");
+        }
+        if (sc.engine_port < 1 || sc.engine_port > 65535) {
+            throw std::invalid_argument("sidecar '" + sc.id +
+                                        "' engine_port must be between 1 and 65535");
+        }
+        if (sc.enabled) {
+            if (!used_ports.insert(sc.engine_port).second) {
+                throw std::invalid_argument("sidecar '" + sc.id + "' port " +
+                                            std::to_string(sc.engine_port) +
+                                            " conflicts with another configured port");
+            }
+            if (!monitor_only && sc.executable.empty()) {
+                throw std::invalid_argument("sidecar '" + sc.id +
+                                            "' executable is required when enabled");
+            }
+        }
+    }
+}
+
 // One servable model. `args` is everything the engine needs BESIDES the artifact
 // path, because switching models is not a path swap: the 27B wants
 // --kv-dtype int8 --spec mtp --draft-tokens 4, Flash-Next wants
@@ -470,7 +541,26 @@ struct SupervisorConfig {
     std::string default_overlay;                // spec string ("" = Stock)
     // Optional automatic VRAM-pressure PLE eviction policy.
     VramAutoPlePolicy vram_policy;
+    // Optional co-resident sidecar processes (e.g. embedding server). Omitted from JSON when empty.
+    std::vector<SidecarSpec> sidecars;
 };
+
+inline SupervisorConfig make_sidecar_supervisor_config(const SupervisorConfig& parent,
+                                                       const SidecarSpec& spec) {
+    SupervisorConfig child_cfg;
+    child_cfg.engine.executable   = spec.executable;
+    child_cfg.engine.args         = spec.args;
+    child_cfg.engine.workdir      = spec.workdir;
+    child_cfg.engine.engine_host  = spec.engine_host;
+    child_cfg.engine.engine_port  = spec.engine_port;
+    child_cfg.engine.api_key_file = spec.api_key_file;
+    child_cfg.engine.device       = parent.engine.device;
+    child_cfg.engine.unmanaged    = parent.monitor_only || !spec.enabled;
+    child_cfg.monitor_only        = parent.monitor_only;
+    child_cfg.logs_dir            = parent.logs_dir;
+    child_cfg.restart             = parent.restart;
+    return child_cfg;
+}
 
 // Synchronizes `--overlay` and `--default-overlay` flags in engine launch args so restarts
 // restore the exact overlays and default selected in the dashboard.
@@ -566,6 +656,23 @@ inline nlohmann::json config_to_json(const SupervisorConfig& cfg) {
                               {"release_debounce_s", cfg.vram_policy.release_debounce_s},
                               {"reclaim_cooldown_s", cfg.vram_policy.reclaim_cooldown_s},
                               {"reclaim_margin_gib", cfg.vram_policy.reclaim_margin_gib}};
+    }
+    // Omitted when empty so existing single-engine configs are never rewritten with empty keys.
+    if (!cfg.sidecars.empty()) {
+        nlohmann::json sidecars = nlohmann::json::array();
+        for (const auto& sc : cfg.sidecars) {
+            sidecars.push_back({{"id", sc.id},
+                                {"name", sc.name},
+                                {"executable", sc.executable},
+                                {"args", sc.args},
+                                {"workdir", sc.workdir},
+                                {"engine_host", sc.engine_host},
+                                {"engine_port", sc.engine_port},
+                                {"api_key_file", sc.api_key_file},
+                                {"enabled", sc.enabled},
+                                {"auto_start", sc.auto_start}});
+        }
+        out["sidecars"] = std::move(sidecars);
     }
     return out;
 }
@@ -730,6 +837,35 @@ inline SupervisorConfig load_config_json(const std::string& json_text,
             std::max(0.0, vp.value("reclaim_margin_gib", 2.0));
     }
     if (body.contains("frontends")) { cfg.frontends = parse_frontends(body.at("frontends")); }
+    if (body.contains("sidecars")) {
+        if (!body.at("sidecars").is_array()) {
+            throw std::invalid_argument("sidecars must be an array");
+        }
+        for (const auto& item : body.at("sidecars")) {
+            if (!item.is_object()) {
+                throw std::invalid_argument("each sidecar entry must be a JSON object");
+            }
+            SidecarSpec sc;
+            sc.id           = item.value("id", "");
+            sc.name         = item.value("name", "");
+            sc.executable   = item.value("executable", "");
+            sc.workdir      = item.value("workdir", "");
+            sc.engine_host  = item.value("engine_host", "127.0.0.1");
+            sc.engine_port  = item.value("engine_port", 8011);
+            sc.api_key_file = item.value("api_key_file", "");
+            sc.enabled      = item.value("enabled", true);
+            sc.auto_start   = item.value("auto_start", true);
+            if (item.contains("args")) {
+                if (!item.at("args").is_array()) {
+                    throw std::invalid_argument("sidecar '" + sc.id + "' args must be an array");
+                }
+                for (const auto& a : item.at("args")) {
+                    if (a.is_string()) { sc.args.push_back(a.get<std::string>()); }
+                }
+            }
+            cfg.sidecars.push_back(std::move(sc));
+        }
+    }
     if (body.contains("supervisor") && body.at("supervisor").is_object()) {
         const auto& s = body.at("supervisor");
         cfg.host         = s.value("host", "127.0.0.1");
@@ -756,6 +892,8 @@ inline SupervisorConfig load_config_json(const std::string& json_text,
             "supervisor host must be loopback unless bind_any is true");
     }
     validate_frontends(cfg.frontends, cfg.port, cfg.engine.engine_port);
+    validate_sidecars(cfg.sidecars, cfg.port, cfg.engine.engine_port, cfg.frontends,
+                      cfg.monitor_only);
     return cfg;
 }
 

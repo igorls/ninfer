@@ -8,7 +8,7 @@ struct Directory;
 
 namespace ninfer::models {
 
-enum class Architecture { Qwen3_5, Qwen3_5Moe, Qwen4Exp, Inkling2 };
+enum class Architecture { Qwen3_5, Qwen3_5Moe, Qwen4Exp, Inkling2, GemmaEmbedding2 };
 
 [[nodiscard]] Architecture resolve_architecture(std::string_view architecture,
                                                 std::string_view model_type);

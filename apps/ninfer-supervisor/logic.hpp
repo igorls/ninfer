@@ -1181,6 +1181,9 @@ enum class TrayAction : std::uint8_t {
     OpenLogs,
     CopyUrl,
     OpenFrontend,
+    SidecarStart,
+    SidecarStop,
+    SidecarRestart,
 };
 
 struct TrayCommand {
@@ -1199,6 +1202,11 @@ inline constexpr unsigned kCmdEnd         = 300;
 inline constexpr std::size_t kMaxFrontends   = 16;
 inline constexpr unsigned kCmdFrontendBase   = 300;
 inline constexpr unsigned kCmdFrontendEnd    = kCmdFrontendBase + kMaxFrontends;
+inline constexpr std::size_t kMaxSidecars          = 8;
+inline constexpr unsigned kCmdSidecarStartBase     = 320;
+inline constexpr unsigned kCmdSidecarStopBase      = kCmdSidecarStartBase + kMaxSidecars;
+inline constexpr unsigned kCmdSidecarRestartBase   = kCmdSidecarStopBase + kMaxSidecars;
+inline constexpr unsigned kCmdSidecarEnd           = kCmdSidecarRestartBase + kMaxSidecars;
 
 inline constexpr unsigned kCmdOpenDashboard = kCmdFixedBase + 0;
 inline constexpr unsigned kCmdStart         = kCmdFixedBase + 1;
@@ -1215,6 +1223,8 @@ static_assert(kCmdReserveBase + kReserveChoicesGib.size() <= kCmdIdleBase,
 static_assert(kCmdIdleBase + kIdleChoicesMinutes.size() <= kCmdEnd,
               "idle ids must not leave the dispatch range");
 static_assert(kCmdEnd <= kCmdFrontendBase, "frontend ids must not overlap the idle range");
+static_assert(kCmdFrontendEnd <= kCmdSidecarStartBase,
+              "sidecar ids must not overlap the frontend range");
 
 inline unsigned tray_cmd_reserve(std::size_t index) {
     return kCmdReserveBase + static_cast<unsigned>(index);
@@ -1224,6 +1234,15 @@ inline unsigned tray_cmd_idle(std::size_t index) {
 }
 inline unsigned tray_cmd_frontend(std::size_t index) {
     return kCmdFrontendBase + static_cast<unsigned>(index);
+}
+inline unsigned tray_cmd_sidecar_start(std::size_t index) {
+    return kCmdSidecarStartBase + static_cast<unsigned>(index);
+}
+inline unsigned tray_cmd_sidecar_stop(std::size_t index) {
+    return kCmdSidecarStopBase + static_cast<unsigned>(index);
+}
+inline unsigned tray_cmd_sidecar_restart(std::size_t index) {
+    return kCmdSidecarRestartBase + static_cast<unsigned>(index);
 }
 
 inline TrayCommand decode_tray_command(unsigned cmd) {
@@ -1239,6 +1258,15 @@ inline TrayCommand decode_tray_command(unsigned cmd) {
     }
     if (cmd >= kCmdFrontendBase && cmd < kCmdFrontendEnd) {
         return {TrayAction::OpenFrontend, static_cast<int>(cmd - kCmdFrontendBase)};
+    }
+    if (cmd >= kCmdSidecarStartBase && cmd < kCmdSidecarStopBase) {
+        return {TrayAction::SidecarStart, static_cast<int>(cmd - kCmdSidecarStartBase)};
+    }
+    if (cmd >= kCmdSidecarStopBase && cmd < kCmdSidecarRestartBase) {
+        return {TrayAction::SidecarStop, static_cast<int>(cmd - kCmdSidecarStopBase)};
+    }
+    if (cmd >= kCmdSidecarRestartBase && cmd < kCmdSidecarEnd) {
+        return {TrayAction::SidecarRestart, static_cast<int>(cmd - kCmdSidecarRestartBase)};
     }
     switch (cmd) {
     case kCmdOpenDashboard: return {TrayAction::OpenDashboard, 0};

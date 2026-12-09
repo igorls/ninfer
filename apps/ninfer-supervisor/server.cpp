@@ -301,10 +301,12 @@ DashboardServer::ConfigResult DashboardServer::apply_config(const std::string& r
                                       next.bind_any != cfg_.bind_any;
     }
 
-    // A frontend on the new dashboard or engine port would leave a file the supervisor refuses
-    // to start with.
+    // A frontend or sidecar on the new dashboard or engine port would leave a file the supervisor
+    // refuses to start with.
     try {
         validate_frontends(next.frontends, next.port, next.engine.engine_port);
+        validate_sidecars(next.sidecars, next.port, next.engine.engine_port, next.frontends,
+                          next.monitor_only);
     } catch (const std::exception& ex) {
         errors.emplace_back(ex.what());
     }
@@ -356,6 +358,12 @@ DashboardServer::ConfigResult DashboardServer::apply_frontends(const std::string
     }
     SupervisorConfig next = cfg_;
     next.frontends        = request.frontends;
+    try {
+        validate_sidecars(next.sidecars, next.port, next.engine.engine_port, next.frontends,
+                          next.monitor_only);
+    } catch (const std::exception& ex) {
+        return {400, {{"error", "invalid frontends"}, {"details", {ex.what()}}}};
+    }
     try {
         save_config_json(cfg_.source_path, next, cfg_.source_stamp);
     } catch (const std::exception& ex) {
@@ -638,6 +646,7 @@ nlohmann::json DashboardServer::state_json() {
             {"throughput", collector_.throughput_series_json()},
             {"health", std::move(health)},
             {"frontends", frontends_ != nullptr ? frontends_->status_json() : nlohmann::json::array()},
+            {"sidecars", sidecars_ != nullptr ? sidecars_->status_json() : nlohmann::json::array()},
             {"log_tail", log}};
 }
 
@@ -1071,6 +1080,40 @@ void DashboardServer::run() {
     svr.Post("/api/restart", [this, control](const httplib::Request& req, httplib::Response& res) {
         control(req, res, [this] { child_.restart(); });
     });
+
+    svr.Post(R"(/api/sidecars/([^/]+)/(start|stop|restart))",
+             [this](const httplib::Request& req, httplib::Response& res) {
+                 if (!control_allowed(req.remote_addr)) {
+                     res.status = 403;
+                     res.set_content(nlohmann::json{{"error", "control is loopback-only"}}.dump(),
+                                     "application/json; charset=utf-8");
+                     return;
+                 }
+                 if (!supervisor_control_header_ok(
+                         req.get_header_value(std::string(kSupervisorControlHeader)))) {
+                     res.status = 403;
+                     res.set_content(
+                         nlohmann::json{{"error", "missing X-NInfer-Supervisor header"}}.dump(),
+                         "application/json; charset=utf-8");
+                     return;
+                 }
+                 if (sidecars_ == nullptr) {
+                     res.status = 404;
+                     res.set_content(nlohmann::json{{"error", "no sidecars configured"}}.dump(),
+                                     "application/json; charset=utf-8");
+                     return;
+                 }
+                 const std::string id     = req.matches.size() > 1 ? req.matches[1].str() : "";
+                 const std::string action = req.matches.size() > 2 ? req.matches[2].str() : "";
+                 const SidecarControlResult result = sidecars_->control(id, action);
+                 if (result.status != 200) {
+                     res.status = result.status;
+                     res.set_content(nlohmann::json{{"error", result.error}}.dump(),
+                                     "application/json; charset=utf-8");
+                     return;
+                 }
+                 res.set_content(state_json().dump(), "application/json; charset=utf-8");
+             });
 
     svr.Post("/api/desktop-reserve", [this](const httplib::Request& req, httplib::Response& res) {
         auto error = [&res](int status, const char* message) {

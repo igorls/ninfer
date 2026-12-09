@@ -14,6 +14,7 @@
 namespace ninfer::supervisor {
 
 class FrontendHost;
+class SidecarManager;
 
 // What the tray icon says at a glance. In monitor-only mode this still reflects
 // the OBSERVED health of the engine rather than a neutral "not my process":
@@ -50,6 +51,10 @@ public:
     void set_frontends(const FrontendHost* frontends) { frontends_ = frontends; }
     [[nodiscard]] const FrontendHost* frontends() const noexcept { return frontends_; }
     void open_frontend(int index) const;
+
+    void set_sidecars(SidecarManager* sidecars) noexcept { sidecars_ = sidecars; }
+    [[nodiscard]] SidecarManager* sidecars() const noexcept { return sidecars_; }
+    void control_sidecar(int index, std::string_view action);
 
     // Repaints the tray icon when the status changes. Called on a timer; cheap
     // because it reads EngineChild's in-memory status and never polls the
@@ -115,6 +120,7 @@ private:
     Collector& collector_;
     std::function<bool()> dashboard_listen_failed_;
     const FrontendHost* frontends_ = nullptr;
+    SidecarManager* sidecars_      = nullptr;
     std::string dashboard_url_;
     bool manages_engine_ = true;
     std::string prefs_path_;

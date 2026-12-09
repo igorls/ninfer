@@ -16,6 +16,7 @@ set(ninfer_op_tests
   causal_conv1d_silu
   layer_norm
   embedding
+  embedding_ops
   rope
   embedding_interpolate_add
   scalar

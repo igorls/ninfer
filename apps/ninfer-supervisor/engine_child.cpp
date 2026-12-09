@@ -49,13 +49,18 @@ void close_handle(void*& h) {
 
 } // namespace
 
-EngineChild::EngineChild(SupervisorConfig cfg) : cfg_(std::move(cfg)), gate_(cfg_.restart) {
+EngineChild::EngineChild(SupervisorConfig cfg, std::string log_filename, bool start_automatically)
+    : cfg_(std::move(cfg)), gate_(cfg_.restart) {
     if (cfg_.logs_dir.empty()) { cfg_.logs_dir = "ninfer-supervisor-logs"; }
     std::filesystem::create_directories(cfg_.logs_dir);
-    log_path_ = (std::filesystem::path(cfg_.logs_dir) / "engine.log").string();
+    if (log_filename.empty()) { log_filename = "engine.log"; }
+    log_path_ = (std::filesystem::path(cfg_.logs_dir) / log_filename).string();
     if (!manages_engine_process(cfg_)) {
         auto_restart_  = false;
         st_.last_event = "monitor-only: not managing engine process";
+    } else if (!start_automatically) {
+        auto_restart_  = false;
+        st_.last_event = "stopped (auto_start disabled)";
     }
 }
 

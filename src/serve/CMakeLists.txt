@@ -13,6 +13,9 @@ add_library(ninfer_serve STATIC
   anthropic_messages_http.cpp
   openai_responses_store.cpp
   translate.cpp
+  embedding_service.cpp
+  openai_embeddings.cpp
+  ollama_embed.cpp
   generation_service.cpp
   expert_route_recorder.cpp
   request_events.cpp

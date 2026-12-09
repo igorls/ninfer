@@ -1084,6 +1084,18 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
   .ov-default-row select{min-width:190px;max-width:100%}
   .ov-alias-line{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;color:var(--s-ink-2)}
   .ov-alias-line code{padding:2px 6px;border-radius:4px;background:var(--s-bg);border:1px solid var(--s-border);color:var(--s-ink)}
+  .display-sidecars[hidden]{display:none}
+  .sidecar-list{display:grid;gap:6px}
+  .sidecar-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:7px 10px;border:1px solid var(--s-line);border-radius:8px;background:var(--s-bg)}
+  .sidecar-info{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;min-width:0}
+  .sidecar-name{font:600 13.5px var(--s-font);color:var(--s-ink)}
+  .sidecar-addr{font:12px var(--f-mono);color:var(--s-gray)}
+  .sidecar-meta{font-size:12px;color:var(--s-gray);font-variant-numeric:tabular-nums}
+  .sidecar-pill{padding:1px 8px;border:1px solid var(--s-line-strong);border-radius:10px;font-size:11.5px;font-weight:600;color:var(--s-gray)}
+  .sidecar-pill.ok{border-color:var(--s-gen);color:var(--s-gen)}
+  .sidecar-pill.bad{border-color:var(--s-bad);color:var(--s-bad)}
+  .sidecar-pill.warn{border-color:var(--s-accent);color:var(--s-accent)}
+  .sidecar-actions{display:flex;align-items:center;gap:5px;flex-shrink:0}
 </style>
 </head>
 <body>
@@ -1236,6 +1248,15 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
         </table>
       </div>
       <p class="note">Times are averages; beneath each, 95% of requests took no longer than the figure. An app that averages a second or more in the queue is shaded and marked Long wait, and requests that expired before admission add a line of their own. Queue is time spent waiting for a free lane, measured separately from reading, the engine's work on the prompt. Reuse is the share of prompt tokens restored from cache instead of read again; a prompt read in full does not by itself show why reuse was unavailable. Unfinished requests were cut off by an engine restart; in progress means still awaiting an outcome.</p>
+    </section>
+
+    <section class="display display-sidecars" aria-labelledby="sidecars-title" id="sidecars-panel" hidden>
+      <header class="display-head">
+        <h2 id="sidecars-title">Sidecars</h2>
+        <span id="sidecars-sub" class="display-source">Co-resident services</span>
+        <span id="sidecars-count" class="display-range">—</span>
+      </header>
+      <div id="sidecar-list" class="sidecar-list"></div>
     </section>
 
     <section class="display display-alerts" aria-labelledby="alerts-title">
@@ -4880,6 +4901,81 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     } finally { reserveBusy = false; renderMemoryControls(lastState || {}); }
   }
 
+  async function sidecarAction(id, action) {
+    try {
+      const res = await fetch('/api/sidecars/' + encodeURIComponent(id) + '/' + action, {
+        method: 'POST',
+        headers: {'X-NInfer-Supervisor': '1'},
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify('Sidecar ' + id + ' ' + action + ' failed: ' + (body.error || ('HTTP ' + res.status)), true);
+        return;
+      }
+      if (body && typeof body === 'object' && body.engine) render(body);
+    } catch (err) {
+      notify('Sidecar ' + id + ' ' + action + ' failed: ' + err.message, true);
+    }
+  }
+
+  function renderSidecars(list, monitorOnly) {
+    const panel = $('sidecars-panel');
+    if (!panel) return;
+    const rows = Array.isArray(list) ? list : [];
+    panel.hidden = rows.length === 0;
+    if (rows.length === 0) return;
+    const healthyCount = rows.filter(sc => sc.enabled && sc.state === 'Running' && sc.ready && sc.health === 'ok').length;
+    $('sidecars-sub').textContent = healthyCount + ' of ' + rows.length + ' ready';
+    $('sidecars-count').textContent = rows.length + (rows.length === 1 ? ' service' : ' services');
+    const host = $('sidecar-list');
+    const nodes = rows.map(sc => {
+      const row = document.createElement('div');
+      row.className = 'sidecar-row';
+      const info = document.createElement('div');
+      info.className = 'sidecar-info';
+      const name = document.createElement('span');
+      name.className = 'sidecar-name';
+      name.textContent = sc.name || sc.id;
+      const pill = document.createElement('span');
+      const isOk = sc.enabled && sc.state === 'Running' && sc.ready && sc.health === 'ok';
+      const isBad = sc.state === 'Halted' || sc.health === 'unhealthy';
+      const isBusy = sc.state === 'Starting' || sc.state === 'BackingOff' || (sc.state === 'Running' && !isOk);
+      pill.className = 'sidecar-pill' + (isOk ? ' ok' : isBad ? ' bad' : isBusy ? ' warn' : '');
+      pill.textContent = !sc.enabled ? 'Disabled' : isOk ? 'Ready' : sc.state || 'Stopped';
+      const addr = document.createElement('span');
+      addr.className = 'sidecar-addr';
+      addr.textContent = (sc.host || '127.0.0.1') + ':' + sc.port;
+      const meta = document.createElement('span');
+      meta.className = 'sidecar-meta';
+      const parts = [];
+      if (sc.pid) parts.push('PID ' + sc.pid);
+      if (sc.uptime_s > 0) parts.push('Up ' + formatUptime(sc.uptime_s));
+      if (sc.last_error_line) parts.push(sc.last_error_line);
+      meta.textContent = parts.join(' · ');
+      info.append(name, pill, addr);
+      if (parts.length) info.append(meta);
+      row.append(info);
+      if (!monitorOnly && sc.enabled) {
+        const actions = document.createElement('div');
+        actions.className = 'sidecar-actions';
+        const alive = sc.state === 'Running' || sc.state === 'Starting';
+        const mkBtn = (label, act, cls) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'key key-tiny' + (cls ? ' ' + cls : '');
+          b.textContent = label;
+          b.addEventListener('click', () => sidecarAction(sc.id, act));
+          return b;
+        };
+        if (!alive) actions.append(mkBtn('Start', 'start', ''));
+        if (alive) actions.append(mkBtn('Restart', 'restart', ''), mkBtn('Stop', 'stop', 'key-stop'));
+        row.append(actions);
+      }
+      return row;
+    });
+    host.replaceChildren(...nodes);
+  }
+
   // ---------------------------------------------------------------------
   // State updates
   // ---------------------------------------------------------------------
@@ -4887,6 +4983,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     if (!s) return;
     lastState = s;
     renderFrontends(s.frontends || []);
+    renderSidecars(s.sidecars || [], !!s.monitor_only);
     if (activeView === 'settings') feRefreshStatus();
     renderMemoryControls(s);
 

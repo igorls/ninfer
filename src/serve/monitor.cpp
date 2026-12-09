@@ -24,23 +24,32 @@ void HttpServer::register_monitor_routes() {
     // Info and snapshot read the resident Engine, so they hold a status lease like the admin
     // routes; events only subscribes to observations and keeps working while unloaded.
     server_.Get("/monitor/info", [this](const httplib::Request&, httplib::Response& res) {
-        const auto model = residency_->peek();
-        if (!model) {
+        const auto gen_model = purpose_ == EnginePurpose::Embedding ? GenerationResidency::Lease{}
+                                                                    : residency_->peek();
+        const auto emb_model = purpose_ == EnginePurpose::Embedding ? embedding_residency_->peek()
+                                                                    : EmbeddingResidency::Lease{};
+        if (!gen_model && !emb_model) {
             write_model_not_resident(res);
             return;
         }
         auto out                = identity(observations_);
-        const auto& description = service_->description();
+        const auto& description = purpose_ == EnginePurpose::Embedding
+                                      ? embedding_service_->description()
+                                      : service_->description();
         auto options            = options_;
-        options.launch.engine   = service_->engine_options();
+        options.launch.engine   = purpose_ == EnginePurpose::Embedding
+                                      ? embedding_service_->engine_options()
+                                      : service_->engine_options();
         // configuration_view owns normalized presentation and credential redaction.
         for (const auto& item : product::configuration_view(options).items)
             out["configuration"][item.key] =
                 std::visit([](const auto& value) { return Json(value); }, item.value);
         out["model"] = {
             {"id", served_model_names_.id},
+            {"purpose", purpose_ == EnginePurpose::Embedding ? "embedding" : "generation"},
             {"architecture", description.architecture},
             {"name", description.model_name},
+            {"embedding_dim", description.embedding_dim},
             {"max_context", description.max_context},
             {"native_context", description.native_context},
             {"position_capacity", description.position_capacity},
@@ -66,19 +75,28 @@ void HttpServer::register_monitor_routes() {
         out["placements"] = Json::array();
         for (const auto& p : description.placements)
             out["placements"].push_back({{"id", p.id}, {"attention_ranks", p.attention_ranks}});
-        out["resources"] = product::startup_resources_json(description, service_->startup_report(),
-                                                           service_->snapshot());
+        const auto& startup_rep = purpose_ == EnginePurpose::Embedding
+                                      ? embedding_service_->startup_report()
+                                      : service_->startup_report();
+        const auto snap = purpose_ == EnginePurpose::Embedding ? embedding_service_->snapshot()
+                                                               : service_->snapshot();
+        out["resources"] = product::startup_resources_json(description, startup_rep, snap);
         res.set_header("Cache-Control", "no-store");
         res.set_content(out.dump(), "application/json");
     });
     server_.Get("/monitor/snapshot", [this](const httplib::Request&, httplib::Response& res) {
-        const auto model = residency_->peek();
-        if (!model) {
+        const auto gen_model = purpose_ == EnginePurpose::Embedding ? GenerationResidency::Lease{}
+                                                                    : residency_->peek();
+        const auto emb_model = purpose_ == EnginePurpose::Embedding ? embedding_residency_->peek()
+                                                                    : EmbeddingResidency::Lease{};
+        if (!gen_model && !emb_model) {
             write_model_not_resident(res);
             return;
         }
-        const auto snapshot =
-            observations_.normalize(service_->snapshot({.include_requests = true}));
+        const auto snapshot = observations_.normalize(
+            purpose_ == EnginePurpose::Embedding
+                ? embedding_service_->snapshot({.include_requests = true})
+                : service_->snapshot({.include_requests = true}));
         const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now().time_since_epoch())
                              .count();

@@ -38,7 +38,59 @@ constexpr std::string_view kLetterDigit3Pattern =
 constexpr std::string_view kO200kSplitPattern =
     R"o200k([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)o200k";
 
-BpePipeline parse_pipeline(const Json& root, const Json& model) {
+constexpr std::string_view kMetaspaceUtf8 = "\xE2\x96\x81"; // U+2581 LOWER ONE EIGHTH BLOCK
+
+int parse_token_id(const Json& value, const char* field, std::string_view label);
+
+struct ParsedPipeline {
+    BpePipeline pipeline;
+    std::optional<std::string> unk_token;
+    std::vector<int> post_prefix_ids;
+    std::vector<int> post_suffix_ids;
+};
+
+void parse_template_post_processor(const Json& post, std::vector<int>& prefix_ids,
+                                   std::vector<int>& suffix_ids) {
+    const auto fail = [](const char* field) {
+        throw std::invalid_argument(std::string("tokenizer.json ") + field +
+                                    " is not supported by the tokenizer");
+    };
+    if (!post.contains("single") || !post["single"].is_array() ||
+        !post.contains("special_tokens") || !post["special_tokens"].is_object()) {
+        fail("post_processor");
+    }
+    const Json& special_tokens = post["special_tokens"];
+    bool seen_sequence         = false;
+    for (const Json& entry : post["single"]) {
+        if (!entry.is_object() || entry.size() != 1) { fail("post_processor.single"); }
+        if (entry.contains("Sequence")) {
+            if (seen_sequence || !entry["Sequence"].is_object() ||
+                entry["Sequence"].value("id", std::string{}) != "A") {
+                fail("post_processor.single.Sequence");
+            }
+            seen_sequence = true;
+            continue;
+        }
+        if (entry.contains("SpecialToken") && entry["SpecialToken"].is_object()) {
+            const std::string key = entry["SpecialToken"].value("id", std::string{});
+            if (key.empty() || !special_tokens.contains(key) ||
+                !special_tokens[key].is_object() || !special_tokens[key].contains("ids") ||
+                !special_tokens[key]["ids"].is_array() || special_tokens[key]["ids"].empty()) {
+                fail("post_processor.special_tokens");
+            }
+            auto& target = seen_sequence ? suffix_ids : prefix_ids;
+            for (const Json& id_val : special_tokens[key]["ids"]) {
+                target.push_back(parse_token_id(id_val, "post_processor.special_tokens.ids",
+                                                "tokenizer.json"));
+            }
+            continue;
+        }
+        fail("post_processor.single");
+    }
+    if (!seen_sequence) { fail("post_processor.single"); }
+}
+
+ParsedPipeline parse_pipeline(const Json& root, const Json& model) {
     const auto require = [](bool valid, const char* field) {
         if (!valid) {
             throw std::invalid_argument(std::string("tokenizer.json ") + field +
@@ -48,7 +100,72 @@ BpePipeline parse_pipeline(const Json& root, const Json& model) {
     const auto type = [](const Json& value, const char* name) {
         return value.is_object() && value.contains("type") && value["type"] == name;
     };
-    BpePipeline pipeline;
+    const auto is_replace_string = [&](const Json& value, std::string_view from,
+                                       std::string_view to) {
+        return type(value, "Replace") && value.contains("pattern") &&
+               value["pattern"].is_object() &&
+               value["pattern"].value("String", std::string{}) == from &&
+               value.value("content", std::string{}) == to;
+    };
+
+    ParsedPipeline parsed;
+    BpePipeline& pipeline = parsed.pipeline;
+
+    const bool is_gemma4_normalizer =
+        root.contains("normalizer") &&
+        is_replace_string(root["normalizer"], " ", kMetaspaceUtf8);
+
+    if (is_gemma4_normalizer) {
+        pipeline.replace_space_metaspace = true;
+        pipeline.alphabet                = BpeAlphabet::UnicodeByteFallback;
+
+        require(root.contains("pre_tokenizer"), "pre_tokenizer");
+        const auto& pre = root["pre_tokenizer"];
+        require(type(pre, "Split") && pre.contains("pattern") && pre["pattern"].is_object() &&
+                    pre["pattern"].value("String", std::string{}) == " " &&
+                    pre.value("behavior", std::string{}) == "MergedWithPrevious" &&
+                    pre.value("invert", Json(false)) == false,
+                "pre_tokenizer");
+        pipeline.split = BpeSplit::SplitSpaceMergedWithPrevious;
+
+        require(root.contains("decoder") && type(root["decoder"], "Sequence") &&
+                    root["decoder"].contains("decoders") &&
+                    root["decoder"]["decoders"].is_array() &&
+                    root["decoder"]["decoders"].size() == 3,
+                "decoder");
+        const auto& dec = root["decoder"]["decoders"];
+        require(is_replace_string(dec[0], kMetaspaceUtf8, " ") && type(dec[1], "ByteFallback") &&
+                    type(dec[2], "Fuse"),
+                "decoder");
+
+        if (root.contains("post_processor") && !root["post_processor"].is_null()) {
+            require(type(root["post_processor"], "TemplateProcessing"), "post_processor");
+            parse_template_post_processor(root["post_processor"], parsed.post_prefix_ids,
+                                          parsed.post_suffix_ids);
+        }
+
+        if (model.contains("dropout") && !model["dropout"].is_null()) {
+            require(model["dropout"].is_number() && model["dropout"] == 0, "model.dropout");
+        }
+        for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
+            require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
+        }
+        require(!model.contains("ignore_merges") || model["ignore_merges"].is_boolean(),
+                "model.ignore_merges");
+        pipeline.ignore_merges = model.value("ignore_merges", false);
+        require(!model.contains("byte_fallback") || model["byte_fallback"].is_boolean(),
+                "model.byte_fallback");
+        pipeline.byte_fallback = model.value("byte_fallback", false);
+        require(pipeline.byte_fallback, "model.byte_fallback");
+        require(!model.contains("fuse_unk") || model["fuse_unk"].is_boolean(), "model.fuse_unk");
+        pipeline.fuse_unk = model.value("fuse_unk", false);
+        if (model.contains("unk_token") && !model["unk_token"].is_null()) {
+            require(model["unk_token"].is_string(), "model.unk_token");
+            parsed.unk_token = model["unk_token"].get<std::string>();
+        }
+        return parsed;
+    }
+
     if (root.contains("normalizer") && !root["normalizer"].is_null()) {
         require(type(root["normalizer"], "NFC"), "normalizer");
         pipeline.normalize_nfc = true;
@@ -97,7 +214,7 @@ BpePipeline parse_pipeline(const Json& root, const Json& model) {
     pipeline.ignore_merges = model.value("ignore_merges", false);
     require(!model.contains("unk_token") || model["unk_token"].is_null(), "model.unk_token");
     require(model.value("byte_fallback", Json(false)) == false, "model.byte_fallback");
-    return pipeline;
+    return parsed;
 }
 
 struct VocabMetadata {
@@ -290,15 +407,19 @@ load_added_tokens(const Json& root, std::string_view label, std::vector<std::str
         validate_supported_added_token(token, label);
         const auto index = static_cast<std::size_t>(token.id);
         if (occupied_vocab_ids.contains(token.id)) {
-            throw std::invalid_argument("field added_tokens overlaps existing id in " +
+            if (index >= id_to_token.size() || id_to_token.at(index) != token.content) {
+                throw std::invalid_argument("field added_tokens overlaps existing id in " +
+                                            std::string(label));
+            }
+        } else if (occupied_vocab_tokens.contains(token.content)) {
+            throw std::invalid_argument("field added_tokens has duplicate content mapping in " +
                                         std::string(label));
         }
         if (!seen_added_ids.insert(token.id).second) {
             throw std::invalid_argument("field added_tokens has duplicate id in " +
                                         std::string(label));
         }
-        if (occupied_vocab_tokens.contains(token.content) ||
-            !seen_added_contents.emplace(token.content, token.id).second) {
+        if (!seen_added_contents.emplace(token.content, token.id).second) {
             throw std::invalid_argument("field added_tokens has duplicate content mapping in " +
                                         std::string(label));
         }
@@ -344,19 +465,22 @@ void merge_added_tokens_decoder(const Json& root, std::string_view label,
             }
             continue;
         }
-        if (occupied_vocab_ids.contains(id)) {
+        const auto index = static_cast<std::size_t>(id);
+        const bool same_vocab_entry =
+            occupied_vocab_ids.contains(id) && index < id_to_token.size() &&
+            id_to_token[index] == token.content;
+        if (occupied_vocab_ids.contains(id) && !same_vocab_entry) {
             throw std::invalid_argument("added_tokens_decoder overlaps vocabulary id " +
                                         std::to_string(id));
         }
         if (token_by_content.contains(token.content) ||
-            occupied_vocab_tokens.contains(token.content)) {
+            (!same_vocab_entry && occupied_vocab_tokens.contains(token.content))) {
             throw std::invalid_argument("conflicting added-token content mapping for " +
                                         token.content);
         }
 
-        const auto index = static_cast<std::size_t>(id);
         if (index >= id_to_token.size()) { id_to_token.resize(index + 1); }
-        if (!id_to_token[index].empty()) {
+        if (!same_vocab_entry && !id_to_token[index].empty()) {
             throw std::invalid_argument("duplicate tokenizer mapping for id " + std::to_string(id));
         }
         id_to_token[index] = token.content;
@@ -459,6 +583,58 @@ std::array<std::string, 256> build_byte_level_encoder() {
             uni::codepoint_to_utf8(static_cast<std::int32_t>(codepoint));
     }
     return encoder;
+}
+
+std::optional<unsigned char> parse_byte_fallback_token(std::string_view token) noexcept {
+    if (token.size() != 6 || token[0] != '<' || token[1] != '0' || token[2] != 'x' ||
+        token[5] != '>') {
+        return std::nullopt;
+    }
+    const auto hex_nibble = [](char ch) noexcept -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+        return -1;
+    };
+    const int hi = hex_nibble(token[3]);
+    const int lo = hex_nibble(token[4]);
+    if (hi < 0 || lo < 0) return std::nullopt;
+    return static_cast<unsigned char>((hi << 4) | lo);
+}
+
+std::string decode_metaspace_byte_fallback_token(std::string_view token) {
+    if (const auto byte = parse_byte_fallback_token(token)) {
+        return std::string(1, static_cast<char>(*byte));
+    }
+    std::string out;
+    out.reserve(token.size());
+    std::size_t pos = 0;
+    while (pos < token.size()) {
+        if (pos + kMetaspaceUtf8.size() <= token.size() &&
+            token.compare(pos, kMetaspaceUtf8.size(), kMetaspaceUtf8) == 0) {
+            out.push_back(' ');
+            pos += kMetaspaceUtf8.size();
+        } else {
+            out.push_back(token[pos++]);
+        }
+    }
+    return out;
+}
+
+std::string replace_space_with_metaspace(std::string_view text) {
+    std::size_t spaces = 0;
+    for (const char ch : text) {
+        if (ch == ' ') { ++spaces; }
+    }
+    std::string out;
+    out.reserve(text.size() + spaces * (kMetaspaceUtf8.size() - 1));
+    for (const char ch : text) {
+        if (ch == ' ') {
+            out.append(kMetaspaceUtf8);
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
 }
 
 bool is_newline(std::int32_t codepoint) noexcept { return codepoint == '\r' || codepoint == '\n'; }
@@ -734,6 +910,10 @@ std::size_t next_word_end(BpeSplit split, std::string_view text, std::size_t beg
         return word_end<BpeSplit::LetterDigit3>(text, begin);
     case BpeSplit::O200k:
         return word_end_o200k(text, begin);
+    case BpeSplit::SplitSpaceMergedWithPrevious: {
+        const std::size_t pos = text.find(' ', begin);
+        return pos == std::string_view::npos ? text.size() : pos + 1;
+    }
     }
     return begin + 1;
 }
@@ -788,12 +968,30 @@ std::array<int, 256> load_byte_token_ids(const std::unordered_map<std::string, i
     return ids;
 }
 
+std::array<int, 256>
+load_byte_fallback_token_ids(const std::unordered_map<std::string, int>& token_to_id) {
+    std::array<int, 256> ids;
+    ids.fill(-1);
+    constexpr char kHex[] = "0123456789ABCDEF";
+    std::string name      = "<0x00>";
+    for (std::size_t byte = 0; byte < ids.size(); ++byte) {
+        name[3]          = kHex[(byte >> 4U) & 0xFU];
+        name[4]          = kHex[byte & 0xFU];
+        const auto token = token_to_id.find(name);
+        if (token != token_to_id.end()) { ids[byte] = token->second; }
+    }
+    return ids;
+}
+
 bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalized,
                                const BpePipeline& pipeline, const TokenBytesMap& whole_tokens,
                                const BpeMergeTable& merge_rules,
-                               const std::array<int, 256>& byte_token_ids, std::size_t max_tokens,
-                               BpeScratch& scratch, std::vector<std::size_t>* token_ends = nullptr,
-                               std::vector<BpeWordEnd>* word_ends = nullptr) {
+                               const std::array<int, 256>& byte_token_ids,
+                               const std::array<int, 128>& ascii_token_ids,
+                               const std::unordered_map<std::int32_t, int>& codepoint_token_ids,
+                               std::size_t max_tokens, BpeScratch& scratch,
+                               std::vector<std::size_t>* token_ends = nullptr,
+                               std::vector<BpeWordEnd>* word_ends   = nullptr) {
     if (normalized.empty()) { return true; }
     if (ids.size() == max_tokens) { return false; }
 
@@ -813,18 +1011,67 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
         auto& nodes = scratch.nodes;
         nodes.clear();
         nodes.reserve(word.size());
-        for (std::size_t index = 0; index < word.size(); ++index) {
-            const unsigned char byte = static_cast<unsigned char>(word[index]);
-            const int symbol         = byte_token_ids[byte];
-            if (symbol < 0) {
-                throw std::invalid_argument(
-                    "Tokenizer::encode produced byte symbol outside vocabulary");
+        if (pipeline.alphabet == BpeAlphabet::ByteLevel) {
+            for (std::size_t index = 0; index < word.size(); ++index) {
+                const unsigned char byte = static_cast<unsigned char>(word[index]);
+                const int symbol         = byte_token_ids[byte];
+                if (symbol < 0) {
+                    throw std::invalid_argument(
+                        "Tokenizer::encode produced byte symbol outside vocabulary");
+                }
+                nodes.push_back(
+                    BpeNode{.symbol   = symbol,
+                            .previous = index == 0 ? -1 : static_cast<int>(index - 1),
+                            .next     = index + 1 == word.size() ? -1 : static_cast<int>(index + 1),
+                            .end      = index + 1});
             }
-            nodes.push_back(
-                BpeNode{.symbol   = symbol,
-                        .previous = index == 0 ? -1 : static_cast<int>(index - 1),
-                        .next     = index + 1 == word.size() ? -1 : static_cast<int>(index + 1),
-                        .end      = index + 1});
+        } else {
+            bool prev_was_unk = false;
+            const auto push_node = [&](int symbol, std::size_t node_end) {
+                const int index = static_cast<int>(nodes.size());
+                if (!nodes.empty()) { nodes.back().next = index; }
+                nodes.push_back(BpeNode{.symbol   = symbol,
+                                        .previous = index - 1,
+                                        .next     = -1,
+                                        .end      = node_end});
+            };
+            for (std::size_t offset = 0; offset < word.size();) {
+                const uni::CodepointSpan span =
+                    uni::utf8_codepoint_at(word, offset, "Tokenizer::encode input");
+                int symbol = -1;
+                if (span.value >= 0 && span.value < 128) {
+                    symbol = ascii_token_ids[static_cast<std::size_t>(span.value)];
+                } else if (const auto found = codepoint_token_ids.find(span.value);
+                           found != codepoint_token_ids.end()) {
+                    symbol = found->second;
+                }
+                if (symbol >= 0) {
+                    push_node(symbol, offset + span.length);
+                    prev_was_unk = false;
+                } else if (pipeline.byte_fallback) {
+                    for (std::size_t b = 0; b < span.length; ++b) {
+                        const unsigned char byte = static_cast<unsigned char>(word[offset + b]);
+                        const int byte_symbol    = byte_token_ids[byte];
+                        if (byte_symbol < 0) {
+                            throw std::invalid_argument(
+                                "Tokenizer::encode missing byte-fallback token in vocabulary");
+                        }
+                        push_node(byte_symbol, offset + b + 1);
+                    }
+                    prev_was_unk = false;
+                } else if (pipeline.unk_token_id >= 0) {
+                    if (pipeline.fuse_unk && prev_was_unk && !nodes.empty()) {
+                        nodes.back().end = offset + span.length;
+                    } else {
+                        push_node(pipeline.unk_token_id, offset + span.length);
+                    }
+                    prev_was_unk = true;
+                } else {
+                    throw std::invalid_argument(
+                        "Tokenizer::encode encountered unknown codepoint without byte_fallback");
+                }
+                offset += span.length;
+            }
         }
 
         auto& queue = scratch.candidates;
@@ -900,8 +1147,10 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
                           std::size_t text_offset, std::span<const IndexedByteBoundary> boundaries,
                           const BpePipeline& pipeline, const TokenBytesMap& whole_tokens,
                           const BpeMergeTable& merge_rules,
-                          const std::array<int, 256>& byte_token_ids, std::size_t max_tokens,
-                          BpeScratch& scratch) {
+                          const std::array<int, 256>& byte_token_ids,
+                          const std::array<int, 128>& ascii_token_ids,
+                          const std::unordered_map<std::int32_t, int>& codepoint_token_ids,
+                          std::size_t max_tokens, BpeScratch& scratch) {
     const std::size_t token_base = encoded.input_ids.size();
     if (text.empty()) {
         for (const IndexedByteBoundary boundary : boundaries) {
@@ -911,8 +1160,15 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         return true;
     }
 
-    const std::string nfc = pipeline.normalize_nfc ? uni::normalize_nfc(text) : std::string{};
-    const std::string_view normalized = pipeline.normalize_nfc ? std::string_view(nfc) : text;
+    std::string normalized_storage;
+    std::string_view normalized = text;
+    if (pipeline.normalize_nfc) {
+        normalized_storage = uni::normalize_nfc(text);
+        normalized         = normalized_storage;
+    } else if (pipeline.replace_space_metaspace) {
+        normalized_storage = replace_space_with_metaspace(text);
+        normalized         = normalized_storage;
+    }
     const bool has_internal_boundary =
         std::any_of(boundaries.begin(), boundaries.end(), [&](IndexedByteBoundary boundary) {
             const std::size_t local = boundary.offset - text_offset;
@@ -922,7 +1178,8 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
     std::vector<BpeWordEnd> word_ends;
     if (has_internal_boundary) { token_ends.reserve(normalized.size()); }
     if (!append_normalized_bpe_ids(encoded.input_ids, normalized, pipeline, whole_tokens,
-                                   merge_rules, byte_token_ids, max_tokens, scratch,
+                                   merge_rules, byte_token_ids, ascii_token_ids,
+                                   codepoint_token_ids, max_tokens, scratch,
                                    has_internal_boundary ? &token_ends : nullptr,
                                    has_internal_boundary ? &word_ends : nullptr)) {
         return false;
@@ -938,7 +1195,17 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
     }
 
     std::vector<std::size_t> normalized_boundaries(boundaries.size());
-    if (!pipeline.normalize_nfc) {
+    if (pipeline.replace_space_metaspace) {
+        std::size_t raw_cursor = 0;
+        std::size_t spaces     = 0;
+        for (std::size_t i = 0; i < boundaries.size(); ++i) {
+            const std::size_t local = boundaries[i].offset - text_offset;
+            while (raw_cursor < local) {
+                if (text[raw_cursor++] == ' ') { ++spaces; }
+            }
+            normalized_boundaries[i] = local + spaces * (kMetaspaceUtf8.size() - 1);
+        }
+    } else if (!pipeline.normalize_nfc) {
         for (std::size_t i = 0; i < boundaries.size(); ++i)
             normalized_boundaries[i] = boundaries[i].offset - text_offset;
     } else {
@@ -1015,8 +1282,11 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
         read_json_asset(resources.tokenizer_config_json, tokenizer_config_label);
     if (!tokenizer_config.is_object())
         throw std::invalid_argument("tokenizer_config.json must contain a JSON object");
-    const Json& model = require_object_field(root, "model", tokenizer_label);
-    pipeline_         = parse_pipeline(root, model);
+    const Json& model     = require_object_field(root, "model", tokenizer_label);
+    ParsedPipeline parsed = parse_pipeline(root, model);
+    pipeline_             = parsed.pipeline;
+    post_prefix_ids_      = std::move(parsed.post_prefix_ids);
+    post_suffix_ids_      = std::move(parsed.post_suffix_ids);
 
     VocabMetadata vocab_metadata = load_vocab(model, tokenizer_label);
     decoded_token_bytes_         = std::move(vocab_metadata.id_to_token);
@@ -1050,19 +1320,74 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
         added_token_ids.at(index)    = true;
         special_token_ids_.at(index) = token.special;
     }
-    for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
-        if (valid_token_ids_[index] && !added_token_ids[index]) {
-            decoded_token_bytes_[index] =
-                decode_byte_level_token(decoded_token_bytes_[index], static_cast<int>(index));
+    if (parsed.unk_token.has_value()) {
+        const auto found = vocab_metadata.token_to_id.find(*parsed.unk_token);
+        if (found != vocab_metadata.token_to_id.end()) { pipeline_.unk_token_id = found->second; }
+    }
+    for (const int id : post_prefix_ids_) {
+        if (!is_valid_token(id)) {
+            throw std::invalid_argument("post_processor prefix token id outside vocabulary");
+        }
+    }
+    for (const int id : post_suffix_ids_) {
+        if (!is_valid_token(id)) {
+            throw std::invalid_argument("post_processor suffix token id outside vocabulary");
+        }
+    }
+    ascii_token_ids_.fill(-1);
+    if (pipeline_.alphabet == BpeAlphabet::ByteLevel) {
+        for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
+            if (valid_token_ids_[index] && !added_token_ids[index]) {
+                decoded_token_bytes_[index] =
+                    decode_byte_level_token(decoded_token_bytes_[index], static_cast<int>(index));
+            }
+        }
+        byte_token_ids_ = load_byte_token_ids(vocab_metadata.token_to_id);
+        if (pipeline_.ignore_merges) {
+            whole_token_ids_.reserve(vocab_metadata.occupied_ids.size());
+            for (const int id : vocab_metadata.occupied_ids)
+                whole_token_ids_.emplace(decoded_token_bytes_[static_cast<std::size_t>(id)], id);
+        }
+    } else {
+        codepoint_token_ids_.reserve(32768);
+        for (const auto& [token, id] : vocab_metadata.token_to_id) {
+            if (token.empty() || added_token_ids[static_cast<std::size_t>(id)]) { continue; }
+            if (token.size() <= 4) {
+                const uni::CodepointSpan first =
+                    uni::utf8_codepoint_at(token, 0, "Tokenizer vocab");
+                if (first.length == token.size()) {
+                    if (first.value >= 0 && first.value < 128) {
+                        ascii_token_ids_[static_cast<std::size_t>(first.value)] = id;
+                    } else {
+                        codepoint_token_ids_.emplace(first.value, id);
+                    }
+                }
+            }
+        }
+        if (pipeline_.ignore_merges) {
+            whole_token_ids_.reserve(vocab_metadata.occupied_ids.size());
+            for (const int id : vocab_metadata.occupied_ids) {
+                if (!added_token_ids[static_cast<std::size_t>(id)]) {
+                    whole_token_ids_.emplace(decoded_token_bytes_[static_cast<std::size_t>(id)],
+                                             id);
+                }
+            }
+        }
+        for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
+            if (valid_token_ids_[index] && !added_token_ids[index]) {
+                decoded_token_bytes_[index] =
+                    decode_metaspace_byte_fallback_token(decoded_token_bytes_[index]);
+            }
+        }
+        byte_token_ids_ = load_byte_fallback_token_ids(vocab_metadata.token_to_id);
+        for (std::size_t byte = 0; byte < byte_token_ids_.size(); ++byte) {
+            if (byte_token_ids_[byte] < 0) {
+                throw std::invalid_argument(
+                    "tokenizer.json byte_fallback=true requires all 256 <0x00>..<0xFF> tokens");
+            }
         }
     }
     bpe_merge_rules_ = load_bpe_merge_rules(model, tokenizer_label, vocab_metadata.token_to_id);
-    byte_token_ids_  = load_byte_token_ids(vocab_metadata.token_to_id);
-    if (pipeline_.ignore_merges) {
-        whole_token_ids_.reserve(vocab_metadata.occupied_ids.size());
-        for (const int id : vocab_metadata.occupied_ids)
-            whole_token_ids_.emplace(decoded_token_bytes_[static_cast<std::size_t>(id)], id);
-    }
 }
 
 std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options) const {
@@ -1095,6 +1420,13 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
         [](IndexedByteBoundary lhs, IndexedByteBoundary rhs) { return lhs.offset < rhs.offset; });
     if (options.max_tokens == 0) { return encoded; }
 
+    if (options.add_special_tokens) {
+        for (const int id : post_prefix_ids_) {
+            encoded.input_ids.push_back(id);
+            if (encoded.input_ids.size() == options.max_tokens) { return encoded; }
+        }
+    }
+
     BpeScratch scratch;
     std::size_t boundary_cursor     = 0;
     const auto boundary_end_through = [&](std::size_t offset) {
@@ -1109,13 +1441,22 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
                                  std::span<const IndexedByteBoundary>(boundaries)
                                      .subspan(boundary_cursor, request_end - boundary_cursor),
                                  pipeline_, whole_token_ids_, bpe_merge_rules_, byte_token_ids_,
-                                 options.max_tokens, scratch);
+                                 ascii_token_ids_, codepoint_token_ids_, options.max_tokens,
+                                 scratch);
         boundary_cursor = request_end;
         return complete;
     };
 
+    const auto append_post_suffix = [&]() {
+        if (!options.add_special_tokens) { return; }
+        for (const int id : post_suffix_ids_) {
+            if (encoded.input_ids.size() == options.max_tokens) { break; }
+            encoded.input_ids.push_back(id);
+        }
+    };
+
     if (!options.parse_added_tokens) {
-        (void)append_ordinary(0, text.size());
+        if (append_ordinary(0, text.size())) { append_post_suffix(); }
         return encoded;
     }
 
@@ -1161,7 +1502,7 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
         pos            = token_end;
         ordinary_begin = pos;
     }
-    (void)append_ordinary(ordinary_begin, text.size());
+    if (append_ordinary(ordinary_begin, text.size())) { append_post_suffix(); }
     return encoded;
 }
 

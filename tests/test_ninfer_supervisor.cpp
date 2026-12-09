@@ -3,6 +3,7 @@
 #include "config.hpp"
 #include "engine_proxy.hpp"
 #include "frontend_server.hpp"
+#include "sidecar_manager.hpp"
 #include "insights.hpp"
 #include "request_log_tail.hpp"
 #include "tray_prefs.hpp"
@@ -3006,6 +3007,219 @@ int test_vram_auto_ple_policy() {
     return f;
 }
 
+int test_sidecars_config_and_lifecycle() {
+    using namespace ninfer::supervisor;
+    int f = 0;
+
+    // 1. Existing configs without sidecars omit "sidecars" from config_to_json().
+    {
+        const std::string raw = R"({
+            "engine": {"executable": "C:/ninfer/ninfer-serve.exe", "engine_port": 8010},
+            "supervisor": {"host": "127.0.0.1", "port": 8099}
+        })";
+        const auto cfg = load_config_json(raw);
+        f += check(cfg.sidecars.empty(), "default config has empty sidecars");
+        const auto j = config_to_json(cfg);
+        f += check(!j.contains("sidecars"), "empty sidecars omitted from serialized JSON");
+    }
+
+    // 2. Full sidecars[] round-trip with all 10 fields.
+    {
+        const std::string raw = R"({
+            "engine": {"executable": "C:/ninfer/ninfer-serve.exe", "engine_port": 8010},
+            "supervisor": {"host": "127.0.0.1", "port": 8099, "logs_dir": ""},
+            "sidecars": [
+                {
+                    "id": "embed",
+                    "name": "EmbeddingGemma-2",
+                    "executable": "C:/ninfer/ninfer-serve.exe",
+                    "args": ["C:/models/embeddinggemma2.ninfer", "--port", "8011", "--max-batch-tokens", "8192"],
+                    "workdir": "C:/ninfer",
+                    "engine_host": "127.0.0.1",
+                    "engine_port": 8011,
+                    "api_key_file": "C:/ninfer/embed.key",
+                    "enabled": true,
+                    "auto_start": false
+                },
+                {
+                    "id": "disabled-sidecar",
+                    "name": "Disabled Helper",
+                    "executable": "",
+                    "args": [],
+                    "workdir": "",
+                    "engine_host": "127.0.0.1",
+                    "engine_port": 8012,
+                    "api_key_file": "",
+                    "enabled": false,
+                    "auto_start": false
+                }
+            ]
+        })";
+        const auto cfg = load_config_json(raw);
+        f += check(cfg.sidecars.size() == 2, "parsed 2 sidecars");
+        const auto& s0 = cfg.sidecars[0];
+        f += check(s0.id == "embed" && s0.name == "EmbeddingGemma-2" &&
+                       s0.executable == "C:/ninfer/ninfer-serve.exe" &&
+                       s0.args.size() == 5 && s0.workdir == "C:/ninfer" &&
+                       s0.engine_host == "127.0.0.1" && s0.engine_port == 8011 &&
+                       s0.api_key_file == "C:/ninfer/embed.key" &&
+                       s0.enabled && !s0.auto_start,
+                   "sidecar[0] fields parsed faithfully");
+        const auto j  = config_to_json(cfg);
+        f += check(j.contains("sidecars") && j.at("sidecars").size() == 2,
+                   "non-empty sidecars written to JSON");
+        const auto rt = load_config_json(j.dump());
+        f += check(rt.sidecars.size() == 2 && rt.sidecars[0].id == "embed" &&
+                       rt.sidecars[0].engine_port == 8011 && !rt.sidecars[0].auto_start &&
+                       !rt.sidecars[1].enabled,
+                   "sidecars[] round-trips through config_to_json / load_config_json");
+
+        // Sub-config derivation
+        const auto sub = make_sidecar_supervisor_config(cfg, s0);
+        f += check(sub.engine.engine_port == 8011 && sub.engine.executable == s0.executable &&
+                       !sub.engine.unmanaged,
+                   "make_sidecar_supervisor_config maps enabled sidecar");
+        const auto sub_disabled = make_sidecar_supervisor_config(cfg, cfg.sidecars[1]);
+        f += check(sub_disabled.engine.unmanaged,
+                   "disabled sidecar maps to unmanaged EngineChild");
+
+        // SidecarManager lifecycle & control logic (auto_start=false does not spawn a process)
+        namespace fs       = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "ninfer_sidecar_test_logs";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        auto mgr_cfg     = cfg;
+        mgr_cfg.logs_dir = dir.string();
+        {
+            SidecarManager mgr(mgr_cfg);
+            f += check(!mgr.empty(), "SidecarManager reports non-empty");
+            const auto st = mgr.status_json();
+            f += check(st.is_array() && st.size() == 2 &&
+                           st[0].at("id") == "embed" && st[0].at("state") == "Stopped" &&
+                           st[0].at("port") == 8011 && st[1].at("state") == "Disabled",
+                       "SidecarManager status_json reflects Stopped & Disabled states");
+            f += check(mgr.control("missing", "start").status == 404,
+                       "unknown sidecar id returns 404");
+            f += check(mgr.control("embed", "bogus").status == 400,
+                       "unknown sidecar action returns 400");
+            f += check(mgr.control("disabled-sidecar", "start").status == 409,
+                       "disabled sidecar rejects start with 409");
+            f += check(mgr.control("embed", "stop").status == 200,
+                       "stop on stopped enabled sidecar succeeds");
+            mgr.start_all();
+            mgr.stop_all();
+        }
+        fs::remove_all(dir, ec);
+    }
+
+    // 3. Validation failures: duplicate id, port conflict, missing executable on enabled sidecar.
+    auto expect_invalid = [&](const std::string& json, const char* label) {
+        bool threw = false;
+        try {
+            (void)load_config_json(json);
+        } catch (const std::invalid_argument&) { threw = true; }
+        f += check(threw, label);
+    };
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "a", "executable": "e.exe", "engine_port": 8010}]
+    })",
+                   "sidecar colliding with main engine_port rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [
+            {"id": "dup", "executable": "e.exe", "engine_port": 8011},
+            {"id": "dup", "executable": "e.exe", "engine_port": 8012}
+        ]
+    })",
+                   "duplicate sidecar id rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "no-exe", "executable": "", "engine_port": 8011, "enabled": true}]
+    })",
+                   "enabled managed sidecar without executable rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": ".", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar id '.' rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "..", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar id '..' rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "../escape", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar id '../escape' rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "a..b", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar id containing '..' rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "embed", "executable": "e.exe", "engine_port": 8099}]
+    })",
+                   "sidecar colliding with supervisor port rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "frontends": [{"name": "UI", "dir": "C:/ui", "port": 8011}],
+        "sidecars": [{"id": "embed", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar colliding with frontend port rejected");
+
+    // Direct validate_sidecars check matching DashboardServer::apply_config & apply_frontends
+    {
+        SidecarSpec sc;
+        sc.id          = "embed";
+        sc.executable  = "e.exe";
+        sc.engine_port = 8011;
+        sc.enabled     = true;
+        FrontendSpec fe{.name = "UI", .dir = "C:/ui", .port = 8011};
+        bool fe_conflict = false;
+        try {
+            validate_sidecars({sc}, 8099, 8010, {fe}, false);
+        } catch (const std::invalid_argument&) { fe_conflict = true; }
+        f += check(fe_conflict, "validate_sidecars rejects frontend port collision");
+
+        bool eng_conflict = false;
+        try {
+            validate_sidecars({sc}, 8099, 8011, {}, false);
+        } catch (const std::invalid_argument&) { eng_conflict = true; }
+        f += check(eng_conflict, "validate_sidecars rejects edited engine port collision");
+
+        bool sup_conflict = false;
+        try {
+            validate_sidecars({sc}, 8011, 8010, {}, false);
+        } catch (const std::invalid_argument&) { sup_conflict = true; }
+        f += check(sup_conflict, "validate_sidecars rejects edited supervisor port collision");
+    }
+
+    // 4. Tray command IDs for sidecars
+    {
+        const auto d_start   = decode_tray_command(tray_cmd_sidecar_start(2));
+        const auto d_stop    = decode_tray_command(tray_cmd_sidecar_stop(2));
+        const auto d_restart = decode_tray_command(tray_cmd_sidecar_restart(2));
+        f += check(d_start.action == TrayAction::SidecarStart && d_start.value == 2 &&
+                       d_stop.action == TrayAction::SidecarStop && d_stop.value == 2 &&
+                       d_restart.action == TrayAction::SidecarRestart && d_restart.value == 2,
+                   "sidecar tray command IDs round-trip cleanly");
+    }
+
+    return f;
+}
+
 int main() {
     int failures = 0;
     failures += test_retired_flag_migration();
@@ -3066,6 +3280,7 @@ int main() {
     failures += test_frontends_request();
     failures += test_frontend_host_apply();
     failures += test_vram_auto_ple_policy();
+    failures += test_sidecars_config_and_lifecycle();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

@@ -37,6 +37,7 @@ Instance select_instance(Epilogue kind, Operands operands, std::int32_t sms) {
         return gated(kind) && blocks > sms ? Instance::Warp : Instance::WarpPrefetch;
     }
     if (kind == Epilogue::Plain && d == 2048) return Instance::D2048;
+    if (!gated(kind) && d == 512 && aligned >= 16) return Instance::D512Warp;
     if (d >= 512 && d <= 3072 && d % 512 == 0) return Instance::CtaMedium;
     if (d > 3072 && d <= 8192 && d % 1024 == 0)
         return gated(kind) && rows > sms ? Instance::CtaWide : Instance::CtaWidePrefetch;

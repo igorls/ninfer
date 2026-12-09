@@ -97,6 +97,7 @@ enum class Field {
     Overlays,
     OverlayDir,
     DefaultOverlay,
+    MaxBatchTokens,
     Count,
 };
 

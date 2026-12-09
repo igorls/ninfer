@@ -53,7 +53,8 @@ struct EngineStatus {
 
 class EngineChild {
 public:
-    explicit EngineChild(SupervisorConfig cfg);
+    explicit EngineChild(SupervisorConfig cfg, std::string log_filename = "engine.log",
+                         bool start_automatically = true);
     ~EngineChild();
 
     EngineChild(const EngineChild&)            = delete;

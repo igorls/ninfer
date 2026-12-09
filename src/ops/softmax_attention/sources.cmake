@@ -21,6 +21,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/sliding_window/sliding_window_attention.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/sliding_window/launch.cu"
   "${CMAKE_CURRENT_LIST_DIR}/sliding_window/plan.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/bidirectional/bidirectional_attention.cpp"
 )
 
 target_sources(ninfer_ops_non_rdc PRIVATE
@@ -28,6 +29,7 @@ target_sources(ninfer_ops_non_rdc PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/dense/packed/launch.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/packed/${NINFER_TARGET}/uniform.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/nvfp4/tiled_launch.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/bidirectional/launch.cu"
 )
 
 include("${CMAKE_CURRENT_LIST_DIR}/qsa/sources.cmake")
