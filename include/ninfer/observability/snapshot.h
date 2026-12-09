@@ -185,6 +185,8 @@ struct EngineDescription {
     std::vector<PlacementDescriptor> placements;
     std::uint32_t max_context = 0, max_concurrency = 0, prefill_chunk = 0;
     std::uint32_t native_context = 0, position_capacity = 0;
+    // Native embedding output dimension for EnginePurpose::Embedding models (0 otherwise).
+    std::uint32_t embedding_dim = 0;
     std::optional<float> yarn_factor;
     std::vector<ContextPoolCapacity> context_pools;
     std::uint64_t context_token_capacity_estimate = 0;

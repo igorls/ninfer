@@ -48,6 +48,28 @@ struct RaggedSequenceView {
     }
 };
 
+/**
+ * Purely device-resident ragged batch descriptor for CUDA-Graph-invariant execution.
+ *
+ * Physical capacities are T_cap (the tensor token axis) and S_cap = cu_seqlens.ne[0] - 1.
+ * Live counts are read on-device during execution with zero host readback:
+ * - cu_seqlens:   contiguous Device I32 [S_cap + 1]; for 0 <= s <= S_real, strictly increasing
+ *                 with cu_seqlens[0] == 0 and cu_seqlens[S_real] == T_real.
+ * - num_seqs:     contiguous Device I32 [1] holding S_real in [0, S_cap].
+ * - total_tokens: contiguous Device I32 [1] holding T_real in [0, T_cap].
+ *
+ * Columns [T_real, T_cap) and segment slots [S_real, S_cap) are inert padding tails.
+ */
+struct DeviceRaggedBatch {
+    Tensor cu_seqlens;   // Device I32 [S_cap + 1]
+    Tensor num_seqs;     // Device I32 [1]
+    Tensor total_tokens; // Device I32 [1]
+
+    [[nodiscard]] std::int32_t max_segments() const noexcept {
+        return cu_seqlens.ne[0] > 0 ? cu_seqlens.ne[0] - 1 : 0;
+    }
+};
+
 inline void populate_ragged_host_metadata(std::span<const std::int32_t> lengths,
                                           std::span<std::int32_t> out_cu_seqlens,
                                           std::span<std::int32_t> out_seq_lengths,

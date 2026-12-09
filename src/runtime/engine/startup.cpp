@@ -60,6 +60,18 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         options.use_cuda_graph       = false;
         options.context_cache = ContextCacheOptions{.enabled = false, .host_capacity_bytes = 0};
         break;
+    case EnginePurpose::Embedding:
+        options.max_concurrency = 1;
+        options.speculative     = {};
+        options.enable_vision   = false;
+        options.context_cache   = ContextCacheOptions{.enabled = false, .host_capacity_bytes = 0};
+        if (options.embedding.max_batch_tokens == 0) {
+            throw std::invalid_argument("Engine embedding.max_batch_tokens must be positive");
+        }
+        if (options.embedding.max_batch_seqs == 0) {
+            throw std::invalid_argument("Engine embedding.max_batch_seqs must be positive");
+        }
+        break;
     default:
         throw std::invalid_argument("Engine purpose is invalid");
     }

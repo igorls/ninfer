@@ -21,4 +21,21 @@ enum class GeluMode {
  */
 void gelu(Tensor& x, GeluMode mode, CudaExecutionView execution);
 
+/**
+ * Elementwise gated GELU product:
+ *
+ *   ideal[i] = GeLU(gate[i], mode) * up[i],
+ *
+ * where GeLU follows gelu() above (Exact or Tanh).
+ *
+ * `gate`, `up`, and `out` are same-shaped BF16 tensors. `out` is contiguous; `gate` and `up`
+ * have contiguous ne[0] (nb[0] == 2) and may have arbitrary positive element-aligned outer
+ * strides (e.g. a layer slice of a [H_ple, L, T] per-layer embedding tensor).
+ * `out` may exactly alias `gate` when `gate` is contiguous, or be disjoint from both inputs;
+ * `out` must not overlap `up`. Preserves non-aliased inputs. Empty tensors perform no work.
+ * No workspace or persistent state; supports CUDA Graph capture/replay.
+ */
+void gelu_mul(const Tensor& gate, const Tensor& up, GeluMode mode, Tensor& out,
+              CudaExecutionView execution);
+
 } // namespace ninfer::ops

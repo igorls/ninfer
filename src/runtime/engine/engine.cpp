@@ -519,6 +519,15 @@ CausalScores Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t fir
     return result;
 }
 
+EmbeddingResult Engine::embed(EmbeddingRequest /*request*/,
+                              const CancellationView& /*cancellation*/) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (impl_->options.purpose != EnginePurpose::Embedding) {
+        throw std::logic_error("embed requires an Embedding Engine");
+    }
+    throw std::logic_error("Engine embedding core is unavailable");
+}
+
 std::uint32_t Engine::count_tokens(PromptInput input, const PreparationControl& control) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit(
@@ -783,6 +792,11 @@ GenerationResult Engine::generate(PreparedPrompt prompt, RequestOptions options,
 const EngineOptions& Engine::options() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return impl_->options;
+}
+
+EnginePurpose Engine::purpose() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return impl_->options.purpose;
 }
 
 const EngineDescription& Engine::description() const {

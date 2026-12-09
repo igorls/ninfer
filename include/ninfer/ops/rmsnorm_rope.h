@@ -94,4 +94,43 @@ void rmsnorm_rope(const Tensor& projected, const Tensor& positions, const Tensor
 void rmsnorm_rope_2d(const Tensor& positions, const Tensor& q_weight, const Tensor& k_weight,
                      float epsilon, float theta, Tensor& q, Tensor& k, CudaExecutionView execution);
 
+/**
+ * Split a packed QKV projection and apply direct-gain per-head RMSNorm + full-head split-half
+ * NeoX 1-D RoPE to Q and K, plus optional unweighted per-head RMSNorm to V.
+ *
+ * Logical shapes (for head_dim D, query heads Hq, KV heads Hkv, tokens T > 0):
+ *   - projected:     contiguous, 16-byte-aligned Device BF16 [(Hq + 2 * Hkv) * D, T].
+ *                    Column t stores Q rows [0, Hq*D), K rows [Hq*D, (Hq+Hkv)*D), and
+ *                    V rows [(Hq+Hkv)*D, (Hq+2*Hkv)*D) in head-major order.
+ *   - positions:     contiguous, 4-byte-aligned Device I32 [T] (per-sequence local positions).
+ *   - q_norm_weight: contiguous Device BF16 [D] direct gain (NOT 1 + w).
+ *   - k_norm_weight: contiguous Device BF16 [D] direct gain (NOT 1 + w).
+ *   - q:             contiguous, 16-byte-aligned Device BF16 [D, Hq, T].
+ *   - k, v:          contiguous, 16-byte-aligned Device BF16 [D, Hkv, T].
+ *
+ * Registered profiles: (D=256, Hq=4, Hkv=2) and (D=512, Hq=4, Hkv=1), at any T > 0.
+ * epsilon and theta must be positive and finite.
+ *
+ * Math, for each query head h in [0, Hq) (w = q_norm_weight) and key head g in [0, Hkv)
+ * (w = k_norm_weight) of token t with input slice x[0..D):
+ *
+ *   inv       = 1 / sqrt(sum_{d=0}^{D-1} x[d]^2 / D + epsilon)
+ *   n[d]      = x[d] * inv * w[d]
+ *   phi(i)    = positions[t] * theta^(-2*i / D),                    0 <= i < D/2
+ *   out[i]    = RN_BF16(n[i]       * cos(phi(i)) - n[i + D/2] * sin(phi(i)))
+ *   out[i+D/2]= RN_BF16(n[i + D/2] * cos(phi(i)) + n[i]       * sin(phi(i))).
+ *
+ * Normalization and rotation form one semantic operation with no intermediate BF16 rounding of n.
+ * For each value head g in [0, Hkv) of token t:
+ *   - if v_norm is true:  v[d, g, t] = RN_BF16(x[d] / sqrt(sum_j x[j]^2 / D + epsilon))
+ *   - if v_norm is false: v[d, g, t] = x[d] (bit-exact copy).
+ *
+ * Effects: q, k, v are completely overwritten and must be mutually disjoint and disjoint from all
+ * inputs. Read-only inputs are preserved. No workspace or persistent state; CUDA Graph capturable.
+ */
+void qkv_rmsnorm_rope_split(const Tensor& projected, const Tensor& positions,
+                            const Tensor& q_norm_weight, const Tensor& k_norm_weight, float epsilon,
+                            float theta, bool v_norm, Tensor& q, Tensor& k, Tensor& v,
+                            CudaExecutionView execution);
+
 } // namespace ninfer::ops

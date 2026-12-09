@@ -39,6 +39,16 @@ inline constexpr std::size_t kDefaultMediaLiveBytes   = 2ULL << 30;
 enum class EnginePurpose : std::uint8_t {
     Generation,
     CausalScoring,
+    Embedding,
+};
+
+struct EmbeddingOptions {
+    // Largest packed token count per micro-batch and largest captured CUDA Graph bucket T_cap.
+    // Single sequences exceeding max_batch_tokens (up to EngineOptions::max_context) execute on
+    // the Eager path with the same kernels.
+    std::uint32_t max_batch_tokens = 8192;
+    // Maximum packed sequences per micro-batch (S_cap = min(T_cap, max_batch_seqs)).
+    std::uint32_t max_batch_seqs   = 256;
 };
 
 
@@ -280,6 +290,7 @@ struct EngineOptions {
     std::uint32_t prefill_chunk = 0;
     MoeOptions moe;
     PlePlacement ple_placement          = PlePlacement::Auto;
+    EmbeddingOptions embedding;
     KvCacheStorage kv_cache             = KvCacheStorage::BFloat16;
     KvCacheStorage swa_kv_cache         = KvCacheStorage::BFloat16;
     LinearStateDType linear_state_dtype = LinearStateDType::Float32;
@@ -1150,6 +1161,47 @@ struct PlePatchResult {
 class PlePatchUnsupportedError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
+};
+
+// One item to embed: either raw UTF-8 text (tokenized by the model's Frontend, adding any
+// model-required BOS/EOS tokens) or pre-tokenized token IDs (validated against vocab_size and
+// passed as-is without injecting additional special tokens).
+using EmbeddingInput = std::variant<std::string, std::vector<TokenId>>;
+
+struct EmbeddingRequest {
+    // Non-empty list of inputs to embed in request order.
+    std::vector<EmbeddingInput> inputs;
+    // Optional Matryoshka output dimension in [1, native_output_dim]. When unset, returns the
+    // full native dimension (e.g. 768 for GemmaEmbedding2). When set, vectors are truncated to
+    // [:dimensions] and re-normalized to unit L2 norm when `normalize` is true.
+    std::optional<std::uint32_t> dimensions;
+    // When true, inputs exceeding EngineOptions::max_context are truncated to max_context
+    // (retaining the model's trailing EOS token for text inputs). When false, overflow throws
+    // RequestError(RequestErrorKind::ContextLengthExceeded, ...).
+    // OpenAI /v1/embeddings sets false; Ollama /api/embed defaults to true.
+    bool truncate = false;
+    // Apply L2 normalization (and re-normalize after Matryoshka truncation).
+    bool normalize = true;
+};
+
+struct EmbeddingTimings {
+    double tokenize_seconds = 0.0;
+    double queue_seconds    = 0.0;
+    double execute_seconds  = 0.0;
+    double total_seconds    = 0.0;
+};
+
+struct EmbeddingResult {
+    // Row-major FP32 embeddings: [inputs.size(), dimensions], total count = inputs.size() * dimensions.
+    std::vector<float> embeddings;
+    std::uint32_t dimensions = 0;
+    // Post-truncation token count per input, parallel to EmbeddingRequest::inputs.
+    std::vector<std::uint32_t> input_tokens;
+    // Sum of input_tokens across all inputs (OpenAI usage.prompt_tokens / Ollama prompt_eval_count).
+    std::uint64_t total_tokens = 0;
+    // Number of GPU micro-batches executed to fulfill this request.
+    std::uint32_t batches = 0;
+    EmbeddingTimings timings;
 };
 
 } // namespace ninfer

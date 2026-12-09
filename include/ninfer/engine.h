@@ -111,6 +111,12 @@ public:
     [[nodiscard]] CausalScores score_tokens(std::vector<TokenId> tokens, std::uint32_t first_target,
                                             const CausalScoreReadout& readout);
 
+    // Compute dense embeddings for one or more text or token-ID inputs. Requires an Engine
+    // constructed with EnginePurpose::Embedding. Thread-safe: concurrent callers are coalesced
+    // into packed ragged micro-batches on the Engine worker thread.
+    [[nodiscard]] EmbeddingResult embed(EmbeddingRequest request,
+                                        const CancellationView& cancellation = {});
+
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input,
                                              const PreparationControl& control = {}) const;
     [[nodiscard]] ModelSamplingDefaults sampling_defaults() const;
@@ -138,6 +144,7 @@ public:
                               const CancellationView& cancellation = {});
 
     [[nodiscard]] const EngineOptions& options() const;
+    [[nodiscard]] EnginePurpose purpose() const;
     [[nodiscard]] const EngineDescription& description() const;
     [[nodiscard]] const StartupReport& startup_report() const;
     [[nodiscard]] EngineSnapshot snapshot(SnapshotOptions options = {}) const;
