@@ -66,6 +66,12 @@ inline std::string sidecar_connect_host(const SidecarSpec& spec) {
 
 inline bool valid_sidecar_id(std::string_view id) {
     if (id.empty() || id.size() > 64) { return false; }
+    const unsigned char first = static_cast<unsigned char>(id.front());
+    const bool first_ok =
+        (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') ||
+        (first >= '0' && first <= '9');
+    if (!first_ok) { return false; }
+    if (id.find("..") != std::string_view::npos) { return false; }
     for (const unsigned char c : id) {
         const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                         (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';

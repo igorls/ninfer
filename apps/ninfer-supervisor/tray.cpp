@@ -366,7 +366,7 @@ void show_menu(HWND hwnd, TrayIcon* self) {
             if (!sc.enabled) {
                 state_str = L"disabled";
             } else if (sc.state == EngineState::Running) {
-                state_str = sc.health == "ok" ? L"running" : L"starting";
+                state_str = (sc.ready && sc.health == "ok") ? L"running" : L"starting";
             } else if (sc.state == EngineState::Starting) {
                 state_str = L"starting";
             } else if (sc.state == EngineState::Halted) {

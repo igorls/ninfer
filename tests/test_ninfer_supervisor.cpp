@@ -3141,6 +3141,70 @@ int test_sidecars_config_and_lifecycle() {
         "sidecars": [{"id": "no-exe", "executable": "", "engine_port": 8011, "enabled": true}]
     })",
                    "enabled managed sidecar without executable rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": ".", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar id '.' rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "..", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar id '..' rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "../escape", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar id '../escape' rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "a..b", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar id containing '..' rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "embed", "executable": "e.exe", "engine_port": 8099}]
+    })",
+                   "sidecar colliding with supervisor port rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "frontends": [{"name": "UI", "dir": "C:/ui", "port": 8011}],
+        "sidecars": [{"id": "embed", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar colliding with frontend port rejected");
+
+    // Direct validate_sidecars check matching DashboardServer::apply_config & apply_frontends
+    {
+        SidecarSpec sc;
+        sc.id          = "embed";
+        sc.executable  = "e.exe";
+        sc.engine_port = 8011;
+        sc.enabled     = true;
+        FrontendSpec fe{.name = "UI", .dir = "C:/ui", .port = 8011};
+        bool fe_conflict = false;
+        try {
+            validate_sidecars({sc}, 8099, 8010, {fe}, false);
+        } catch (const std::invalid_argument&) { fe_conflict = true; }
+        f += check(fe_conflict, "validate_sidecars rejects frontend port collision");
+
+        bool eng_conflict = false;
+        try {
+            validate_sidecars({sc}, 8099, 8011, {}, false);
+        } catch (const std::invalid_argument&) { eng_conflict = true; }
+        f += check(eng_conflict, "validate_sidecars rejects edited engine port collision");
+
+        bool sup_conflict = false;
+        try {
+            validate_sidecars({sc}, 8011, 8010, {}, false);
+        } catch (const std::invalid_argument&) { sup_conflict = true; }
+        f += check(sup_conflict, "validate_sidecars rejects edited supervisor port collision");
+    }
 
     // 4. Tray command IDs for sidecars
     {

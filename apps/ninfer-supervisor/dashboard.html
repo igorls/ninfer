@@ -4924,7 +4924,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     const rows = Array.isArray(list) ? list : [];
     panel.hidden = rows.length === 0;
     if (rows.length === 0) return;
-    const healthyCount = rows.filter(sc => sc.enabled && sc.state === 'Running' && sc.health === 'ok').length;
+    const healthyCount = rows.filter(sc => sc.enabled && sc.state === 'Running' && sc.ready && sc.health === 'ok').length;
     $('sidecars-sub').textContent = healthyCount + ' of ' + rows.length + ' ready';
     $('sidecars-count').textContent = rows.length + (rows.length === 1 ? ' service' : ' services');
     const host = $('sidecar-list');
@@ -4937,7 +4937,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
       name.className = 'sidecar-name';
       name.textContent = sc.name || sc.id;
       const pill = document.createElement('span');
-      const isOk = sc.enabled && sc.state === 'Running' && sc.health === 'ok';
+      const isOk = sc.enabled && sc.state === 'Running' && sc.ready && sc.health === 'ok';
       const isBad = sc.state === 'Halted' || sc.health === 'unhealthy';
       const isBusy = sc.state === 'Starting' || sc.state === 'BackingOff' || (sc.state === 'Running' && !isOk);
       pill.className = 'sidecar-pill' + (isOk ? ' ok' : isBad ? ' bad' : isBusy ? ' warn' : '');
