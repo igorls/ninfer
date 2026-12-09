@@ -3,6 +3,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/apply/rope.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/apply/rope_2d_interleaved.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/rmsnorm/rmsnorm_rope.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/rmsnorm/qkv_split.cu"
   "${CMAKE_CURRENT_LIST_DIR}/rmsnorm/launch.cu"
 )
 

@@ -5,6 +5,8 @@ target_sources(ninfer_ops_non_rdc PRIVATE
 target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/paired_concat.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/residual_add.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/post_residual.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/prescaled.cu"
   "${CMAKE_CURRENT_LIST_DIR}/pack_tail.cu"
   "${CMAKE_CURRENT_LIST_DIR}/gathered_features.cu"
   "${CMAKE_CURRENT_LIST_DIR}/rmsnorm.cpp"

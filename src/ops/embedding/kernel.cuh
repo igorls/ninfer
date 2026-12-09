@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ops/common/cuda/memory.cuh"
+#include "ops/common/numeric/convert.cuh"
 #include "ops/common/numeric/math.h"
 #include "ops/common/quant/integer.cuh"
 #include "ops/common/quant/fp8.cuh"
@@ -60,6 +62,125 @@ __global__ void embed_gather_dense_kernel(const std::int32_t* ids, const __nv_bf
         const std::int32_t t = static_cast<std::int32_t>(i / d);
         const std::int32_t k = static_cast<std::int32_t>(i - static_cast<std::int64_t>(t) * d);
         out[i]               = table[static_cast<std::int64_t>(ids[t]) * d + k];
+    }
+}
+
+__global__ void embed_gather_dense_scaled_kernel(const std::int32_t* ids,
+                                                 const __nv_bfloat16* table, float scale,
+                                                 __nv_bfloat16* out, std::int32_t d,
+                                                 std::int32_t T) {
+    const std::int64_t n      = static_cast<std::int64_t>(d) * T;
+    const std::int64_t start  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    for (std::int64_t i = start; i < n; i += stride) {
+        const std::int32_t t = static_cast<std::int32_t>(i / d);
+        const std::int32_t k = static_cast<std::int32_t>(i - static_cast<std::int64_t>(t) * d);
+        const float v        = __bfloat162float(table[static_cast<std::int64_t>(ids[t]) * d + k]);
+        out[i]               = __float2bfloat16_rn(v * scale);
+    }
+}
+
+// Fast 16-byte vectorized scaled gather for D % 8 == 0 (e.g. GemmaEmbedding2 D = 512).
+// One warp handles one token row (4 warps / 128 threads per CTA).
+template <int Block = 128>
+__launch_bounds__(Block) __global__
+    void embed_gather_dense_scaled_vec8_kernel(const std::int32_t* ids, const uint4* table,
+                                               float scale, uint4* out, std::int32_t vecs_per_row,
+                                               std::int32_t T) {
+    constexpr int kWarpsPerBlock = Block / 32;
+    const int warp               = static_cast<int>(threadIdx.x) >> 5;
+    const int lane               = static_cast<int>(threadIdx.x) & 31;
+    const std::int64_t t         = static_cast<std::int64_t>(blockIdx.x) * kWarpsPerBlock + warp;
+    if (t >= T) { return; }
+
+    const std::int64_t row = static_cast<std::int64_t>(ids[t]);
+    const uint4* src_row   = table + row * vecs_per_row;
+    uint4* dst_row         = out + t * vecs_per_row;
+
+    for (int v = lane; v < vecs_per_row; v += 32) {
+        common::Bf16x8Bits bits;
+        bits.raw = src_row[v];
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const float2 f = __bfloat1622float2(bits.pair[pair]);
+            bits.pair[pair] = __floats2bfloat162_rn(f.x * scale, f.y * scale);
+        }
+        dst_row[v] = bits.raw;
+    }
+}
+
+__global__ void embed_gather_q6_scaled_kernel(const std::int32_t* ids, const std::uint8_t* codes,
+                                              const std::uint8_t* high, const std::uint8_t* scales,
+                                              float out_scale, __nv_bfloat16* out, std::int32_t d,
+                                              std::int32_t T, std::int32_t padded_d) {
+    const std::int32_t kg     = padded_d / kEmbedGatherQ6Group;
+    const std::int64_t n      = static_cast<std::int64_t>(d) * T;
+    const std::int64_t start  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    for (std::int64_t i = start; i < n; i += stride) {
+        const std::int32_t t           = static_cast<std::int32_t>(i / d);
+        const std::int32_t k           = static_cast<std::int32_t>(i - static_cast<std::int64_t>(t) * d);
+        const std::int32_t row         = ids[t];
+        const std::int32_t g           = k / kEmbedGatherQ6Group;
+        const std::int32_t lane        = k - g * kEmbedGatherQ6Group;
+        const std::int64_t group_index = static_cast<std::int64_t>(row) * kg + g;
+        const float scale              = common::load_fp16_unaligned(scales + group_index * 2);
+        const int code = common::unpack_q6_code(codes + group_index * kEmbedGatherQ6NibbleBpr,
+                                                high + group_index * kEmbedGatherQ6HighBpr, lane);
+        out[i]         = __float2bfloat16_rn((static_cast<float>(code) * scale) * out_scale);
+    }
+}
+
+__global__ void embed_gather_q8_scaled_kernel(const std::int32_t* ids, const std::uint8_t* codes,
+                                              const std::uint8_t* scales, float out_scale,
+                                              __nv_bfloat16* out, std::int32_t d, std::int32_t T,
+                                              std::int32_t padded_d) {
+    const std::int32_t kg     = padded_d / kEmbedGatherQ8Group;
+    const std::int64_t n      = static_cast<std::int64_t>(d) * T;
+    const std::int64_t start  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    for (std::int64_t i = start; i < n; i += stride) {
+        const std::int32_t t           = static_cast<std::int32_t>(i / d);
+        const std::int32_t k           = static_cast<std::int32_t>(i - static_cast<std::int64_t>(t) * d);
+        const std::int32_t row         = ids[t];
+        const std::int32_t g           = k / kEmbedGatherQ8Group;
+        const std::int32_t lane        = k - g * kEmbedGatherQ8Group;
+        const std::int64_t group_index = static_cast<std::int64_t>(row) * kg + g;
+        const float scale              = common::load_fp16_unaligned(scales + group_index * 2);
+        const auto code = static_cast<std::int8_t>(codes[group_index * kEmbedGatherQ8Group + lane]);
+        out[i]          = __float2bfloat16_rn((static_cast<float>(code) * scale) * out_scale);
+    }
+}
+
+template <int D, int BlocksPerToken, int Threads>
+__launch_bounds__(Threads) __global__
+    void embed_gather_fp8_scaled_kernel(const std::int32_t* ids, const std::uint8_t* codes,
+                                        const __nv_bfloat16* scales, float out_scale,
+                                        __nv_bfloat16* out) {
+    static_assert(D % BlocksPerToken == 0);
+    constexpr int kValuesPerBlock = D / BlocksPerToken;
+    static_assert(kValuesPerBlock % 4 == 0);
+    constexpr int kWordsPerBlock = kValuesPerBlock / 4;
+
+    const int token   = static_cast<int>(blockIdx.x) / BlocksPerToken;
+    const int split   = static_cast<int>(blockIdx.x) - token * BlocksPerToken;
+    const int row     = ids[token];
+    const float scale = __bfloat162float(scales[row]) * out_scale;
+
+    const int split_offset = split * kValuesPerBlock;
+    const auto* code_row   = codes + static_cast<std::int64_t>(row) * D;
+    auto* output_column    = out + static_cast<std::int64_t>(token) * D;
+    for (int word_index = static_cast<int>(threadIdx.x); word_index < kWordsPerBlock;
+         word_index += Threads) {
+        const int offset    = split_offset + word_index * 4;
+        const unsigned word = *reinterpret_cast<const unsigned*>(code_row + offset);
+#pragma unroll
+        for (int pair = 0; pair < 2; ++pair) {
+            const float2 decoded =
+                common::fp8_code2_to_float2(static_cast<std::uint16_t>(word >> (pair * 16)));
+            reinterpret_cast<__nv_bfloat162*>(output_column + offset + pair * 2)[0] =
+                __floats2bfloat162_rn(decoded.x * scale, decoded.y * scale);
+        }
     }
 }
 
