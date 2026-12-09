@@ -2688,3 +2688,98 @@ Open hardware qualification: live GPU E2E `ninfer-serve` verification of thinkin
 Blackwell (deferred because the shared workstation GPU had `20.84 GiB` free VRAM, below the
 `31 GiB` safety threshold required to launch an isolated Host-PLE test server without encroaching
 on the desktop reserve), Linux build, distributed protocol build/test, and RTX 5090 qualification.
+
+### Fork extension: Native GemmaEmbedding2 (`embeddinggemma-2`) encoder engine, serving & sidecars
+
+Added native `GemmaEmbedding2` bidirectional encoder support across conversion, Blackwell
+`sm_120a` CUDA Ops, Engine runtime, HTTP serving, benchmarking, and Supervisor sidecar
+co-residency on top of `workstation` (`60df4c307`):
+
+- **Public API, Converter & Gemma4 Tokenizer (`include/ninfer/{engine,types}.h`, `include/ninfer/ops/{bidirectional_attention,linear_geglu,pooling}.h`, `src/text/tokenizer.{h,cpp}`, `tools/convert{,_gemma_embedding2}.py`, `tools/convert/sources/gguf.py`)**:
+  - Added `EnginePurpose::Embedding`, `EmbeddingRequest`/`EmbeddingResult`/`EmbeddingHandle`,
+    `GemmaEmbedding2` v3 artifact spec (413 logical / 341 packed physical BF16 text tensors,
+    271.0M active params, trained context `8,192`, native `768`-dim output with Matryoshka
+    truncation), GGUF v3 Q8_0/F32 source reader + BF16 `.ninfer` converter, and native `gemma4`
+    BPE tokenizer (`vocab=262,144`, `Replace(" " -> "▁")`, `add_space_prefix=false`,
+    `[<bos>=2] + tokens + [<eos>=1]`).
+- **Blackwell `sm_120a` CUDA Ops (`src/ops/`)**:
+  - Added scaled BF16 embedding lookup, direct-scale & unweighted/prescaled RMSNorm + post-RMSNorm
+    residual add, GeGLU tanh-GELU (`linear_geglu` `n4096_k512`), 7 BF16 linear shapes
+    (`n512_k512`, `n512_k1024`, `n512_k2048`, `n768_k512`, `n2048_k512`, `n3072_k512`,
+    `n12288_k512`), fused QKV RMSNorm + split-half NeoX RoPE (`qkv_split.cu`), ragged mean-pooling
+    + L2 normalization (`pooling.cu`), and bidirectional varlen FlashAttention
+    (`bidirectional_attention` for `D=256, Hq=4, Hkv=2` symmetric SWA `|q - k| <= 512` and
+    `D=512, Hq=4, Hkv=1` full attention, attention scale `1.0`, zero recapture across varying
+    `DeviceRaggedBatch` shapes).
+- **Model Runtime & `EmbeddingCore` (`src/models/gemma_embedding2/`, `src/runtime/engine/embedding_core.h`)**:
+  - Implemented `GemmaEmbedding2` `Program` with 9 captured CUDA Graph buckets (`32..8192` tokens)
+    plus eager fallback for oversized single sequences, dynamic ragged coalescing + automatic
+    batch splitting across `max_batch_tokens` (`8192` default), deterministic fatal-batch failure
+    publication before waking callers, and designated `AttentionHeadGeometry` initialization
+    (corrected during integration after GPU test verification caught positional field transposition
+    in `swa_geometry`/`full_geometry`).
+- **Serving, Supervisor & Benchmark (`src/serve/{embedding_service,openai_embeddings,ollama_embed}.{h,cpp}`, `apps/ninfer-supervisor/sidecar_manager.{hpp,cpp}`, `bench/bench_embed.cpp`)**:
+  - Added `POST /v1/embeddings` (OpenAI `float`/`base64`, pre-tokenized integer arrays, Matryoshka
+    `dimensions`, strict overflow HTTP 400), `POST /api/embed` (Ollama wire format, `truncate`
+    default `true`, Matryoshka `dimensions`), `--max-batch-tokens`, generation/embedding endpoint
+    isolation (HTTP 400 cross-route rejection), Supervisor `sidecars[]` co-residency management
+    with validated sidecar IDs / port-collision guards / readiness gating, and `ninfer_bench_embed`.
+
+Windows RTX PRO 6000 Blackwell qualification (Windows 11, MSVC 19.51, CUDA 13.3 `sm_120a`,
+Release, Ninja, `embeddinggemma_2_bf16.ninfer`):
+
+- **Build & Unit / GPU Oracle Tests (all PASS):**
+  - Built all 12 targets (`ninfer-serve`, `ninfer`, `ninfer-supervisor`, `ninfer_bench_embed`,
+    plus all 8 test executables).
+  - CPU suites (8/8 PASS): `ninfer_gemma4_tokenizer_test` (exact real-artifact token counts
+    `s1=15, s2=33, s3=1629, s4=3`), `ninfer_gemma_embedding2_test --host`,
+    `ninfer_embeddings_http_test`, `ninfer_supervisor_test`, `ninfer_cli_options_test`,
+    `ninfer_fork_startup_options_test`, `ninfer_http_overlays_test`, and
+    `ninfer_supervisor_dashboard_test`.
+  - GPU FP64 op oracles: `ninfer_embedding_ops_test` — **10/10 suites PASS (`total_failures=0`)**,
+    including `bidirectional_attention` (`worst_abs=2.51e-3, worst_rel_l2=2.36e-3`) and
+    `cuda_graph_replay` (3 varying `DeviceRaggedBatch` replays, 0 recaptures).
+  - Real-artifact GPU model test: `ninfer_gemma_embedding2_test --gpu` — **PASS** (incl. CUDA
+    Graph vs `use_cuda_graph=false` eager parity).
+- **Live Server E2E Parity & Contracts (`ninfer-serve`, `max_model_len=8192`):**
+  - Startup: `4.25 s` wall (including all 9 CUDA Graph captures); `/admin/vram` Engine allocations
+    `870.7 MB` (`542.0 MB` BF16 weights + `328.7 MB` workspace, `1.25 MB` pinned host I/O); NVML
+    delta `+1,305 MiB` incl. CUDA context (fully released on shutdown).
+  - Numerical parity on all 4 reference prompts vs FP64 Python oracle (dequantized Q8_0 GGUF) and
+    live Ollama `embeddinggemma-2:latest` (`Q8_0`):
+    - `s1` (`15` tok): `cos = 0.999984345` vs FP64 oracle (`max_abs = 9.67e-4`), `0.999921182` vs Ollama.
+    - `s2` (`33` tok): `cos = 0.999974771` vs FP64 oracle (`max_abs = 8.32e-4`), `0.999894694` vs Ollama.
+    - `s3` (`1,629` tok SWA boundary): `cos = 0.999980338` vs FP64 oracle (`max_abs = 8.94e-4`), `0.999930824` vs Ollama.
+    - `s4` (`3` tok): `cos = 0.999985737` vs FP64 oracle (`max_abs = 9.94e-4`), `0.999931651` vs Ollama.
+    - `/v1/embeddings` vs `/api/embed`: `0.00e+00` max diff; unit L2 norm `1.00000001..1.00000007`.
+  - Contracts: ragged batch `[s1, s2, s3, s4]` vs solo batch-1 **`cos = 1.000000000` (`0.00e+00`
+    max diff)**; Matryoshka `128/256/512/768` (`max_abs <= 3.59e-8`, unit norm); `base64`
+    bit-exact IEEE-754 `float32` (`0.00e+00`); pre-tokenized integer arrays (`0.00e+00` single,
+    `cos = 1.000000000` batch); overflow `11,241 > 8,192` tok (`HTTP 400` on `/v1/embeddings` and
+    `/api/embed truncate:false`, `HTTP 200` with `8,192` tok on `truncate:true`); oversized
+    batch-128 (`40,082` tok split across `T_cap=8,192`, `cos = 1.000000000` vs solo); and
+    `POST /v1/chat/completions` -> `HTTP 400` isolation.
+- **Paired Head-to-Head Benchmark vs Ollama (`embeddinggemma-2:latest` Q8_0) on RTX PRO 6000:**
+  - Single-query server latency (`22 / 79 / 308 / 1,230` tok): NInfer `/api/embed` `total_duration`
+    p50 **`1.32 / 1.63 / 3.03 / 6.20 ms`** vs Ollama **`14.19 / 16.71 / 19.16 / 42.46 ms`**
+    (**`6.3x–10.8x`** faster); `ninfer_bench_embed` C++ keep-alive wall p50 **`1.93 / 2.13 / 2.76 /
+    5.37 ms`** (`17 / 49 / 179 / 697` tok, OpenAI) and **`1.92 / 2.77 / 4.52 / 9.68 ms`** (Ollama).
+    *(Note: non-keep-alive Python `urllib` single-query wall times observed ~10–13 ms Windows
+    loopback socket overhead on short requests; server execution time and keep-alive wall times
+    remain 1.3–2.8 ms.)*
+  - Batch throughput (`8 / 32 / 64 / 128` docs × ~308 tok, paired `/api/embed`): NInfer
+    **`180.1k / 305.8k / 320.6k / 282.9k tok/s`** (`13.9 / 32.7 / 62.5 / 141.7 ms`, OpenAI
+    batch-128 `284.0k tok/s`) vs Ollama **`18.0k / 17.1k / 27.5k / 22.8k tok/s`** (`139.0 / 583.5 /
+    728.0 / 1,757.3 ms`) — **`10.0x–17.8x`** higher throughput.
+  - Ragged mixed batch (`64` docs, `21,788` tok): NInfer `/api/embed` **`82.2 ms` (`265.1k tok/s`,
+    `778.8 docs/s`)** vs Ollama **`988.5 ms` (`22.0k tok/s`, `64.7 docs/s`)** — **`12.0x`** faster
+    (OpenAI `/v1/embeddings`: `123.9 ms`, `175.9k tok/s`, `8.0x`).
+  - Concurrent single-query (`8` threads × `20` reqs, `64` words): NInfer **`600.1 qps`** (`/api/embed`,
+    `p50=5.97 ms`) and **`1,046.3 qps`** (`/v1/embeddings`, `p50=7.11 ms`) vs Ollama **`103.3 qps`**
+    (`p50=69.18 ms`) — **`5.8x–10.1x`** higher QPS.
+  - Concurrent batch saturation (`ninfer_bench_embed`, `8` threads × `batch=8 × 179 tok`):
+    **`470.2k tok/s` (`2,606.5 docs/s`, `p50=22.67 ms`)** on OpenAI and **`446.6k tok/s`
+    (`2,476.0 docs/s`, `p50=22.87 ms`)** on Ollama.
+
+Open hardware qualification: Linux build/qualification and physical RTX 5090 qualification remain
+unverified.
