@@ -2612,6 +2612,25 @@ int test_client_activity_causes() {
     for (const auto& r : rows) unidentified = unidentified || r.at("name").get<std::string>().empty();
     f += check(by_name("Copilot").at("failed") == 1 && !unidentified,
                "a rejected request counts against the app that sent it");
+
+    // System One multi-branch telemetry: deduplicated warm + cold requests stay within
+    // hit <= prompt so Calling apps retains them in cache_samples with honest reuse_percent, and
+    // cancelled System One requests count as cancelled rather than failed.
+    log.fold(R"({"event":"request_start","server_instance_id":"c","timestamp_unix_ms":11,"request":{"request_id":2,"protocol":"typesafe_systemone","client":"BentoKit","message_count":2,"tool_count":0}})");
+    log.fold(R"({"event":"request_done","server_instance_id":"c","timestamp_unix_ms":12,"request":{"request_id":2,"protocol":"typesafe_systemone","client":"BentoKit","message_count":2},"result":{"finish_reason":"output_limit","prompt_tokens":2553,"prefix_cache_hit_tokens":2489,"computed_prefill_tokens":64,"prefix_reuse_path":"checkpoint"},"timings_seconds":{"ttft":0.02,"prefill":0.01,"total":0.03}})");
+    log.fold(R"({"event":"request_start","server_instance_id":"c","timestamp_unix_ms":13,"request":{"request_id":3,"protocol":"typesafe_systemone","client":"BentoKit","message_count":2,"tool_count":0}})");
+    log.fold(R"({"event":"request_done","server_instance_id":"c","timestamp_unix_ms":14,"request":{"request_id":3,"protocol":"typesafe_systemone","client":"BentoKit","message_count":2},"result":{"finish_reason":"output_limit","prompt_tokens":1253,"prefix_cache_hit_tokens":0,"computed_prefill_tokens":1253,"prefix_reuse_path":"root"},"timings_seconds":{"ttft":0.05,"prefill":0.04,"total":0.06}})");
+    log.fold(R"({"event":"request_start","server_instance_id":"c","timestamp_unix_ms":15,"request":{"request_id":4,"protocol":"typesafe_systemone","client":"BentoKit","message_count":2,"tool_count":0}})");
+    log.fold(R"({"event":"request_done","server_instance_id":"c","timestamp_unix_ms":16,"request":{"request_id":4,"protocol":"typesafe_systemone","client":"BentoKit","message_count":2},"result":{"finish_reason":"cancelled","prompt_tokens":1250,"prefix_cache_hit_tokens":0,"computed_prefill_tokens":256,"prefix_reuse_path":"root"},"timings_seconds":{"ttft":null,"prefill":0.02,"total":0.02}})");
+    rows = log.summary().at("clients");
+    const auto bento = by_name("BentoKit");
+    const double expected_reuse = 100.0 * 2489.0 / (2553.0 + 1253.0 + 1250.0);
+    f += check(bento.at("completed") == 2 && bento.at("cancelled") == 1 && bento.at("failed") == 0 &&
+                   bento.at("cache_samples") == 3 && bento.at("hit_tokens") == 2489 &&
+                   bento.at("prompt_tokens") == 5056 && bento.at("computed_tokens") == 1573 &&
+                   std::abs(bento.at("reuse_percent").get<double>() - expected_reuse) < 1e-6 &&
+                   bento.at("reuse_percent").get<double>() <= 100.0,
+               "System One warm/cold/cancelled records produce honest supervisor reuse and cancellation counts");
     return f;
 }
 

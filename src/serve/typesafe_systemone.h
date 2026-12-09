@@ -1,5 +1,6 @@
 #pragma once
 
+#include "serve/generation_service.h"
 #include "serve/request.h"
 #include "product/systemone_policy.h"
 
@@ -461,5 +462,58 @@ struct SystemOneExecution {
     SystemOneUsage usage;
     std::shared_ptr<RequestLifetime> lifetime;
 };
+
+// Coalesces per-branch GenerationOutcomes from one System One (or /v1/rerank) request into a
+// single parent GenerationOutcome for request logging, metrics and operational logs.
+//
+// Accounting invariant:
+//   - `prompt_tokens` equals the deduplicated billed input tokens of the request
+//     (`systemone_billed_input_tokens`: full prompt for the primary branch, fresh uncached tokens
+//     for every subsequent branch).
+//   - `stats.computed_prefill_tokens` sums actual GPU prefill tokens computed across all branches.
+//   - `stats.reused_prompt_tokens` records only the primary branch's inter-request prefix cache
+//     hit (clamped to `prompt_tokens`), never summing intra-request fan-out reuse across branches.
+//     For completed branches where `prompt == reused + computed`, this guarantees
+//     `reused_prompt_tokens + computed_prefill_tokens == prompt_tokens` and unconditionally
+//     `0 <= reused_prompt_tokens <= prompt_tokens`.
+//   - `stats.prefix_reuse_path` is `Checkpoint` iff `reused_prompt_tokens > 0`, else `Root`.
+class SystemOneOutcomeAccumulator {
+public:
+    void record(const GenerationOutcome& outcome, bool is_primary);
+
+    [[nodiscard]] std::size_t branch_count() const noexcept { return branch_count_; }
+    [[nodiscard]] bool any_cancelled() const noexcept { return any_cancelled_; }
+    [[nodiscard]] GenerationOutcome finalize(double wall_seconds,
+                                             bool force_cancelled = false) const;
+
+private:
+    GenerationOutcome outcome_;
+    std::size_t branch_count_                 = 0;
+    bool have_primary_                        = false;
+    bool any_cancelled_                       = false;
+    std::int64_t deduplicated_prompt_tokens_  = 0;
+    std::int64_t total_completion_tokens_     = 0;
+    std::int64_t total_reasoning_tokens_      = 0;
+    std::uint64_t total_computed_prefill_     = 0;
+    std::uint32_t first_reused_tokens_        = 0;
+    std::uint32_t primary_reused_tokens_      = 0;
+};
+
+// Extracts vocabulary-wide candidate log-probabilities from a branch outcome. Returns nullopt when
+// the branch was cancelled (or client_cancelled is true and the distribution is absent); throws
+// std::runtime_error when a non-cancelled branch unexpectedly returns no candidate distribution.
+[[nodiscard]] std::optional<std::vector<double>>
+extract_systemone_candidate_logprobs(const GenerationOutcome& outcome, std::size_t expected,
+                                     bool client_cancelled = false);
+
+// Extracts the 10-digit probability distribution from one Box logprob position; throws
+// std::runtime_error if the position does not carry 10 digit candidates.
+[[nodiscard]] SystemOneDigits extract_systemone_box_digits(const TokenLogprobPosition& position);
+
+// Extracts the 10-digit distribution from a single-token Box confidence read outcome. Returns
+// nullopt when cancelled; throws std::runtime_error when a non-cancelled read returns no
+// distribution.
+[[nodiscard]] std::optional<SystemOneDigits>
+extract_systemone_box_read_digits(const GenerationOutcome& outcome, bool client_cancelled = false);
 
 } // namespace ninfer::serve
