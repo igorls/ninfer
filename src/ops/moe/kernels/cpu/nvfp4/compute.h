@@ -76,8 +76,8 @@ inline void dot(const Matrix& matrix, const int (&rows)[Rows], const Input* cons
     }
 }
 
-template <class Simd, int Columns>
-inline void gate_up(Work& work, const Task& task, int channel, int begin,
+template <Geometry geometry, class Simd, int Columns>
+inline void gate_up(Work<geometry>& work, const Task& task, int channel, int begin,
                     const std::array<bool, max_token_block>& safe) noexcept {
     constexpr int rows = Columns > 4 ? 2 : Simd::rows;
     const auto& matrix = work.scratch.groups[task.group_index].gate_up;
@@ -85,59 +85,59 @@ inline void gate_up(Work& work, const Task& task, int channel, int begin,
     bool use_bf16 = false;
     for (int c = 0; c < Columns; ++c) {
         const int token = work.scratch.members[task.first_member + c].token;
-        input[c]        = work.args.input + std::size_t(begin + token) * hidden;
+        input[c]        = work.args.input + std::size_t(begin + token) * geometry.hidden;
         use_bf16 |= safe[token];
     }
     for (int i = channel; i < channel + channel_block; i += rows / 2) {
         int indices[rows];
         for (int r = 0; r < rows / 2; ++r) {
             indices[2 * r]     = i + r;
-            indices[2 * r + 1] = intermediate + i + r;
+            indices[2 * r + 1] = geometry.intermediate + i + r;
         }
         float values[rows][Columns];
         if constexpr (Simd::bf16_gate) {
             if (use_bf16) {
-                Simd::gate_dot(matrix, indices, input, values);
+                Simd::template gate_dot<geometry.hidden>(matrix, indices, input, values);
                 // A tiny neighbour must not switch a safe column's contraction order.
                 for (int c = 0; c < Columns; ++c) {
                     const int token = work.scratch.members[task.first_member + c].token;
                     if (safe[token]) { continue; }
                     const std::uint16_t* single[]{input[c]};
                     float fallback[rows][1];
-                    dot<Simd, hidden>(matrix, indices, single, fallback);
+                    dot<Simd, geometry.hidden>(matrix, indices, single, fallback);
                     for (int r = 0; r < rows; ++r) { values[r][c] = fallback[r][0]; }
                 }
             } else {
-                dot<Simd, hidden>(matrix, indices, input, values);
+                dot<Simd, geometry.hidden>(matrix, indices, input, values);
             }
         } else {
-            dot<Simd, hidden>(matrix, indices, input, values);
+            dot<Simd, geometry.hidden>(matrix, indices, input, values);
         }
         for (int r = 0; r < rows / 2; ++r) {
             for (int c = 0; c < Columns; ++c) {
                 const float gate = values[2 * r][c];
                 const float up   = values[2 * r + 1][c];
-                work.scratch.activation[(task.first_member + c) * intermediate + i + r] =
+                work.scratch.activation[(task.first_member + c) * geometry.intermediate + i + r] =
                     common::silu_stable(gate) * up;
             }
         }
     }
 }
 
-template <class Simd, int Columns>
-inline void down(Work& work, const Task& task, int channel,
-                 float (&out)[max_token_block][top_k][channel_block]) noexcept {
+template <Geometry geometry, class Simd, int Columns>
+inline void down(Work<geometry>& work, const Task& task, int channel,
+                 float (&out)[max_token_block][geometry.top_k][channel_block]) noexcept {
     constexpr int rows = Columns > 4 ? 2 : Simd::rows;
     const auto& matrix = work.scratch.groups[task.group_index].down;
     const float* input[Columns];
     for (int c = 0; c < Columns; ++c) {
-        input[c] = work.scratch.activation + (task.first_member + c) * intermediate;
+        input[c] = work.scratch.activation + (task.first_member + c) * geometry.intermediate;
     }
     for (int i = 0; i < channel_block; i += rows) {
         int indices[rows];
         for (int r = 0; r < rows; ++r) { indices[r] = channel + i + r; }
         float values[rows][Columns];
-        dot<Simd, intermediate>(matrix, indices, input, values);
+        dot<Simd, geometry.intermediate>(matrix, indices, input, values);
         for (int c = 0; c < Columns; ++c) {
             const auto& member = work.scratch.members[task.first_member + c];
             for (int r = 0; r < rows; ++r) {
@@ -147,51 +147,51 @@ inline void down(Work& work, const Task& task, int channel,
     }
 }
 
-template <class Simd>
+template <Geometry geometry, class Simd>
 void compute(void* argument, const CpuWorkerContext& worker) noexcept {
-    auto& work = *static_cast<Work*>(argument);
+    auto& work = *static_cast<Work<geometry>*>(argument);
     for (int begin = 0; begin < work.args.tokens;) {
         const int columns = std::min(work.plan.token_block, work.args.tokens - begin);
         if (begin != 0) {
-            if (worker.rank() == 0) { prepare_chunk(work, begin, columns); }
+            if (worker.rank() == 0) { prepare_chunk<geometry>(work, begin, columns); }
             worker.barrier();
         }
         std::array<bool, max_token_block> safe{};
         if constexpr (Simd::bf16_gate) {
             for (int t = 0; t < columns; ++t) {
-                safe[t] = Simd::safe(work.args.input + std::size_t(begin + t) * hidden);
+                safe[t] = Simd::template safe<geometry.hidden>(work.args.input + std::size_t(begin + t) * geometry.hidden);
             }
         }
-        constexpr int blocks = intermediate / channel_block;
+        constexpr int blocks = geometry.intermediate / channel_block;
         const auto tasks     = worker.range(work.task_count * blocks);
         for (auto i = tasks.begin; i < tasks.end; ++i) {
             const auto& task  = work.scratch.tasks[i / blocks];
             const int channel = (i % blocks) * channel_block;
             with_columns<Simd::max_columns>(task.columns, [&]<int Columns>() {
-                gate_up<Simd, Columns>(work, task, channel, begin, safe);
+                gate_up<geometry, Simd, Columns>(work, task, channel, begin, safe);
             });
         }
         worker.barrier();
-        const auto outputs = worker.range(hidden / channel_block);
+        const auto outputs = worker.range(geometry.hidden / channel_block);
         for (auto block = outputs.begin; block < outputs.end; ++block) {
             const int channel = block * channel_block;
             // Grouping amortizes weight reads, but the public route rank fixes each sum.
-            float contributions[max_token_block][top_k][channel_block];
+            float contributions[max_token_block][geometry.top_k][channel_block];
             for (int t = 0; t < columns; ++t) {
-                for (int rank = 0; rank < top_k; ++rank) {
+                for (int rank = 0; rank < geometry.top_k; ++rank) {
                     std::fill_n(contributions[t][rank], channel_block, 0.0F);
                 }
             }
             for (int i = 0; i < work.task_count; ++i) {
                 const auto& task = work.scratch.tasks[i];
                 with_columns<Simd::max_columns>(task.columns, [&]<int Columns>() {
-                    down<Simd, Columns>(work, task, channel, contributions);
+                    down<geometry, Simd, Columns>(work, task, channel, contributions);
                 });
             }
             for (int t = 0; t < columns; ++t) {
-                auto* out = work.args.output + std::size_t(begin + t) * hidden + channel;
+                auto* out = work.args.output + std::size_t(begin + t) * geometry.hidden + channel;
                 std::copy_n(contributions[t][0], channel_block, out);
-                for (int rank = 1; rank < top_k; ++rank) {
+                for (int rank = 1; rank < geometry.top_k; ++rank) {
                     for (int c = 0; c < channel_block; ++c) {
                         out[c] += contributions[t][rank][c];
                     }

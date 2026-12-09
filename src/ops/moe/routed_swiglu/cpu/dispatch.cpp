@@ -50,6 +50,12 @@ const ShapePolicy* find_shape(const RoutedSwiGLUProfile& profile) noexcept {
             ffn.down_layout == QuantLayout::BlockScaleK16M128x4) {
             return &nvfp4_h2560_i640_e512_k10();
         }
+        if (ffn.hidden == 2048 && ffn.intermediate == 512 && profile.experts == 256 &&
+            profile.top_k == 8 && ffn.down_type == QType::NVFP4 &&
+            ffn.gate_up_layout == QuantLayout::BlockScaleK16M128x4 &&
+            ffn.down_layout == QuantLayout::BlockScaleK16M128x4) {
+            return &nvfp4_h2048_i512_e256_k8();
+        }
         break;
     default:
         break;
