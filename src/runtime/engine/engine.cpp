@@ -669,14 +669,16 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         resolved_options.execution.hidden_states_tap_point      = hidden_states_tap_point;
     }
     if (!requested_overlays.empty()) {
-        auto resolved_ov = std::visit(
+        // Each model package has its own Executor<Types>::ResolvedOverlayBinding, so the
+        // alternatives cannot return it through one std::visit result type.
+        std::visit(
             [&](const auto& instance) {
-                return instance->executor->resolve_overlays(requested_overlays);
+                auto resolved_ov = instance->executor->resolve_overlays(requested_overlays);
+                resolved_options.execution.overlay_binding   = resolved_ov.binding;
+                resolved_options.execution.overlay_signature = resolved_ov.signature;
+                resolved_options.execution.overlay_lease     = std::move(resolved_ov.lease);
             },
             impl_->active);
-        resolved_options.execution.overlay_binding   = resolved_ov.binding;
-        resolved_options.execution.overlay_signature = resolved_ov.signature;
-        resolved_options.execution.overlay_lease     = std::move(resolved_ov.lease);
     }
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
 
