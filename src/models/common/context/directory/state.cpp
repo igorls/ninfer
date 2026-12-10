@@ -611,8 +611,14 @@ void StateDirectory::make_mutable(StateId handle) {
         has_pending_replica(object)) {
         throw std::logic_error("StateImage checkpoint is not movable");
     }
-    if (host_resident(handle)) --host_images_;
-    for (auto& part : object.parts) part.host.reset();
+    if (host_resident(handle)) {
+        --host_images_;
+        ++residency_revision_;
+    }
+    for (auto& part : object.parts) {
+        if (part.host) unindex_allocation(part.host->allocation());
+        part.host.reset();
+    }
     object.role = StateRole::ActiveMutable;
     refresh_usage(object);
 }
@@ -625,8 +631,14 @@ void StateDirectory::consume_checkpoint(StateId handle) {
     }
     object.checkpoint_references = 0;
     object.release_pending       = false;
-    if (host_resident(handle)) --host_images_;
-    for (auto& part : object.parts) part.host.reset();
+    if (host_resident(handle)) {
+        --host_images_;
+        ++residency_revision_;
+    }
+    for (auto& part : object.parts) {
+        if (part.host) unindex_allocation(part.host->allocation());
+        part.host.reset();
+    }
     object.role = StateRole::ActiveMutable;
     refresh_usage(object);
 }
@@ -655,8 +667,12 @@ bool StateDirectory::drop_device_replica(StateId handle) noexcept {
         !host_resident(handle) || object.source_pins || object.destination_pinned ||
         has_pending_replica(object))
         return false;
-    for (auto& part : object.parts) part.device.reset();
+    for (auto& part : object.parts) {
+        if (part.device) unindex_allocation(part.device->allocation());
+        part.device.reset();
+    }
     --device_images_;
+    ++residency_revision_;
     return true;
 }
 
@@ -667,8 +683,12 @@ bool StateDirectory::drop_host_replica(StateId handle) noexcept {
         !host_resident(handle) || object.source_pins || object.destination_pinned ||
         has_pending_replica(object))
         return false;
-    for (auto& part : object.parts) part.host.reset();
+    for (auto& part : object.parts) {
+        if (part.host) unindex_allocation(part.host->allocation());
+        part.host.reset();
+    }
     --host_images_;
+    ++residency_revision_;
     return true;
 }
 
@@ -684,9 +704,12 @@ void StateDirectory::split_device_replica_identity(StateId source, StateId desti
         throw std::logic_error("StateImage replica identity split is invalid");
     }
     for (auto& source_part : from.parts) {
+        const auto alloc                  = source_part.device->allocation();
         part(to, source_part.rank).device = std::move(source_part.device);
         source_part.device.reset();
+        index_allocation(alloc, destination);
     }
+    ++residency_revision_;
     to.content_epoch = from.content_epoch;
     refresh_usage(to);
 }
@@ -867,13 +890,26 @@ void StateDirectory::publish_transfer(Transfer& transfer, bool keep_source_repli
     for (auto& record : transfer.records_) {
         auto& local = part(destination, record.domain().rank);
         if (transfer.direction_ == StateCopyDirection::DeviceToHost) {
+            if (local.host) unindex_allocation(local.host->allocation());
+            const auto alloc = record.allocation();
             local.host.emplace(std::move(record));
-            if (!keep_source_replica) local.device.reset();
+            index_allocation(alloc, transfer.destination_);
+            if (!keep_source_replica) {
+                if (local.device) unindex_allocation(local.device->allocation());
+                local.device.reset();
+            }
         } else {
+            if (local.device) unindex_allocation(local.device->allocation());
+            const auto alloc = record.allocation();
             local.device.emplace(std::move(record));
-            if (!keep_source_replica && source_handle == transfer.destination_) local.host.reset();
+            index_allocation(alloc, transfer.destination_);
+            if (!keep_source_replica && source_handle == transfer.destination_) {
+                if (local.host) unindex_allocation(local.host->allocation());
+                local.host.reset();
+            }
         }
     }
+    ++residency_revision_;
     if (transfer.direction_ == StateCopyDirection::DeviceToHost && !keep_source_replica)
         --device_images_;
     if (transfer.direction_ == StateCopyDirection::HostToDevice && !keep_source_replica &&
@@ -908,9 +944,12 @@ bool StateDirectory::release(StateId handle) noexcept {
     if (host_resident(handle)) --host_images_;
     if (device_resident(handle)) --device_images_;
     for (auto& local : object.parts) {
+        if (local.host) unindex_allocation(local.host->allocation());
+        if (local.device) unindex_allocation(local.device->allocation());
         local.host.reset();
         local.device.reset();
     }
+    ++residency_revision_;
     object.role            = StateRole::Free;
     object.content_epoch   = 0;
     object.release_pending = false;
@@ -983,24 +1022,36 @@ std::optional<StateId> StateDirectory::allocate(std::uint32_t index, StateRole r
     object.role       = role;
     object.variant    = variant;
     object.generation = ++next_generation_;
-    if (!records.empty()) ++device_images_;
-    for (auto& record : records)
+    if (!records.empty()) {
+        ++device_images_;
+        ++residency_revision_;
+    }
+    const StateId handle{index, object.generation};
+    for (auto& record : records) {
+        const auto alloc = record.allocation();
         part(object, record.domain().rank).device.emplace(std::move(record));
-    return StateId{index, object.generation};
+        index_allocation(alloc, handle);
+    }
+    return handle;
+}
+
+void StateDirectory::index_allocation(AllocationId allocation, StateId image) {
+    allocation_index_[allocation_key(allocation)] = image;
+}
+
+void StateDirectory::unindex_allocation(AllocationId allocation) noexcept {
+    allocation_index_.erase(allocation_key(allocation));
 }
 
 std::optional<StateId> StateDirectory::image_for_allocation(AllocationId allocation) const {
-    for (std::uint32_t index = 0; index < initialized_objects_; ++index) {
-        if (!objects_.is_allocated(index)) continue;
-        const auto& object = objects_[index];
-        if (object.role == StateRole::Free) continue;
-        for (const auto& part : object.parts) {
-            for (const auto* record : {&part.device, &part.host}) {
-                if (*record && (*record)->allocation() == allocation) {
-                    return StateId{index, object.generation};
-                }
-            }
-        }
+    const auto it = allocation_index_.find(allocation_key(allocation));
+    if (it == allocation_index_.end()) return std::nullopt;
+    const StateId handle = it->second;
+    if (!valid(handle)) return std::nullopt;
+    const auto& object = objects_[handle.index];
+    for (const auto& local : object.parts) {
+        if (local.device && local.device->allocation() == allocation) return handle;
+        if (local.host && local.host->allocation() == allocation) return handle;
     }
     return std::nullopt;
 }

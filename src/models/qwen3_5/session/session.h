@@ -403,6 +403,7 @@ public:
     evaluate_recovery(std::span<const CheckpointHandle> advertised) const;
     [[nodiscard]] std::size_t checkpoint_extent() const noexcept;
     [[nodiscard]] std::uint64_t checkpoint_catalog_revision() const noexcept;
+    [[nodiscard]] std::uint64_t context_residency_revision() const noexcept;
     [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
         checkpoint_restore_requirements(CheckpointHandle) const;
     [[nodiscard]] bool valid_checkpoint(CheckpointHandle checkpoint) const noexcept;
@@ -460,9 +461,17 @@ public:
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle> allowed,
                                                   std::span<const CheckpointHandle> excluded,
                                                   const ContextDemand&) const;
+    [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle> allowed,
+                                                  std::span<const CheckpointHandle> excluded,
+                                                  const ContextDemand&,
+                                                  bool materialize_releases) const;
     [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
     plan_releases(std::span<const CheckpointHandle> allowed,
                   std::span<const CheckpointHandle> excluded, const ContextDemand&) const;
+    [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
+    plan_releases(std::span<const CheckpointHandle> allowed,
+                  std::span<const CheckpointHandle> excluded, const ContextDemand&,
+                  bool materialize_releases) const;
     [[nodiscard]] runtime::ContextStart
     start_demote(const ContextDemotion&, std::span<const CheckpointHandle> victims = {});
     [[nodiscard]] bool start_pause(SequenceHandle sequence, runtime::PauseAction);

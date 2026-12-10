@@ -99,6 +99,30 @@ struct PricedRecoveryPoint {
     std::optional<Handle> parent;
 };
 
+template <class Handle>
+struct PricedProjectionPoint {
+    Handle handle;
+    std::vector<RecoveryRestoreCost> restores;
+};
+
+template <class Handle>
+inline std::vector<PricedProjectionPoint<Handle>>
+price_recovery_points(const ContextMachineCostModel& costs,
+                      std::span<const RecoveryPoint<Handle>> points) {
+    std::vector<PricedProjectionPoint<Handle>> result;
+    result.reserve(points.size());
+    for (const auto& point : points) {
+        PricedProjectionPoint<Handle> priced{point.handle, {}};
+        priced.restores.reserve(point.description->restores.size());
+        for (const auto& restore : point.description->restores) {
+            priced.restores.push_back({restore.placement, recovery_restore_cost(costs, restore),
+                                       recovery_restore_cost(costs, restore, true)});
+        }
+        result.push_back(std::move(priced));
+    }
+    return result;
+}
+
 template <class Session, class Handle>
 struct RecoveryLedger {
     using Point = PricedRecoveryPoint<Session, Handle>;
@@ -116,8 +140,15 @@ struct RecoveryLedger {
     bool bounded_actions = false;
     std::optional<std::uint64_t> target_before, initial_gain;
 
+    struct CachedRelations {
+        std::vector<PrefixId> prefixes;
+        std::vector<PrefixRelation> relations;
+    };
+
     RecoveryLedger(Session& session, std::span<const Handle> visible,
-                   const ContextMachineCostModel& costs)
+                   const ContextMachineCostModel& costs,
+                   const CachedRelations* cached_relations = nullptr,
+                   CachedRelations* export_relations       = nullptr)
         : memory(session.recovery_budget()) {
         const auto native = session.recovery_points();
         memory.acquire(native.capacity() * sizeof(RecoveryPoint<Handle>));
@@ -132,27 +163,47 @@ struct RecoveryLedger {
                   [](const auto& a, const auto& b) { return a.handle.index < b.handle.index; });
         memory.reserve(advertised, visible.size());
         advertised.assign(visible.begin(), visible.end());
-        project_relations(session);
+        project_relations(session, cached_relations, export_relations);
         memory.reserve(effects, basis.size());
         memory.release(native.capacity() * sizeof(RecoveryPoint<Handle>));
     }
 
-    void project_relations(Session& session) {
+    void project_relations(Session& session, const CachedRelations* cached_relations = nullptr,
+                           CachedRelations* export_relations = nullptr) {
+        constexpr auto none = UINT32_MAX;
+        const bool frozen   = std::any_of(basis.begin(), basis.end(), [](const auto& point) {
+            return point.parent || point.equivalent != point.handle;
+        });
+        if (!frozen && cached_relations && cached_relations->prefixes.size() == basis.size() &&
+            cached_relations->relations.size() == basis.size() &&
+            std::equal(basis.begin(), basis.end(), cached_relations->prefixes.begin(),
+                       [](const Point& p, PrefixId id) { return p.description->prefix == id; })) {
+            const auto& links = cached_relations->relations;
+            for (std::size_t i = 0; i < basis.size(); ++i) {
+                if (links[i].representative != none)
+                    basis[i].equivalent = basis[links[i].representative].handle;
+                if (links[i].parent != none) basis[i].parent = basis[links[i].parent].handle;
+            }
+            return;
+        }
         typename Session::RecoveryAccount scratch(session.recovery_budget());
         std::vector<PrefixId> ids;
         scratch.reserve(ids, basis.size());
         for (const auto& point : basis) ids.push_back(point.description->prefix);
         const auto links = session.recovery_relations(ids);
         scratch.acquire(links.capacity() * sizeof(PrefixRelation));
-        constexpr auto none = UINT32_MAX;
-        const bool frozen   = std::any_of(basis.begin(), basis.end(), [](const auto& point) {
-            return point.parent || point.equivalent != point.handle;
-        });
         if (!frozen) {
             for (std::size_t i = 0; i < basis.size(); ++i) {
                 if (links[i].representative != none)
                     basis[i].equivalent = basis[links[i].representative].handle;
                 if (links[i].parent != none) basis[i].parent = basis[links[i].parent].handle;
+            }
+            if (export_relations) {
+                export_relations->prefixes.clear();
+                export_relations->prefixes.reserve(basis.size());
+                for (const auto& point : basis)
+                    export_relations->prefixes.push_back(point.description->prefix);
+                export_relations->relations = links;
             }
             return;
         }
@@ -425,6 +476,7 @@ public:
             native_capacity_ = std::max<std::size_t>(native_capacity_, entry.handle.index + 1);
         memory_.reserve(native_slots_, native_capacity_);
         native_slots_.resize(native_capacity_, UINT32_MAX);
+        projected_slot_.assign(entries_.size(), UINT32_MAX);
         for (std::uint32_t i = 0; i < entries_.size(); ++i) {
             auto& slot            = native_slots_[entries_[i].handle.index];
             entries_[i].next_slot = slot;
@@ -599,17 +651,39 @@ public:
         Projection(RecoveryCostEvaluation& owner, std::span<const Point> points)
             : owner_(&owner), prior_projected_(owner.projected_entries_.size()) {
             if (owner.has_projection_) throw std::logic_error("nested recovery projection");
-            owner.memory_.reserve(prior_, points.size());
+            owner.projected_indices_.clear();
+            owner.projected_ranges_.clear();
+            owner.projected_restores_.clear();
             for (const auto& point : points) {
                 const auto id = owner.find(point.handle);
                 if (!id) continue;
-                auto& entry = owner.entries_[id->index];
-                prior_.emplace_back(id->index, entry.projected);
-                entry.projected =
-                    std::make_shared<Value>(owner.session_, *point.description, owner.costs_);
-                owner.projected_entries_.push_back(*id);
-                const auto c = owner.core_->component(*id);
-                if (!owner.components_[c].projected++) owner.projected_components_.push_back(c);
+                const auto begin = static_cast<std::uint32_t>(owner.projected_restores_.size());
+                for (const auto& restore : point.description->restores) {
+                    owner.projected_restores_.push_back(
+                        {restore.placement, recovery_restore_cost(owner.costs_, restore),
+                         recovery_restore_cost(owner.costs_, restore, true)});
+                }
+                const auto end = static_cast<std::uint32_t>(owner.projected_restores_.size());
+                attach(id->index, begin, end);
+            }
+            owner.has_projection_ = true;
+        }
+
+        Projection(RecoveryCostEvaluation& owner,
+                   std::span<const PricedProjectionPoint<Handle>> points)
+            : owner_(&owner), prior_projected_(owner.projected_entries_.size()) {
+            if (owner.has_projection_) throw std::logic_error("nested recovery projection");
+            owner.projected_indices_.clear();
+            owner.projected_ranges_.clear();
+            owner.projected_restores_.clear();
+            for (const auto& point : points) {
+                const auto id = owner.find(point.handle);
+                if (!id) continue;
+                const auto begin = static_cast<std::uint32_t>(owner.projected_restores_.size());
+                owner.projected_restores_.insert(owner.projected_restores_.end(),
+                                                 point.restores.begin(), point.restores.end());
+                const auto end = static_cast<std::uint32_t>(owner.projected_restores_.size());
+                attach(id->index, begin, end);
             }
             owner.has_projection_ = true;
         }
@@ -617,23 +691,41 @@ public:
         Projection(const Projection&) = delete;
 
         ~Projection() {
-            for (auto& [i, value] : prior_) {
-                owner_->entries_[i].projected = std::move(value);
+            for (const auto i : owner_->projected_indices_) {
+                owner_->projected_slot_[i] = UINT32_MAX;
                 --owner_->components_[owner_->core_->component({i})].projected;
             }
+            owner_->projected_indices_.clear();
+            owner_->projected_ranges_.clear();
+            owner_->projected_restores_.clear();
             owner_->projected_entries_.resize(prior_projected_);
             owner_->has_projection_ = false;
             owner_->projected_components_.clear();
-            owner_->memory_.release(prior_.capacity() *
-                                    sizeof(typename decltype(prior_)::value_type));
         }
     private:
+        void attach(std::uint32_t idx, std::uint32_t begin, std::uint32_t end) {
+            if (owner_->projected_slot_[idx] == UINT32_MAX) {
+                const auto slot = static_cast<std::uint32_t>(owner_->projected_ranges_.size());
+                owner_->projected_ranges_.emplace_back(begin, end);
+                owner_->projected_slot_[idx] = slot;
+                owner_->projected_indices_.push_back(idx);
+                owner_->projected_entries_.push_back({idx});
+                const auto c = owner_->core_->component({idx});
+                if (!owner_->components_[c].projected++) owner_->projected_components_.push_back(c);
+            } else {
+                owner_->projected_ranges_[owner_->projected_slot_[idx]] = {begin, end};
+            }
+        }
+
         RecoveryCostEvaluation* owner_;
         std::size_t prior_projected_ = 0;
-        std::vector<std::pair<std::uint32_t, std::shared_ptr<const Value>>> prior_;
     };
 
     Projection project(std::span<const Point> points) { return Projection(*this, points); }
+
+    Projection project(std::span<const PricedProjectionPoint<Handle>> points) {
+        return Projection(*this, points);
+    }
 
     class OverlapSet {
     public:
@@ -843,28 +935,48 @@ private:
             if (const auto id = find(h)) entries_[id->index].unavailable_stamp = unavailable_epoch_;
     }
 
+    bool has_source(std::uint32_t idx, Mode mode) const {
+        if (mode == Mode::Reference) return static_cast<bool>(entries_[idx].reference);
+        if (mode == Mode::Current) return static_cast<bool>(entries_[idx].current);
+        return projected_slot_[idx] != UINT32_MAX || static_cast<bool>(entries_[idx].projected);
+    }
+
+    std::uint64_t entry_restore_cost(std::uint32_t idx, Mode mode, PlacementId target,
+                                     bool replay = false) const {
+        if (mode == Mode::Projected && projected_slot_[idx] != UINT32_MAX) {
+            const auto [begin, end] = projected_ranges_[projected_slot_[idx]];
+            for (auto k = begin; k < end; ++k) {
+                const auto& r = projected_restores_[k];
+                if (r.placement == target) return replay ? r.replay_nanoseconds : r.nanoseconds;
+            }
+            return UINT64_MAX;
+        }
+        const auto& src = mode == Mode::Reference ? entries_[idx].reference
+                          : mode == Mode::Current ? entries_[idx].current
+                                                  : entries_[idx].projected;
+        return restore_cost(*src, target, replay);
+    }
+
     std::uint64_t cost_to(RecoveryHandle target, bool has_removed, bool has_unavailable,
                           Mode mode) const {
         const auto& goal     = description(target);
         const auto& own      = entries_[target.index];
         const bool reference = mode == Mode::Reference;
-        const auto& local    = reference               ? own.reference
-                               : mode == Mode::Current ? own.current
-                                                       : own.projected;
+        const bool has_local = has_source(target.index, mode);
         const auto is_removed = [&](std::uint32_t i) {
             return has_removed && entries_[i].removed_stamp == removed_epoch_;
         };
         const auto is_unavailable = [&](std::uint32_t i) {
             return has_unavailable && entries_[i].unavailable_stamp == unavailable_epoch_;
         };
-        if (local && !is_unavailable(target.index) && !(reference && own.externally_removed) &&
+        if (has_local && !is_unavailable(target.index) && !(reference && own.externally_removed) &&
             !(!reference && is_removed(target.index)) &&
-            restore_cost(*local, goal.placement) == 0)
+            entry_restore_cost(target.index, mode, goal.placement) == 0)
             return 0;
         auto result = costs_.prefill_ns(goal.work->rebuild(0));
-        if (local && !is_unavailable(target.index) && !(reference && own.externally_removed) &&
+        if (has_local && !is_unavailable(target.index) && !(reference && own.externally_removed) &&
             !(!reference && is_removed(target.index)))
-            result = std::min(result, restore_cost(*local, goal.placement));
+            result = std::min(result, entry_restore_cost(target.index, mode, goal.placement));
         core_->visit_prefixes(target, [&](RecoveryHandle id) {
             const auto& entry = entries_[id.index];
             const auto begin  = description(id).frontier;
@@ -872,15 +984,15 @@ private:
             // lower bound even when media windows alter the exact chunk segmentation.
             auto minimum = make_prefill_work(begin, goal.frontier - begin, 0, 0, 0);
             if (costs_.prefill_ns(minimum) >= result) return false;
-            const auto& source = reference               ? entry.reference
-                                 : mode == Mode::Current ? entry.current
-                                                         : entry.projected;
-            if (!source || is_unavailable(id.index) || (reference && entry.externally_removed) ||
-                (!reference && is_removed(id.index)))
+            if (!has_source(id.index, mode) || is_unavailable(id.index) ||
+                (reference && entry.externally_removed) || (!reference && is_removed(id.index)))
                 return true;
             const bool visible = reference ? entry.reference_visible : entry.current_visible;
             if (!visible && entry.handle != own.handle) return true;
-            result = std::min(result, source_cost(*source, goal));
+            const auto restore =
+                entry_restore_cost(id.index, mode, goal.placement, begin < goal.frontier);
+            result = std::min(
+                result, add_recovery_cost(restore, costs_.prefill_ns(goal.work->rebuild(begin))));
             return true;
         });
         return result;
@@ -978,6 +1090,9 @@ private:
     std::vector<Component> components_;
     std::vector<RecoveryHandle> changed_entries_, projected_entries_, affected_targets_;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> affected_intervals_;
+    std::vector<std::uint32_t> projected_slot_, projected_indices_;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> projected_ranges_;
+    std::vector<RecoveryRestoreCost> projected_restores_;
     std::vector<PlacementId> placements_;
     std::vector<std::uint64_t> component_stamps_;
     std::vector<std::uint32_t> dirty_components_, projected_components_;

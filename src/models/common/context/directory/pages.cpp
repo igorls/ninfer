@@ -243,7 +243,12 @@ void PageDirectory::Restore::publish() {
     if (local.device || local.restoring != destination_ || page.content_epoch != source_.epoch() ||
         !store_->host_covers(this->page(), rank(), source_.coverage()))
         throw std::logic_error("KV source changed before restore publication");
-    local.device = std::exchange(local.restoring, nullptr);
+    const auto page_id = this->page();
+    const auto r       = rank();
+    const auto bytes   = local.restoring->record.binding().bytes;
+    const auto pos     = page.logical_position;
+    local.device       = std::exchange(local.restoring, nullptr);
+    store_->record_residency_event(page_id, pos, r, -1, bytes);
     refresh_usage(page);
     destination_ = nullptr;
     store_       = nullptr;
@@ -751,11 +756,113 @@ ContextRecordBinding PageDirectory::host_binding(PageId handle, std::uint32_t ra
 
 std::vector<RecordRelease> PageDirectory::records(PageId handle, ContextMemory memory) const {
     std::vector<RecordRelease> result;
+    append_records(handle, memory, result);
+    return result;
+}
+
+void PageDirectory::append_records(PageId handle, ContextMemory memory,
+                                   std::vector<RecordRelease>& out) const {
     for (const auto& local : require(handle).parts) {
         const auto& record = memory == ContextMemory::Device ? local.device : local.host;
-        if (record) result.push_back({record->record.domain(), record->record.allocation()});
+        if (record) out.push_back({record->record.domain(), record->record.allocation()});
+    }
+}
+
+void PageDirectory::append_all_records(PageId handle, std::vector<RecordRelease>& out) const {
+    for (const auto& local : require(handle).parts) {
+        if (local.device)
+            out.push_back({local.device->record.domain(), local.device->record.allocation()});
+        if (local.host)
+            out.push_back({local.host->record.domain(), local.host->record.allocation()});
+    }
+}
+
+void PageDirectory::collect_all_records(std::span<const PageId> handles,
+                                        std::vector<RecordRelease>& out) const {
+    if (handles.empty()) return;
+    out.reserve(out.size() + handles.size() * 2);
+    for (const auto handle : handles) {
+        if (!valid(handle)) throw std::invalid_argument("unknown KV page handle");
+        const auto& page = pages_[handle.index];
+        for (const auto& local : page.parts) {
+            if (local.device)
+                out.push_back({local.device->record.domain(), local.device->record.allocation()});
+            if (local.host)
+                out.push_back({local.host->record.domain(), local.host->record.allocation()});
+        }
+    }
+}
+
+void PageDirectory::filter_releasable_with_history_refs(std::span<const PageId> candidates,
+                                                        std::span<const std::uint32_t> counts,
+                                                        std::vector<PageId>& out) const {
+    out.reserve(out.size() + candidates.size());
+    for (const auto handle : candidates) {
+        if (!valid(handle)) throw std::invalid_argument("unknown KV page handle");
+        const auto& page = pages_[handle.index];
+        if (counts[handle.index] == page.references && page.active_references == 0 &&
+            page.readers() == 0) {
+            out.push_back(handle);
+        }
+    }
+}
+
+PageDirectory::DemotionPageProbe
+PageDirectory::probe_demotion(PageId handle, std::vector<RecordRelease>& out_records) const {
+    const auto& page = require(handle);
+    if (page.active_references || page.writer_identity || page.destination_pinned ||
+        page.readers() || page.parts.empty())
+        return {};
+    bool all_host = true;
+    for (const auto& local : page.parts) {
+        if (!local.device) return {};
+        if (!local.host || local.host->columns < page.required_columns) all_host = false;
+    }
+    DemotionPageProbe result;
+    result.eligible = true;
+    result.on_host  = all_host;
+    for (const auto& local : page.parts) {
+        out_records.push_back({local.device->record.domain(), local.device->record.allocation()});
+        ++result.added_records;
+        if (!all_host) result.copy_bytes += local.device->record.binding().bytes;
     }
     return result;
+}
+
+std::uint32_t PageDirectory::logical_position(PageId handle) const noexcept {
+    if (!valid(handle)) return kUnknownPosition;
+    return pages_[handle.index].logical_position;
+}
+
+void PageDirectory::note_logical_position(PageId handle, std::uint32_t position) noexcept {
+    if (!valid(handle)) return;
+    auto& slot = pages_[handle.index].logical_position;
+    if (slot == kUnknownPosition)
+        slot = position;
+    else if (slot != position)
+        slot = kMultiPosition;
+}
+
+void PageDirectory::record_residency_event(PageId page, std::uint32_t pos, std::uint32_t rank,
+                                           std::int32_t delta_missing, std::size_t bytes) noexcept {
+    ++residency_revision_;
+    try {
+        if (residency_log_.empty()) residency_log_.resize(kResidencyLogSize);
+        residency_log_[residency_log_head_] = {
+            residency_revision_, page, pos, rank, delta_missing, bytes, false};
+        residency_log_head_ = (residency_log_head_ + 1) % kResidencyLogSize;
+        if (residency_log_count_ < kResidencyLogSize) ++residency_log_count_;
+    } catch (...) {
+        residency_log_.clear();
+        residency_log_head_  = 0;
+        residency_log_count_ = 0;
+    }
+}
+
+void PageDirectory::record_residency_invalidation() noexcept {
+    ++residency_revision_;
+    residency_log_head_  = 0;
+    residency_log_count_ = 0;
 }
 
 bool PageDirectory::device_resident(PageId handle) const {
@@ -829,6 +936,12 @@ std::uint32_t PageDirectory::protected_columns(PageId handle) const {
 
 std::uint32_t PageDirectory::source_pins(PageId handle) const { return require(handle).readers(); }
 
+bool PageDirectory::can_release_with_history_refs(PageId handle,
+                                                  std::uint32_t removed_refs) const {
+    const auto& page = require(handle);
+    return removed_refs == page.references && page.active_references == 0 && page.readers() == 0;
+}
+
 std::uint32_t PageDirectory::required_references_above(PageId handle, std::uint32_t columns) const {
     const auto& page    = require(handle);
     std::uint32_t count = 0;
@@ -866,11 +979,14 @@ void PageDirectory::prepare_write(PageId handle, std::uint64_t writer, std::uint
     if (!can_write(handle, writer, begin, own_coverage))
         throw std::logic_error("KV write conflicts with retained content or another writer");
     auto& page             = require(handle);
+    const auto old_commit  = page.committed_columns;
     page.committed_columns = std::min(page.committed_columns, begin);
     for (auto& local : page.parts) {
         local.device->columns = begin;
         if (local.host) local.host->columns = std::min(local.host->columns, begin);
     }
+    if (page.committed_columns < old_commit && page.references > page.active_references)
+        record_residency_invalidation();
     page.writer_identity = writer;
     refresh_usage(page);
 }
@@ -944,9 +1060,13 @@ bool PageDirectory::can_drop_device_replica(PageId handle, std::uint32_t rank) c
 
 bool PageDirectory::drop_device_replica(PageId handle, std::uint32_t rank) noexcept {
     if (!can_drop_device_replica(handle, rank)) return false;
-    auto& local = part(pages_[handle.index], rank);
+    auto& page       = pages_[handle.index];
+    auto& local      = part(page, rank);
+    const auto bytes = local.device->record.binding().bytes;
+    const auto pos   = page.logical_position;
     allocation_pages_->erase(local.device->record.allocation());
     local.device = nullptr;
+    record_residency_event(handle, pos, rank, +1, bytes);
     return true;
 }
 
@@ -955,9 +1075,14 @@ bool PageDirectory::drop_device_replica(PageId handle) noexcept {
     auto& page = pages_[handle.index];
     for (const auto& local : page.parts)
         if (local.device && !can_drop_device_replica(handle, local.rank)) return false;
+    const auto pos = page.logical_position;
     for (auto& local : page.parts) {
-        if (local.device) allocation_pages_->erase(local.device->record.allocation());
-        local.device = nullptr;
+        if (local.device) {
+            const auto bytes = local.device->record.binding().bytes;
+            allocation_pages_->erase(local.device->record.allocation());
+            local.device = nullptr;
+            record_residency_event(handle, pos, local.rank, +1, bytes);
+        }
     }
     return true;
 }

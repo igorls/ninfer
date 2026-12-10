@@ -306,7 +306,8 @@ public:
     recovery_target(const RequestBasePlan&, std::uint32_t, runtime::PlacementId,
                     runtime::CaptureStorage = runtime::CaptureStorage::Device) const;
     [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
-    demotion_work(const ContextDemotion&, std::span<const CheckpointHandle> victims = {}) const;
+    demotion_work(const ContextDemotion&, std::span<const CheckpointHandle> victims = {},
+                  bool host_ready_no_maintenance = false) const;
     [[nodiscard]] runtime::PrefillBudgetPolicy prefill_budget_policy() const noexcept;
     [[nodiscard]] runtime::PrefillCandidateInfo prefill_candidate(SequenceHandle) const;
     [[nodiscard]] std::optional<SequenceHandle> prefill_continuation() const;
@@ -363,6 +364,7 @@ public:
         evaluate_recovery(std::span<const CheckpointHandle>) const;
     [[nodiscard]] std::size_t checkpoint_extent() const noexcept;
     [[nodiscard]] std::uint64_t checkpoint_catalog_revision() const noexcept;
+    [[nodiscard]] std::uint64_t context_residency_revision() const noexcept;
     [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
         checkpoint_restore_requirements(CheckpointHandle) const;
     [[nodiscard]] bool valid_checkpoint(CheckpointHandle) const noexcept;
@@ -381,6 +383,9 @@ public:
     [[nodiscard]] HostRequirement demotion_host_requirements(const ContextDemotion&) const;
     // Combine disjoint quotes from one synchronous reclaim plan; start_demote revalidates them.
     [[nodiscard]] ContextDemotion combine_demotions(std::span<const ContextDemotion>) const;
+    [[nodiscard]] ContextDemotion
+    expand_demotion_for_headroom(const ContextDemotion&, std::uint32_t target_pages,
+                                 const ContextReleaseSet& host_released = {}) const;
     [[nodiscard]] std::size_t host_write_bytes(const HostRequirement&) const;
     [[nodiscard]] ContextDemand host_demand(const HostRequirement&) const;
     [[nodiscard]] bool can_place_host(const HostRequirement&, const ContextReleaseSet& = {}) const;
@@ -431,10 +436,11 @@ public:
                       runtime::CaptureSkip reason = runtime::CaptureSkip::Unavailable);
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
                                                   std::span<const CheckpointHandle>,
-                                                  const ContextDemand&) const;
+                                                  const ContextDemand&,
+                                                  bool materialize_releases = true) const;
     [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
     plan_releases(std::span<const CheckpointHandle>, std::span<const CheckpointHandle>,
-                  const ContextDemand&) const;
+                  const ContextDemand&, bool materialize_releases = true) const;
     [[nodiscard]] runtime::ContextStart
     start_demote(const ContextDemotion&, std::span<const CheckpointHandle> victims = {});
     [[nodiscard]] bool start_pause(SequenceHandle, runtime::PauseAction);

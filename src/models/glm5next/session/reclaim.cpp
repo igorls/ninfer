@@ -74,10 +74,17 @@ ContextReleaseSet SessionImpl::footprint(std::span<const CheckpointHandle> input
 
 context::ReleasePlan<ContextRelease, ContextReleaseSet>
 SessionImpl::plan_releases(std::span<const CheckpointHandle> allowed,
-                           std::span<const CheckpointHandle> excluded, const ContextDemand&) const {
+                           std::span<const CheckpointHandle> excluded, const ContextDemand&,
+                           bool materialize_releases) const {
     auto facts = physical_facts(*this, allowed, excluded);
     context::ReleasePlan<ContextRelease, ContextReleaseSet> result{{}, facts.inventory};
     if (operation) return result;
+    if (!materialize_releases) {
+        for (const auto& group : facts.groups)
+            if (!group.released.empty() || group.sources.size() > 1)
+                result.releases.push_back({group.sources, {}});
+        return result;
+    }
     auto selected = facts.inventory->select();
     for (const auto& group : facts.groups) {
         auto probe = selected.probe(group.sources);
@@ -89,8 +96,9 @@ SessionImpl::plan_releases(std::span<const CheckpointHandle> allowed,
 
 ContextReclaimPlan SessionImpl::plan_reclaim(std::span<const CheckpointHandle> allowed,
                                              std::span<const CheckpointHandle> excluded,
-                                             const ContextDemand& demand) const {
-    auto plan = plan_releases(allowed, excluded, demand);
+                                             const ContextDemand& demand,
+                                             bool materialize_releases) const {
+    auto plan = plan_releases(allowed, excluded, demand, materialize_releases);
     return {{}, std::move(plan.releases), std::move(plan.inventory)};
 }
 
@@ -190,17 +198,22 @@ CheckpointSummary Session::checkpoint_summary(CheckpointHandle handle) const {
     return result;
 }
 
+std::uint64_t Session::context_residency_revision() const noexcept {
+    return impl_->directory.residency_revision();
+}
+
 context::ReleasePlan<ContextRelease, ContextReleaseSet>
 Session::plan_releases(std::span<const CheckpointHandle> allowed,
                        std::span<const CheckpointHandle> excluded,
-                       const ContextDemand& demand) const {
-    return impl_->plan_releases(allowed, excluded, demand);
+                       const ContextDemand& demand, bool materialize_releases) const {
+    return impl_->plan_releases(allowed, excluded, demand, materialize_releases);
 }
 
 ContextReclaimPlan Session::plan_reclaim(std::span<const CheckpointHandle> allowed,
                                          std::span<const CheckpointHandle> excluded,
-                                         const ContextDemand& demand) const {
-    return impl_->plan_reclaim(allowed, excluded, demand);
+                                         const ContextDemand& demand,
+                                         bool materialize_releases) const {
+    return impl_->plan_reclaim(allowed, excluded, demand, materialize_releases);
 }
 
 runtime::ContextStart Session::start_demote(const ContextDemotion& quote,

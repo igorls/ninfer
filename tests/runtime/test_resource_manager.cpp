@@ -3842,10 +3842,280 @@ void test_branched_shared_prefix_reclaim_stays_bounded() {
     }
 }
 
+void test_track_a_saturated_host_multi_tree_matches_oracle() {
+    namespace rt = ninfer::runtime;
+    rt::ContextMachineCostModel costs;
+    costs.prefill.token_ns_q32        = 100 * rt::kContextCostQ32One;
+    costs.transfer[0].ns_per_byte_q32 = 10 * rt::kContextCostQ32One;
+    costs.transfer[1].ns_per_byte_q32 = 10 * rt::kContextCostQ32One;
+
+    // Part 1: Randomized multi-tree + saturated-Host + mixed cold/hot + aliases + shared blocks.
+    // Compares ResourceManager::host_victims (with CachedRelations, step0_facts, Gain::base_loss,
+    // useful_indices, cold_feasible) against an independent full-rescoring oracle across repeated
+    // calls on identical and mutated catalog revisions.
+    rt::ContextMachineCostModel prefill_only_costs;
+    prefill_only_costs.prefill.token_ns_q32 = 100 * rt::kContextCostQ32One;
+    std::mt19937 rng(20261210);
+    for (unsigned trial = 0; trial < 40; ++trial) {
+        Fixture f(4096);
+        f.cache = Fixture::Cache(true, prefill_only_costs);
+        for (unsigned b = 0; b < 8; ++b) f.program.host_block(8 + rng() % 24, b == 7);
+
+        std::vector<Handle> all_handles;
+        for (unsigned i = 0; i < 14; ++i) {
+            Key key;
+            if (i && rng() % 2) {
+                key = f.program.contents[rng() % i].tokens;
+            } else {
+                key.push_back(100U + (rng() % 3)); // 3 distinct root trees (100, 101 cold; 102 hot)
+            }
+            // Occasionally create an exact semantic alias (0 extra tokens).
+            const unsigned extra = (i && rng() % 5 == 0) ? 0U : (1U + rng() % 4U);
+            for (unsigned e = 0; e < extra; ++e) key.push_back(rng() % 6);
+
+            std::vector<std::size_t> blocks{rng() % 7};
+            if (rng() % 2) blocks.push_back(rng() % 8);
+            const auto h = f.program.add(key, std::move(blocks), Role::Continuation);
+            // Make roughly half Host-only, half Device+Host.
+            if (i % 2 == 0) {
+                f.program.contents[h.index].device_state = false;
+                f.program.contents[h.index].main_pages   = 0;
+            }
+            const Base base{key};
+            const auto owner = f.cache.adopt(f.program, {.source = {}}, base, i + 1, false);
+            f.cache.publish(f.program, owner, h);
+            f.cache.finish(f.program, owner, base, i + 1);
+            // Make tree 102 reused (hot) while keeping trees 100/101 cold so priority tiers are
+            // cleanly separated across multi-tree prefix components.
+            if (!key.empty() && key.front() == 102U) {
+                const auto choices = f.cache.candidates(f.program, base);
+                if (!choices.empty()) {
+                    const auto hot = f.cache.adopt(f.program, choices.front(), base, 100 + i, false);
+                    f.cache.finish(f.program, hot, base, 100 + i);
+                }
+            }
+            all_handles.push_back(h);
+        }
+        f.program.host_capacity = f.program.physical_usage().occupied.host_bytes;
+
+        const auto check_against_oracle = [&](std::size_t required) {
+            auto cursor = f.cache.begin_reclaim(f.program);
+            std::vector<Handle> advertised;
+            for (const auto& v : cursor.victims) advertised.push_back(v.handle);
+            const auto plan = f.program.plan_releases(advertised, {}, {.host_bytes = required});
+
+            // Independent oracle matching less_rank: reused tier, then loss/units, then
+            // last_demand, then cursor order.
+            const auto priority_of = [&](const std::vector<Handle>& set) {
+                rt::CacheRetentionPriority prio{};
+                for (const auto h : set) {
+                    const auto it = std::find_if(cursor.victims.begin(), cursor.victims.end(),
+                                                 [&](const auto& v) { return v.handle == h; });
+                    if (it != cursor.victims.end() && it->priority.reused() &&
+                        (!prio.reused() || it->priority.last_demand > prio.last_demand))
+                        prio = it->priority;
+                }
+                return prio;
+            };
+            std::vector<Handle> expected;
+            bool possible = true;
+            while (f.program.host_bytes_released(expected) < required) {
+                std::optional<std::vector<Handle>> best;
+                rt::CacheRetentionPriority best_prio{};
+                std::uint64_t best_loss = 0, best_bytes = 0;
+                std::size_t best_order = 0;
+                for (const auto& action : plan.releases) {
+                    auto combined = expected;
+                    for (const auto h : action.sources)
+                        if (std::find(combined.begin(), combined.end(), h) == combined.end())
+                            combined.push_back(h);
+                    const auto bytes = f.program.host_bytes_released(combined);
+                    if (bytes <= f.program.host_bytes_released(expected)) continue;
+                    const auto units  = std::min<std::size_t>(bytes, required);
+                    const auto prio   = priority_of(combined);
+                    const auto loss   = recovery_oracle(f.program, combined, advertised) * 100ULL;
+                    std::size_t order = 0;
+                    for (std::size_t j = 0; j < cursor.victims.size(); ++j)
+                        if (std::find(combined.begin(), combined.end(), cursor.victims[j].handle) !=
+                            combined.end())
+                            order = j;
+                    const bool better =
+                        !best ||
+                        (prio.reused() != best_prio.reused()
+                             ? !prio.reused()
+                             : (loss * best_bytes != best_loss * units
+                                    ? loss * best_bytes < best_loss * units
+                                    : (prio.last_demand != best_prio.last_demand
+                                           ? prio.last_demand < best_prio.last_demand
+                                           : order < best_order)));
+                    if (better) {
+                        best       = std::move(combined);
+                        best_prio  = prio;
+                        best_loss  = loss;
+                        best_bytes = units;
+                        best_order = order;
+                    }
+                }
+                if (!best) {
+                    possible = false;
+                    break;
+                }
+                expected = std::move(*best);
+            }
+            const auto actual = f.cache.host_victims(f.program, required, {}, {}, {}, {}, &cursor);
+            require(bool(actual) == possible && (!actual || *actual == expected),
+                    "Track A host_victims diverged from multi-tree mixed cold/hot oracle");
+        };
+
+        const auto req = std::max<std::size_t>(8, f.program.host_capacity / 3);
+        // Call twice on unchanged catalog_revision to exercise CachedRelations hit.
+        check_against_oracle(req);
+        check_against_oracle(req);
+        // Mutate catalog (add a fresh checkpoint + retire one) to verify CachedRelations invalidation.
+        if (!all_handles.empty()) {
+            f.program.host_capacity = 4096;
+            const auto added        = f.program.add({999U, trial + 1U}, {0}, Role::Continuation);
+            f.publish(added);
+            (void)f.program.release_checkpoint(all_handles.front());
+            f.program.host_capacity = f.program.physical_usage().occupied.host_bytes;
+            check_against_oracle(req);
+        }
+    }
+
+    // Part 2: Device+Host saturated reclaim decision equivalence (demote+evict vs direct Device
+    // evict) with non-zero transfer costs exercising lb1, Stage 2->3->4 reuse, and zero-alloc
+    // Projection.
+    {
+        // Case A: Cheap Host victim (2 tokens = 200 ns) + cheap D2H+H2D (16 B * 20 ns = 320 ns)
+        // = 520 ns < Device cold checkpoint value (40 tokens = 4000 ns) -> MUST demote + evict Host.
+        Fixture f(16);
+        f.cache = Fixture::Cache(true, costs);
+        const auto host_victim = f.program.add(tokens(2, 100), {f.program.host_block(16)});
+        f.program.contents[host_victim.index].device_state = false;
+        f.program.contents[host_victim.index].main_pages   = 0;
+        const auto dev_cold = f.program.add(tokens(40, 200));
+        f.program.contents[dev_cold.index].demotion_bytes = 16;
+        f.publish(host_victim);
+        f.publish(dev_cold);
+        const auto res = f.cache.reclaim(f.program, f.program.pressure(1));
+        require(res == rt::ReclaimProgress::Changed &&
+                    f.program.demoted == std::vector<Handle>{dev_cold} &&
+                    f.program.released == std::vector<Handle>{host_victim},
+                "Track A reclaim chose eviction over cheaper demotion + host victim");
+    }
+    {
+        // Case B: Expensive Host victim (500 tokens = 50000 ns) vs tiny Device cold checkpoint
+        // (3 tokens = 300 ns) -> MUST directly evict Device checkpoint without touching Host.
+        Fixture f(16);
+        f.cache = Fixture::Cache(true, costs);
+        const auto host_precious = f.program.add(tokens(500, 100), {f.program.host_block(16)});
+        f.program.contents[host_precious.index].device_state = false;
+        f.program.contents[host_precious.index].main_pages   = 0;
+        const auto dev_tiny = f.program.add(tokens(3, 200));
+        f.program.contents[dev_tiny.index].demotion_bytes = 16;
+        f.publish(host_precious);
+        f.publish(dev_tiny);
+        const auto res = f.cache.reclaim(f.program, f.program.pressure(1));
+        require(res == rt::ReclaimProgress::Changed && f.program.demoted.empty() &&
+                    f.program.released == std::vector<Handle>{dev_tiny} &&
+                    f.program.valid_checkpoint(host_precious),
+                "Track A reclaim demoted tiny Device checkpoint by evicting precious Host entry");
+    }
+}
+
+void test_combine_demotions_cap_bounds_fragmented_batch() {
+    namespace rt = ninfer::runtime;
+    Fixture f(512);
+    f.program.device_capacity = 512;
+    for (unsigned i = 0; i < 24; ++i) {
+        const auto h = f.program.add(tokens(10 + i, 1000 + i * 100));
+        f.program.contents[h.index].main_pages     = 0;
+        f.program.contents[h.index].demotion_bytes = 8;
+        f.publish(h);
+    }
+    const auto demand = f.program.pressure(20).demand;
+    // First reclaim step must cap the combined fragmented batch at kMaxCombinedDemotions (16).
+    require(f.cache.reclaim(f.program, f.program.assess(demand)) == rt::ReclaimProgress::Changed &&
+                f.program.demotion_submissions == 1 && f.program.demoted.size() == 16 &&
+                f.program.released.empty(),
+            "fragmented multi-cohort demotion batch was not capped at kMaxCombinedDemotions");
+    // Second reclaim step finishes the remaining 4 units cleanly.
+    require(f.cache.reclaim(f.program, f.program.assess(demand)) == rt::ReclaimProgress::Changed &&
+                f.program.assess(demand).feasible() && f.program.demoted.size() == 20 &&
+                f.program.released.empty(),
+            "follow-up reclaim did not complete remaining capacity after capped batch");
+}
+
+void test_reclaim_selection_private_proof_with_disjoint_loss() {
+    namespace rt = ninfer::runtime;
+    rt::ContextMachineCostModel costs;
+    costs.prefill.token_ns_q32 = 100 * rt::kContextCostQ32One;
+
+    // 1 shared hot root + 5 disjoint cold sibling branches (each owning a 16-byte Host block)
+    // inside one merged prefix component so group.private_proof == true. Requesting 4*16 = 64 bytes
+    // forces 4 greedy steps in ReclaimSelection: step 1 records part.dependencies, and steps 2-3
+    // exercise group.private_proof == true && disjoint_loss == true across multiple siblings.
+    Fixture f(5 * 16);
+    f.cache = Fixture::Cache(true, costs);
+    const Key root_key(32, 7U);
+    const auto root = f.program.add(root_key, {}, Role::SharedPrefix);
+    f.publish(root);
+    // Make root hot/reused so the shared component has group.private_proof == true.
+    {
+        const Base rb{root_key};
+        const auto c = f.cache.candidates(f.program, rb);
+        require(!c.empty(), "private_proof fixture: root candidate missing");
+        const auto hot = f.cache.adopt(f.program, c.front(), rb, 1, false);
+        f.cache.finish(f.program, hot, rb, 1);
+    }
+
+    // 5 disjoint cold sibling branches hanging off root_key with strictly distinct suffix lengths
+    // (10, 20, 30, 40, 50 extra tokens) so the cheapest 4 are uniquely determined.
+    std::array<Handle, 5> branches{};
+    for (unsigned i = 0; i < 5; ++i) {
+        Key key = root_key;
+        key.push_back(1000U + i);
+        for (unsigned k = 1; k < 10U * (i + 1); ++k) key.push_back(2000U + k);
+        const auto blk = f.program.host_block(16);
+        const auto h   = f.program.add(key, {blk}, Role::Continuation);
+        f.program.contents[h.index].device_state = false;
+        f.program.contents[h.index].main_pages   = 0;
+        const Base b{key};
+        const auto owner = f.cache.adopt(f.program, {.source = {}}, b, 10 + i, false);
+        f.cache.publish(f.program, owner, h);
+        f.cache.finish(f.program, owner, b, 10 + i);
+        branches[i] = h;
+    }
+    // Also add a reused leaf on branch 4's sibling tree so owner private proof is active inside
+    // the exact same merged component.
+    {
+        Key hot_leaf_key = root_key;
+        hot_leaf_key.push_back(9999U);
+        hot_leaf_key.push_back(9998U);
+        const auto h = f.program.add(hot_leaf_key, {}, Role::Continuation);
+        const Base b{hot_leaf_key};
+        const auto o1 = f.cache.adopt(f.program, {.source = {}}, b, 20, false);
+        f.cache.publish(f.program, o1, h);
+        f.cache.finish(f.program, o1, b, 20);
+        const auto c  = f.cache.candidates(f.program, b);
+        const auto o2 = f.cache.adopt(f.program, c.front(), b, 21, false);
+        f.cache.finish(f.program, o2, b, 21);
+    }
+
+    auto cursor        = f.cache.begin_reclaim(f.program);
+    const auto victims = f.cache.host_victims(f.program, 4 * 16, {}, {}, {}, {}, &cursor);
+    const std::vector<Handle> expected{branches[0], branches[1], branches[2], branches[3]};
+    require(victims && *victims == expected,
+            "multi-step ReclaimSelection with private_proof && disjoint_loss selected wrong victims");
+}
+
 int main() {
     try {
         test_subtree_component_loss_matches_oracle_on_fanout_tree();
         test_branched_shared_prefix_reclaim_stays_bounded();
+        test_track_a_saturated_host_multi_tree_matches_oracle();
+        test_combine_demotions_cap_bounds_fragmented_batch();
+        test_reclaim_selection_private_proof_with_disjoint_loss();
         test_replay_preparation_is_priced_only_for_later_targets();
         test_host_chain_uses_lazy_bounded_source_search();
         test_lazy_cursor_survives_external_retirement();

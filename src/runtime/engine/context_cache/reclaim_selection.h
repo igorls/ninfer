@@ -66,6 +66,7 @@ class ReclaimSelection {
         std::optional<typename Recovery::PreparedTarget> prepared;
         std::vector<Handle> sources;
         std::vector<std::uint32_t> groups;
+        std::optional<std::uint64_t> base_loss;
     };
 
 public:
@@ -79,9 +80,11 @@ public:
                      const Cursor& cursor, Evaluation& evaluation, const Inventory& inventory,
                      std::span<const Release> releases,
                      std::span<const Admission* const> admissions,
-                     std::span<const Handle> excluded                        = {},
-                     std::span<const Handle> later_snapshots                 = {},
-                     std::span<const ContextReleaseMeasure> cached_measures  = {})
+                     std::span<const Handle> excluded                       = {},
+                     std::span<const Handle> later_snapshots                = {},
+                     std::span<const ContextReleaseMeasure> cached_measures = {},
+                     std::span<const std::size_t> active_indices            = {},
+                     std::vector<std::optional<Facts>>* step0_facts         = nullptr)
         : policy_(policy), session_(session), cursor_(cursor), evaluation_(evaluation),
           index_(policy.recovery(session, evaluation)), inventory_(inventory), releases_(releases),
           limits_(session.release_limits(assessment)),
@@ -90,7 +93,7 @@ public:
           measured_(inventory.select(cached_measures.empty()
                                          ? std::span<const ContextReleaseMeasure>(measures_)
                                          : cached_measures)),
-          committed_(index_.capacity()) {
+          committed_(index_.capacity()), step0_facts_(step0_facts) {
         std::vector<std::uint32_t> parents(index_.component_capacity());
         std::iota(parents.begin(), parents.end(), 0);
         const auto root = [&](std::uint32_t node) {
@@ -121,36 +124,60 @@ public:
             for (const auto h : proof.points)
                 if (index_.contains(h)) groups_[component(h)].private_proof = true;
         }
-        candidates_.reserve(releases.size());
-        for (const auto& release : releases) {
-            Candidate candidate;
+        candidates_.resize(releases.size());
+        const auto init_candidate = [&](std::size_t idx) {
+            const auto& release = releases[idx];
+            auto& candidate     = candidates_[idx];
+            if (step0_facts_ && idx < step0_facts_->size() && (*step0_facts_)[idx]) {
+                const auto& cached = *(*step0_facts_)[idx];
+                for (const auto* admission : admissions) {
+                    if (admission &&
+                        !Policy::admits_limits(cached.priority, cached.loss.value_or(0), *admission,
+                                               cursor)) {
+                        candidate.allowed = false;
+                        return;
+                    }
+                }
+            }
             candidate.allowed =
-                policy.may_revoke(release.sources, cursor.rights) &&
                 std::none_of(release.sources.begin(), release.sources.end(), [&](auto h) {
                     return Policy::contains(excluded, h) ||
                            Policy::contains(cursor.protected_points, h);
-                });
+                }) &&
+                policy.may_revoke(release.sources, cursor.rights);
             if (candidate.allowed) {
                 candidate.replaces_input =
                     cursor.admission && cursor.admission->replacement &&
                     Policy::contains(release.sources, *cursor.admission->replacement);
                 candidate.waiting = policy.waiting_ticket(release.sources);
-                auto ordered      = release.sources;
-                std::sort(ordered.begin(), ordered.end(), [&](auto a, auto b) {
-                    return std::pair{component(a), a.index} < std::pair{component(b), b.index};
-                });
-                ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
-                for (const auto h : ordered) {
-                    const auto group = component(h);
-                    if (candidate.parts.empty() || candidate.parts.back().group != group)
-                        candidate.parts.push_back({group, {}});
-                    candidate.parts.back().additions.push_back(h);
+                if (release.sources.size() == 1) {
+                    const auto h = release.sources.front();
+                    candidate.parts.push_back({component(h), {h}});
+                } else {
+                    auto ordered = release.sources;
+                    std::sort(ordered.begin(), ordered.end(), [&](auto a, auto b) {
+                        return std::pair{component(a), a.index} < std::pair{component(b), b.index};
+                    });
+                    ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
+                    for (const auto h : ordered) {
+                        const auto group = component(h);
+                        if (candidate.parts.empty() || candidate.parts.back().group != group)
+                            candidate.parts.push_back({group, {}});
+                        candidate.parts.back().additions.push_back(h);
+                    }
                 }
                 for (std::size_t i = 0; i < later_snapshots.size(); ++i)
                     if (Policy::contains(release.sources, later_snapshots[i]))
                         candidate.snapshot_order = i + 1;
             }
-            candidates_.push_back(std::move(candidate));
+        };
+        if (active_indices.empty()) {
+            active_indices_.resize(releases.size());
+            std::iota(active_indices_.begin(), active_indices_.end(), 0);
+            for (std::size_t i = 0; i < releases.size(); ++i) init_candidate(i);
+        } else {
+            active_indices_.assign(active_indices.begin(), active_indices.end());
+            for (const std::size_t i : active_indices_) init_candidate(i);
         }
         for (const auto* admission : admissions) {
             if (!admission || std::any_of(gains_.begin(), gains_.end(), [&](const auto& gain) {
@@ -182,7 +209,7 @@ public:
         std::optional<Choice> best;
         const auto before_bytes    = measured_.released().total_bytes();
         const auto before_metadata = measured_.released().metadata_objects;
-        for (std::size_t i = 0; i < candidates_.size(); ++i) {
+        for (const std::size_t i : active_indices_) {
             auto& candidate = candidates_[i];
             if (candidate.chosen || !candidate.allowed) continue;
             auto probe        = measured_.probe(releases_[i].sources);
@@ -214,9 +241,13 @@ public:
                 (snapshot > best->snapshot_order ||
                  (snapshot == best->snapshot_order && !less_rank(bound, best->rank))))
                 continue;
+            if (best && snapshot > best->snapshot_order) continue;
             auto rank           = selected_;
             auto rank_loss      = selected_loss_;
             rank.replaces_input = rank.replaces_input || candidate.replaces_input;
+            rank.units          = bound.units;
+            rank.waiting        = bound.waiting;
+            bool pruned         = false;
             for (auto& part : candidate.parts) {
                 const auto& group = groups_[part.group];
                 if (part.version != group.version) {
@@ -230,17 +261,59 @@ public:
                         part.facts.loss =
                             add_recovery_cost(group.loss, *part.facts.loss - part.prior_loss);
                     } else {
-                        auto removed = group.removed;
-                        for (const auto h : part.additions)
-                            if (!committed_[h.index]) removed.push_back(h);
-                        const auto next_loss =
-                            disjoint_loss
-                                ? add_recovery_cost(group.loss, *part.facts.loss - part.prior_loss)
-                                : index_.loss(removed);
-                        part.facts      = policy_.action_facts(session_, removed, cursor_, evaluation_);
-                        part.facts.loss = next_loss;
-                        if (!disjoint_loss)
-                            part.dependencies = index_.dependencies(group.removed, part.additions);
+                        const auto prev_loss = part.facts.loss;
+                        const bool use_step0_cache =
+                            step0_facts_ && candidate.parts.size() == 1 && group.version == 0 &&
+                            i < step0_facts_->size();
+                        Facts trial_facts;
+                        if (use_step0_cache && (*step0_facts_)[i]) {
+                            trial_facts = *(*step0_facts_)[i];
+                        } else {
+                            auto removed = group.removed;
+                            for (const auto h : part.additions)
+                                if (!committed_[h.index]) removed.push_back(h);
+                            trial_facts =
+                                policy_.action_facts(session_, removed, cursor_, evaluation_);
+                            if (use_step0_cache) (*step0_facts_)[i] = trial_facts;
+                        }
+                        if (!trial_facts.loss && disjoint_loss) {
+                            trial_facts.loss =
+                                add_recovery_cost(group.loss, *prev_loss - part.prior_loss);
+                        }
+                        auto lb0   = rank;
+                        lb0.loss   = trial_facts.loss
+                                         ? [&]() {
+                                               auto s = rank_loss;
+                                               s.replace(group.loss, *trial_facts.loss);
+                                               return s.value();
+                                           }()
+                                         : rank_loss.value();
+                        include_priority(lb0.priority, trial_facts.priority);
+                        lb0.order         = std::max(lb0.order, trial_facts.order);
+                        lb0.explicit_hint = lb0.explicit_hint || trial_facts.explicit_hint;
+                        for (const auto& gain : gains_) {
+                            if (!Policy::admits_limits(lb0.priority, lb0.loss, *gain.admission,
+                                                       cursor_)) {
+                                pruned = true;
+                                break;
+                            }
+                        }
+                        if (!pruned && best && snapshot == best->snapshot_order &&
+                            !less_rank(lb0, best->rank))
+                            pruned = true;
+                        if (pruned) break;
+                        if (!trial_facts.loss) {
+                            auto removed = group.removed;
+                            for (const auto h : part.additions)
+                                if (!committed_[h.index]) removed.push_back(h);
+                            const auto next_loss = index_.loss(removed);
+                            trial_facts.loss     = next_loss;
+                            if (use_step0_cache) (*step0_facts_)[i]->loss = next_loss;
+                            if (group.version > 0)
+                                part.dependencies =
+                                    index_.dependencies(group.removed, part.additions);
+                        }
+                        part.facts = std::move(trial_facts);
                     }
                     part.prior_loss       = group.loss;
                     part.observed_removed = group.removed.size();
@@ -251,7 +324,9 @@ public:
                 rank.order         = std::max(rank.order, part.facts.order);
                 rank.explicit_hint = rank.explicit_hint || part.facts.explicit_hint;
             }
-            rank.loss     = rank_loss.value();
+            if (pruned) continue;
+            rank.loss = rank_loss.value();
+            if (best && snapshot == best->snapshot_order && !less_rank(rank, best->rank)) continue;
             bool accepted = true;
             for (auto& gain : gains_) {
                 if (!Policy::admits_limits(rank.priority, rank.loss, *gain.admission, cursor_) ||
@@ -264,8 +339,6 @@ public:
                 }
             }
             if (!accepted) continue;
-            rank.units   = std::max<std::uint64_t>(1, value.useful_bytes(limits_));
-            rank.waiting = include_waiting(selected_.waiting, candidate.waiting);
             if (!best || snapshot < best->snapshot_order ||
                 (snapshot == best->snapshot_order && less_rank(rank, best->rank)))
                 best = Choice{i, rank, snapshot};
@@ -337,6 +410,10 @@ private:
                     for (const auto h : part.additions)
                         if (!committed_[h.index]) unavailable.push_back(h);
         }
+        if (unavailable.empty()) {
+            if (!gain.base_loss) gain.base_loss = index_.loss(gain.sources);
+            return *gain.base_loss;
+        }
         return index_.loss(gain.sources, unavailable);
     }
 
@@ -362,8 +439,10 @@ private:
     typename Policy::ContextReleaseSet released_;
     std::size_t materialized_objects_ = 0;
     std::vector<bool> committed_;
+    std::vector<std::optional<Facts>>* step0_facts_ = nullptr;
     std::vector<Group> groups_;
     std::vector<Candidate> candidates_;
+    std::vector<std::size_t> active_indices_;
     std::vector<Gain> gains_;
     Rank selected_;
     LossSum selected_loss_;

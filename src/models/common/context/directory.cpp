@@ -723,17 +723,72 @@ std::size_t ContextDirectory::released_bytes(const ContextReleaseSet& release) c
     return bytes;
 }
 
+namespace {
+std::uint64_t domain_useful_credit(const ContextPool& pool, ContextDomainId domain,
+                                   const PoolAssessment& placement,
+                                   std::span<const RecordRelease> records) {
+    const auto& shs = placement.class_shortages;
+    if (shs.empty() || !placement.block_bytes) {
+        std::uint64_t bytes = 0;
+        for (const auto& record : records)
+            if (record.domain == domain) bytes += pool.resolve(record.allocation).bytes;
+        return bytes;
+    }
+    std::array<std::size_t, 16> stack_counts{};
+    std::vector<std::size_t> heap_counts;
+    std::size_t* class_counts = stack_counts.data();
+    if (shs.size() > stack_counts.size()) {
+        heap_counts.assign(shs.size(), 0);
+        class_counts = heap_counts.data();
+    }
+    for (const auto& record : records) {
+        if (record.domain != domain) continue;
+        const auto binding = pool.resolve(record.allocation);
+        if (binding.record_class.valid() && binding.record_class.index < shs.size())
+            ++class_counts[binding.record_class.index];
+    }
+    std::uint64_t credit = 0;
+    for (std::size_t c = 0; c < shs.size(); ++c) {
+        const auto cnt = class_counts[c];
+        if (!cnt) continue;
+        const auto& sh = shs[c];
+        if (sh.deficit_records > 0 && sh.records_per_block > 0) {
+            const auto deficit_blocks =
+                (sh.deficit_records + sh.records_per_block - 1) / sh.records_per_block;
+            const auto covered = std::min(cnt, sh.deficit_records);
+            credit += (static_cast<std::uint64_t>(deficit_blocks) * placement.block_bytes *
+                       covered) /
+                      sh.deficit_records;
+            if (cnt > sh.deficit_records) {
+                const auto extra = cnt - sh.deficit_records;
+                credit += (static_cast<std::uint64_t>(extra) * placement.block_bytes) /
+                          sh.records_per_block;
+            }
+        } else if (sh.free_block_records > 0) {
+            const auto covered = std::min(cnt, sh.free_block_records);
+            credit += (static_cast<std::uint64_t>(covered) * placement.block_bytes) /
+                      sh.free_block_records;
+            if (cnt > sh.free_block_records && sh.records_per_block > 0) {
+                const auto extra = cnt - sh.free_block_records;
+                credit += (static_cast<std::uint64_t>(extra) * placement.block_bytes) /
+                          sh.records_per_block;
+            }
+        }
+    }
+    return credit;
+}
+} // namespace
+
 std::size_t ContextDirectory::useful_release_bytes(const ContextReleaseSet& release,
                                                    const ContextAssessment& assessment) const {
     const auto records = normalized_releases(release.records);
     std::size_t useful = 0;
     for (const auto& domain : assessment.placement.domains) {
         if (!domain.placement.reclaim_bytes) continue;
-        std::size_t bytes = 0;
-        for (const auto& record : records)
-            if (record.domain == domain.domain)
-                bytes += records_.pool(record.domain).resolve(record.allocation).bytes;
-        useful += std::min(bytes, domain.placement.reclaim_bytes);
+        const auto credit = domain_useful_credit(records_.pool(domain.domain), domain.domain,
+                                                 domain.placement, records);
+        useful += static_cast<std::size_t>(
+            std::min<std::uint64_t>(credit, domain.placement.reclaim_bytes));
     }
     return useful;
 }
@@ -751,14 +806,21 @@ runtime::ContextReleaseMeasure
 ContextDirectory::release_measure(const ContextReleaseSet& release,
                                   const ContextAssessment& assessment) const {
     runtime::ContextReleaseMeasure result;
-    const auto records = normalized_releases(release.records);
+    const auto strictly_sorted = [](std::span<const RecordRelease> recs) {
+        for (std::size_t i = 1; i < recs.size(); ++i)
+            if (!(release_key(recs[i - 1]) < release_key(recs[i]))) return false;
+        return true;
+    };
+    std::vector<RecordRelease> normalized;
+    std::span<const RecordRelease> records = release.records;
+    if (records.size() > 1 && !strictly_sorted(records)) {
+        normalized = normalized_releases(release.records);
+        records    = normalized;
+    }
     for (const auto& domain : assessment.placement.domains) {
         if (domain.placement.status == PoolAvailability::Ready) continue;
-        std::uint64_t bytes = 0;
-        for (const auto& record : records)
-            if (record.domain == domain.domain)
-                bytes += records_.pool(record.domain).resolve(record.allocation).bytes;
-        result.bytes.push_back(bytes);
+        result.bytes.push_back(domain_useful_credit(records_.pool(domain.domain), domain.domain,
+                                                    domain.placement, records));
     }
     if (assessment.metadata_shortage)
         result.metadata_objects = release.states.size() + release.pages.size() +
@@ -1435,17 +1497,22 @@ ContextTransaction ContextDirectory::prepare_maintenance(ContextReservation rese
                 {},
                 0,
                 0};
-            if (const auto state = states_.image_for_allocation(move.allocation)) {
-                copy.image_count = 1;
-                transaction.state_readers_.push_back(states_.pin_binding(*state));
-            }
+            bool found_page = false;
             for (const auto& history : pools_) {
                 const auto page = history->pages().page_for_allocation(move.allocation);
                 if (!page) continue;
+                found_page       = true;
                 copy.resource    = history_resource(page->pool_id);
                 copy.page_groups = 1;
                 transaction.page_readers_.push_back(
                     history->pages().pin_binding(*page, domain.rank, domain.memory));
+                break;
+            }
+            if (!found_page) {
+                if (const auto state = states_.image_for_allocation(move.allocation)) {
+                    copy.image_count = 1;
+                    transaction.state_readers_.push_back(states_.pin_binding(*state));
+                }
             }
             actions.operations.emplace_back(std::move(copy));
             if (domain.memory != ContextMemory::Device) continue;

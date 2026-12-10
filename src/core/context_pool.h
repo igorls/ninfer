@@ -83,6 +83,14 @@ enum class PoolAvailability {
     MaintenanceInProgress,
 };
 
+struct RecordClassShortage {
+    // Records demanded beyond currently free slots in this class (0 if class fits in assigned blocks).
+    std::size_t deficit_records = 0;
+    // Records in this class needed to reduce its required block count by 1 (0 if impossible).
+    std::size_t free_block_records = 0;
+    std::size_t records_per_block  = 0;
+};
+
 struct PoolAssessment {
     PoolAvailability status = PoolAvailability::InsufficientCapacity;
     std::uint64_t revision  = 0;
@@ -90,6 +98,9 @@ struct PoolAssessment {
     std::size_t move_count  = 0;
     // Whole-block excess after class packing; bounds reclaim ranking, not admission.
     std::size_t reclaim_bytes = 0;
+    std::size_t block_bytes   = 0;
+    // Populated when status == InsufficientCapacity; indexed by RecordClassId::index.
+    std::vector<RecordClassShortage> class_shortages;
 
     [[nodiscard]] bool feasible() const noexcept {
         return status == PoolAvailability::Ready || status == PoolAvailability::NeedsMaintenance;

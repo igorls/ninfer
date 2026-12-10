@@ -216,17 +216,22 @@ quote_release(const std::shared_ptr<ReclaimPlan>& evaluation,
 
 ContextReclaimPlan SessionImpl::plan_reclaim(std::span<const CheckpointHandle> allowed,
                                              std::span<const CheckpointHandle> excluded,
-                                             const ContextDemand& demand) const {
+                                             const ContextDemand& demand,
+                                             bool materialize_releases) const {
     ContextReclaimPlan result;
     result.impl_     = std::make_shared<ReclaimPlan>(*this, allowed, excluded, demand);
     result.inventory = result.impl_->facts.inventory;
     if (has_context_operation()) return result;
     const bool demote = host_context_enabled &&
                         (demand.empty() || demand.uses_memory(context::ContextMemory::Device));
-    auto selection = result.inventory->select();
+    std::optional<context::ReleaseInventory<ContextReleaseSet>::Selection<>> selection;
+    if (materialize_releases) selection.emplace(result.inventory->select());
     for (const auto& group : result.impl_->facts.groups) {
         if (demote) append_demotions(*this, group, excluded, demand, result.demotions);
-        if (auto quote = quote_release(result.impl_, group.sources, selection))
+        if (!materialize_releases) {
+            if (!group.released.empty() || group.sources.size() > 1)
+                result.releases.push_back({group.sources, {}, {}});
+        } else if (auto quote = quote_release(result.impl_, group.sources, *selection))
             result.releases.push_back(std::move(*quote));
     }
     return result;
@@ -235,10 +240,16 @@ ContextReclaimPlan SessionImpl::plan_reclaim(std::span<const CheckpointHandle> a
 context::ReleasePlan<ContextRelease, ContextReleaseSet>
 SessionImpl::plan_releases(std::span<const CheckpointHandle> allowed,
                            std::span<const CheckpointHandle> excluded,
-                           const ContextDemand& demand) const {
+                           const ContextDemand& demand, bool materialize_releases) const {
     auto evaluation = std::make_shared<ReclaimPlan>(*this, allowed, excluded, demand);
     context::ReleasePlan<ContextRelease, ContextReleaseSet> result{{}, evaluation->facts.inventory};
     if (has_context_operation()) return result;
+    if (!materialize_releases) {
+        for (const auto& group : evaluation->facts.groups)
+            if (!group.released.empty() || group.sources.size() > 1)
+                result.releases.push_back({group.sources, {}, {}});
+        return result;
+    }
     auto selection = result.inventory->select();
     for (const auto& group : evaluation->facts.groups)
         if (auto quote = quote_release(evaluation, group.sources, selection))
@@ -634,6 +645,24 @@ Session::demotion_work(const ContextDemotion& plan,
         impl_->directory.assess(host_demand(demotion_host_requirements(plan)), *released));
     work.insert(work.end(), moves.begin(), moves.end());
     return work;
+}
+
+std::uint64_t Session::context_residency_revision() const noexcept {
+    return impl_->directory.residency_revision();
+}
+
+ContextReclaimPlan Session::plan_reclaim(std::span<const CheckpointHandle> allowed,
+                                         std::span<const CheckpointHandle> excluded,
+                                         const ContextDemand& demand,
+                                         bool materialize_releases) const {
+    return impl_->plan_reclaim(allowed, excluded, demand, materialize_releases);
+}
+
+context::ReleasePlan<ContextRelease, ContextReleaseSet>
+Session::plan_releases(std::span<const CheckpointHandle> allowed,
+                       std::span<const CheckpointHandle> excluded, const ContextDemand& demand,
+                       bool materialize_releases) const {
+    return impl_->plan_releases(allowed, excluded, demand, materialize_releases);
 }
 
 } // namespace ninfer::models::qwen3_5

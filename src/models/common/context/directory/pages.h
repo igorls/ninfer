@@ -224,17 +224,67 @@ public:
         std::size_t bytes           = 0;
     };
 
+    static constexpr std::uint32_t kUnknownPosition = UINT32_MAX;
+    static constexpr std::uint32_t kMultiPosition   = UINT32_MAX - 1;
+    static constexpr std::size_t kResidencyLogSize  = 256;
+
+    struct ResidencyEvent {
+        std::uint64_t revision = 0;
+        PageId page{};
+        std::uint32_t position = kUnknownPosition;
+        std::uint32_t rank     = 0;
+        std::int32_t delta_missing = 0; // +1 on Device drop, -1 on Device restore
+        std::size_t bytes      = 0;
+        bool full_invalidate   = false;
+    };
+
     [[nodiscard]] bool valid(PageId) const noexcept;
     [[nodiscard]] std::uint32_t descriptor_index(PageId) const;
     [[nodiscard]] std::vector<std::uint32_t> ranks(PageId) const;
     [[nodiscard]] RestoreProbe probe_restore(PageId, std::uint32_t rank,
                                              std::uint32_t columns) const;
+    [[nodiscard]] std::uint32_t logical_position(PageId) const noexcept;
+    void note_logical_position(PageId, std::uint32_t position) noexcept;
+    [[nodiscard]] std::uint64_t residency_revision() const noexcept { return residency_revision_; }
+    // Invokes fn(const ResidencyEvent&) for every event with revision > since.
+    // Returns false if the delta log wrapped or contains a full invalidation (caller must rescan).
+    template <class Fn>
+    [[nodiscard]] bool visit_residency_events_since(std::uint64_t since, Fn&& fn) const {
+        if (since == residency_revision_) return true;
+        if (since > residency_revision_ || residency_revision_ - since > kResidencyLogSize ||
+            residency_log_.empty())
+            return false;
+        const auto count = static_cast<std::size_t>(residency_revision_ - since);
+        if (count > residency_log_count_) return false;
+        const auto start = (residency_log_head_ + kResidencyLogSize - count) % kResidencyLogSize;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& ev = residency_log_[(start + i) % kResidencyLogSize];
+            if (ev.full_invalidate) return false;
+            fn(ev);
+        }
+        return true;
+    }
     [[nodiscard]] std::size_t drop_redundant_host_replicas(std::span<const PageId> excluded = {});
     [[nodiscard]] ContextRecordBinding physical(PageId, std::uint32_t rank) const;
     [[nodiscard]] ContextRecordBinding prepared_physical(PageId, std::uint32_t rank) const;
     [[nodiscard]] std::optional<PageId> page_for_allocation(AllocationId) const noexcept;
     [[nodiscard]] ContextRecordBinding host_binding(PageId, std::uint32_t rank) const;
+    struct DemotionPageProbe {
+        bool eligible               = false;
+        bool on_host                = false;
+        std::size_t copy_bytes      = 0;
+        std::uint32_t added_records = 0;
+    };
+
     [[nodiscard]] std::vector<RecordRelease> records(PageId, ContextMemory) const;
+    void append_records(PageId, ContextMemory, std::vector<RecordRelease>& out) const;
+    void append_all_records(PageId, std::vector<RecordRelease>& out) const;
+    void collect_all_records(std::span<const PageId>, std::vector<RecordRelease>& out) const;
+    void filter_releasable_with_history_refs(std::span<const PageId> candidates,
+                                             std::span<const std::uint32_t> counts,
+                                             std::vector<PageId>& out) const;
+    [[nodiscard]] DemotionPageProbe probe_demotion(PageId,
+                                                   std::vector<RecordRelease>& out_records) const;
     [[nodiscard]] bool device_resident(PageId) const;
     [[nodiscard]] bool host_resident(PageId) const;
     [[nodiscard]] bool device_covers(PageId, std::uint32_t columns) const;
@@ -283,6 +333,7 @@ public:
     [[nodiscard]] std::uint32_t active_history_references(PageId) const;
     [[nodiscard]] std::uint32_t protected_columns(PageId) const;
     [[nodiscard]] std::uint32_t source_pins(PageId) const;
+    [[nodiscard]] bool can_release_with_history_refs(PageId, std::uint32_t removed_refs) const;
     [[nodiscard]] bool can_pin_source(PageId) const noexcept;
     void retain_active_reference(PageId);
     void release_active_reference(PageId);
@@ -361,11 +412,12 @@ private:
         Coverage required;
         Coverage protections;
         std::vector<Part> parts;
-        std::uint32_t first_table = UINT32_MAX;
-        bool destination_pinned   = false;
-        bool occupied             = false;
-        bool reserved             = false;
-        bool retiring_metadata    = false;
+        std::uint32_t first_table      = UINT32_MAX;
+        std::uint32_t logical_position = kUnknownPosition;
+        bool destination_pinned        = false;
+        bool occupied                  = false;
+        bool reserved                  = false;
+        bool retiring_metadata         = false;
 
         [[nodiscard]] std::uint32_t readers() const noexcept;
         [[nodiscard]] bool pending() const noexcept;
@@ -401,6 +453,14 @@ private:
     std::uint32_t occupied_        = 0;
     std::uint32_t reserved_        = 0;
     std::uint32_t next_generation_ = 1;
+    std::uint64_t residency_revision_ = 1;
+    std::vector<ResidencyEvent> residency_log_;
+    std::size_t residency_log_head_  = 0;
+    std::size_t residency_log_count_ = 0;
+
+    void record_residency_event(PageId page, std::uint32_t pos, std::uint32_t rank,
+                                std::int32_t delta_missing, std::size_t bytes) noexcept;
+    void record_residency_invalidation() noexcept;
 };
 
 } // namespace ninfer::models::context

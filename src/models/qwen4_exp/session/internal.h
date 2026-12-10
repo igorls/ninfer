@@ -153,6 +153,8 @@ struct Demotion {
     std::array<std::vector<context::PageId>, 2> pages;
     std::array<std::vector<PageVersion>, 2> page_versions;
     std::vector<CheckpointHandle> records;
+    // Same-cohort eligible overflow pages (single-pool) for bounded Execution headroom expansion.
+    std::vector<context::PageId> headroom_extra_pages;
 
     [[nodiscard]] bool empty() const {
         return images.empty() && pages[0].empty() && pages[1].empty();
@@ -355,10 +357,14 @@ public:
     [[nodiscard]] ContextDemotion combine_demotions(std::span<const ContextDemotion>) const;
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
                                                   std::span<const CheckpointHandle>,
-                                                  const ContextDemand&) const;
+                                                  const ContextDemand&,
+                                                  bool materialize_releases = true) const;
     [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
     plan_releases(std::span<const CheckpointHandle>, std::span<const CheckpointHandle>,
-                  const ContextDemand&) const;
+                  const ContextDemand&, bool materialize_releases = true) const;
+    [[nodiscard]] ContextDemotion
+    expand_demotion_for_headroom(const ContextDemotion&, std::uint32_t target_pages,
+                                 const ContextReleaseSet& host_released = {}) const;
     [[nodiscard]] runtime::ContextStart
     start_demote(const ContextDemotion&, std::span<const CheckpointHandle> host_victims);
     [[nodiscard]] PhysicalUsageSnapshot usage() const noexcept;

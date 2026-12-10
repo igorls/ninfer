@@ -210,6 +210,12 @@ public:
 
     [[nodiscard]] std::size_t pool_count() const noexcept { return pools_.size(); }
 
+    [[nodiscard]] std::uint64_t residency_revision() const noexcept {
+        std::uint64_t rev = states_.residency_revision();
+        for (const auto& entry : pools_) rev += entry->pages().residency_revision();
+        return rev;
+    }
+
     [[nodiscard]] ContextAssessment assess(const ContextDemand&,
                                            const ContextReleaseSet& = {}) const;
     [[nodiscard]] ContextReserveResult reserve(const ContextDemand&);
