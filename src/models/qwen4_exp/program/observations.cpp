@@ -9,6 +9,7 @@ RankExecutionObservation RankProgramImpl::retirement_observation() const noexcep
     const auto peak            = std::max({resources.workspace.peak_used(),
                                 resources.vision ? resources.vision->workspace_peak_bytes() : 0,
                                 graphs ? graphs->workspace_peak() : 0,
+                                prefill_graphs ? prefill_graphs->workspace_peak() : 0,
                                 overlay_graphs ? overlay_graphs->workspace_peak() : 0});
     out.expert_upload_bytes    = resources.experts ? resources.experts->uploaded_bytes() : 0;
     out.ple_upload_bytes       = resources.ple_upload ? resources.ple_upload->uploaded_bytes() : 0;
@@ -48,6 +49,7 @@ RankMemoryUsage RankProgramImpl::observe_resources() const {
     const auto peak = std::max({resources.workspace.peak_used(),
                                 resources.vision ? resources.vision->workspace_peak_bytes() : 0,
                                 graphs ? graphs->workspace_peak() : 0,
+                                prefill_graphs ? prefill_graphs->workspace_peak() : 0,
                                 overlay_graphs ? overlay_graphs->workspace_peak() : 0});
     out.workspace   = {resources.workspace.used(), std::max(workspace_lifetime_peak, peak), peak};
     if (resources.vision) {
@@ -99,9 +101,11 @@ void RankProgramImpl::reset_measurement_peaks() noexcept {
         std::max({workspace_lifetime_peak, resources.workspace.peak_used(),
                   resources.vision ? resources.vision->workspace_peak_bytes() : 0,
                   graphs ? graphs->workspace_peak() : 0,
+                  prefill_graphs ? prefill_graphs->workspace_peak() : 0,
                   overlay_graphs ? overlay_graphs->workspace_peak() : 0});
     resources.workspace.reset_peak();
     if (graphs) graphs->reset_workspace_peak();
+    if (prefill_graphs) prefill_graphs->reset_workspace_peak();
     if (overlay_graphs) overlay_graphs->reset_workspace_peak();
     if (resources.vision) resources.vision->reset_peaks();
 }

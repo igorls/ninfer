@@ -271,4 +271,71 @@ void GraphInputs::stage_commit(std::uint32_t rows, std::uint32_t width) {
                {source.data, source.bytes(), p.cuda.device()}, p.cuda);
 }
 
+execution::BatchView GraphInputs::stage_packed_prefill(std::uint32_t tokens, std::uint32_t visible,
+                                                       ops::RaggedSequenceView& ragged) {
+    auto& r           = owner_.resources;
+    const auto count  = dimension(tokens);
+    const auto layout = packed_input_view(*r.buffers().packed_main, count, 1);
+    const auto host   = [&]<typename T>(const TensorRegion& region) {
+        const auto tensor = owner_.host_tensor(region);
+        return std::span(static_cast<T*>(tensor.data), tensor.numel());
+    };
+    const auto i32 = [&](const TensorRegion& region) {
+        return host.operator()<std::int32_t>(region);
+    };
+    auto ids          = i32(layout.ids);
+    auto positions    = i32(layout.positions);
+    auto rope         = i32(layout.rope_positions);
+    auto offsets      = i32(layout.cu_seqlens);
+    auto lengths      = i32(layout.seq_lengths);
+    auto table_rows   = i32(layout.table_rows);
+    auto sources      = host.operator()<std::int64_t>(layout.source_offsets);
+    auto destinations = host.operator()<std::int64_t>(layout.destination_offsets);
+    auto* overlay_dst =
+        static_cast<ops::RowOverlayBinding*>(owner_.host_tensor(layout.row_overlays).data);
+
+    const auto eos  = owner_.parameters.profile->config.text.ple.eos;
+    const auto base = visible > tokens ? visible - tokens : 0U;
+    lengths[0]      = count;
+    sources[0]      = state_offsets_.at(0);
+    destinations[0] = state_offsets_.at(0);
+    table_rows[0]   = 0;
+    overlay_dst[0]  = ops::RowOverlayBinding{};
+    if (layout.raw_tail) {
+        auto tail = i32(*layout.raw_tail);
+        tail[0]   = eos;
+        tail[1]   = eos;
+        host.operator()<std::int64_t>(*layout.raw_tail_offsets)[0] = 0;
+    }
+    for (std::uint32_t j = 0; j < tokens; ++j) {
+        const auto position = static_cast<std::int32_t>(base + j);
+        ids[j]              = eos;
+        positions[j]        = position;
+        for (std::size_t axis = 0; axis < 3; ++axis) rope[j + count * axis] = position;
+    }
+    ops::populate_ragged_host_metadata(lengths, offsets, lengths, i32(layout.token_to_seq));
+    copy_bytes(
+        layout.ingress.bind(r.persistent()),
+        r.ingress().subspan(layout.ingress.offset - r.buffers().host_region.offset,
+                            layout.ingress.bytes),
+        owner_.cuda);
+    ragged = {r.tensor(layout.cu_seqlens), r.tensor(layout.seq_lengths),
+              r.tensor(layout.token_to_seq), offsets};
+    return {.tokens              = count,
+            .batch               = 1,
+            .ids                 = r.tensor(layout.ids),
+            .positions           = r.tensor(layout.positions),
+            .rope_positions      = r.tensor(layout.rope_positions),
+            .valid_columns       = ragged.cu_seqlens.slice(0, 1, 1),
+            .source_offsets      = r.tensor(layout.source_offsets),
+            .destination_offsets = r.tensor(layout.destination_offsets),
+            .table_rows          = r.tensor(layout.table_rows),
+            .base_positions      = {},
+            .record_offsets      = ragged.cu_seqlens.slice(0, 0, 1),
+            .max_visible_tokens  = std::max(visible, tokens),
+            .live_rows           = {},
+            .active_tokens       = tokens,
+            .row_overlays        = r.tensor(layout.row_overlays)};
+}
+
 } // namespace ninfer::models::qwen4_exp::detail

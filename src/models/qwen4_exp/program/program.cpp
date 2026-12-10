@@ -66,6 +66,7 @@ RankProgramImpl::~RankProgramImpl() {
     } catch (const std::logic_error&) { std::terminate(); } catch (...) {
     }
     overlay_graphs.reset();
+    prefill_graphs.reset();
     graphs.reset();
     for (auto& resident : bindings)
         if (resident) retire_vision(*resident);

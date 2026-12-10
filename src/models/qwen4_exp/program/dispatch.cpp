@@ -400,9 +400,9 @@ void RankProgramImpl::retire_compute() {
     observation.gpu = compute->gpu;
     const auto work = ExecutionTypes::describe_work(compute->request.work);
     if (compute->attention.forwards) observation.attention = {work.kind, compute->attention};
-    observation.path = !compute->graph     ? ExecutionPath::Eager
-                       : resources.experts ? ExecutionPath::Mixed
-                                           : ExecutionPath::Graph;
+    observation.path = !(compute->graph || compute->prefill_graph) ? ExecutionPath::Eager
+                       : resources.experts                         ? ExecutionPath::Mixed
+                                                                   : ExecutionPath::Graph;
     compute.reset();
     events.emplace_back(runtime::DeviceRetired{ticket, command, observation});
 }

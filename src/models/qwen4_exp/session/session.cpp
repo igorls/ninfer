@@ -174,7 +174,10 @@ void SessionImpl::cleanup() noexcept {
 
 std::uint32_t SessionImpl::window_end(const Sequence& s, std::uint32_t begin,
                                       std::uint32_t end) const {
-    end = std::min(end, begin + shape.prefill_chunk);
+    const bool competing_decode = std::ranges::any_of(sequences, [&](const auto& other) {
+        return other && other.get() != &s && other->phase == Phase::Active;
+    });
+    end = std::min(end, begin + adaptive_prefill_chunk(shape.prefill_chunk, competing_decode));
     if (s.capture && s.next_capture < s.captures.size())
         end = std::min(end, s.captures[s.next_capture].frontier);
     if (s.request->vision && begin < s.request->summary.prompt_tokens && begin < end)

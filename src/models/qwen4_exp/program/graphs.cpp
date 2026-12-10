@@ -7,8 +7,11 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace ninfer::models::qwen4_exp::detail {
 
@@ -385,6 +388,97 @@ void warmup_target(RankProgramImpl& p, execution::BatchView batch,
     if (!p.host_ple) p.gpu_timer.end_target();
 }
 
+void prefill_graph_body(RankProgramImpl& p, const PackedInputLayout& layout,
+                        const execution::BatchView& batch,
+                        const ops::RaggedSequenceView& ragged) {
+    const auto& io = p.resources.buffers();
+    p.prepare_packed_device_ple(layout, batch, ragged);
+    Tensor dflash2_features;
+    if (p.parameters.dflash2_drafter && io.dflash2) {
+        dflash2_features = p.device_tensor(io.dflash2->prefill_features).slice(1, 0, batch.tokens);
+    }
+    const execution::TextExecution execution{p.resources.workspace,
+                                             *p.resources.states,
+                                             *p.resources.main,
+                                             nullptr,
+                                             {},
+                                             {},
+                                             {},
+                                             p.route_trace ? &*p.route_trace : nullptr,
+                                             nullptr,
+                                             nullptr,
+                                             {},
+                                             HiddenStateTapPoint::PostLayer,
+                                             dflash2_features,
+                                             nullptr,
+                                             {},
+                                             false,
+                                             {},
+                                             nullptr,
+                                             false,
+                                             {}};
+    auto sample = p.device_tensor(io.prefill_sample).slice(1, 0, batch.tokens);
+    Tensor conditioning;
+    if (p.parameters.mtp && io.prefill_conditioning) {
+        conditioning = p.device_tensor(*io.prefill_conditioning).slice(1, 1, batch.tokens);
+    }
+    {
+        execution::TextRun run(p.parameters, execution, batch,
+                               execution::PackedPrefillState{ragged}, p.cuda);
+        run.stem();
+        for (std::uint32_t layer = 0; layer < p.parameters.text.layers.size(); ++layer) {
+            if (layer == p.parameters.profile->config.text.ple.layer) {
+                p.ple_ready.wait(p.cuda.stream());
+                run.consume_ple(p.device_embedding(batch.tokens, 1));
+            }
+            run.mixer(layer);
+            run.resident_moe(layer);
+            run.combine(layer);
+        }
+        run.finish({sample, conditioning});
+    }
+    ops::scatter_ragged_last_columns(sample.slice(1, 0, batch.tokens), ragged,
+                                     p.resources.states->sample_hidden(batch.destination_offsets),
+                                     p.cuda);
+}
+
+struct PrefillWarmupKey {
+    int device_index          = -1;
+    std::uint32_t width       = 0;
+    ops::ContextBucket bucket = ops::ContextBucket::K2;
+    auto operator<=>(const PrefillWarmupKey&) const = default;
+};
+
+std::mutex g_prefill_warmup_mutex;
+std::set<PrefillWarmupKey> g_prefill_warmed;
+
+bool prefill_warmup_done(PrefillWarmupKey key) {
+    std::lock_guard lock(g_prefill_warmup_mutex);
+    return g_prefill_warmed.contains(key);
+}
+
+void mark_prefill_warmup_done(PrefillWarmupKey key) {
+    std::lock_guard lock(g_prefill_warmup_mutex);
+    g_prefill_warmed.insert(key);
+}
+
+void warmup_prefill_width(RankProgramImpl& p, std::uint32_t width) {
+    const auto device_index   = p.device.device().index();
+    const auto& io            = p.resources.buffers();
+    const auto layout         = packed_input_view(*io.packed_main, dimension(width), 1);
+    const auto warmup_buckets = prefill_graph_warmup_buckets(width, p.shape.max_context);
+    for (const auto bucket : warmup_buckets) {
+        const PrefillWarmupKey key{device_index, width, bucket};
+        if (prefill_warmup_done(key)) continue;
+        const auto visible = std::min(p.shape.max_context, ops::context_bucket_tokens(bucket));
+        ops::RaggedSequenceView ragged;
+        const auto batch = p.graph_inputs->stage_packed_prefill(width, visible, ragged);
+        prefill_graph_body(p, layout, batch, ragged);
+        p.resources.synchronize();
+        mark_prefill_warmup_done(key);
+    }
+}
+
 GraphPreparationSample prepare_graph_suite(RankProgramImpl& p,
                                            std::unique_ptr<models::DecodeGraphSuite>& suite,
                                            GraphPreparationMode mode,
@@ -542,15 +636,91 @@ GraphPreparationSample prepare_graph_suite(RankProgramImpl& p,
                               const SectionRecorder& counts) {
             p.execute_dflash2_commit(main.batch, main.tokens, true, counts);
         };
-    suite->prepare(*p.resources.plan.batches, *p.resources.plan.decode_routes, observation,
-                   bindings);
-    observation.checkpoint();
-    p.graph_inputs.reset();
-    p.initialize_shortlist();
-    return observation.sample();
+    try {
+        suite->prepare(*p.resources.plan.batches, *p.resources.plan.decode_routes, observation,
+                       bindings);
+        if (!overlay_plan) {
+            auto prefill = std::make_unique<PrefillGraphSuite>();
+            prefill->prepare(p, observation);
+            if (prefill->graph_count() > 0) p.prefill_graphs = std::move(prefill);
+            p.resources.workspace.reset_peak();
+        }
+        observation.checkpoint();
+        p.graph_inputs.reset();
+        p.initialize_shortlist();
+        return observation.sample();
+    } catch (...) {
+        p.resources.synchronize();
+        if (!overlay_plan) p.prefill_graphs.reset();
+        suite.reset();
+        p.resources.workspace.reset_peak();
+        p.graph_inputs.reset();
+        try {
+            p.initialize_shortlist();
+        } catch (...) {}
+        throw;
+    }
 }
 
 } // namespace
+
+void PrefillGraphSuite::prepare(RankProgramImpl& p, GraphPreparation& observation) {
+    if (!entries_.empty()) throw std::logic_error("Qwen4Exp prefill graphs are already prepared");
+    const auto support = p.prefill_graph_support();
+    if (!prefill_graphs_supported(support)) return;
+    auto widths = prefill_graph_widths(p.shape.prefill_chunk);
+    if (widths.empty()) return;
+    p.resources.select_batch(1);
+    if (!observation.capturing()) {
+        for (const auto width : widths) warmup_prefill_width(p, width);
+        return;
+    }
+    // On normal Device-PLE startup, GraphPreparationMode::Warmup already warmed every
+    // representative (device, width, bucket) key so this loop is a no-op. If the engine started
+    // with Host PLE and switched via set_ple_residency(Host -> Device), warm representative
+    // buckets once per device before the first capture.
+    for (const auto width : widths) warmup_prefill_width(p, width);
+
+    std::map<PrefillGraphKey, Entry> built;
+    const auto& io = p.resources.buffers();
+    for (const auto width : widths) {
+        const auto layout  = packed_input_view(*io.packed_main, dimension(width), 1);
+        const auto buckets = prefill_graph_buckets(width, p.shape.max_context);
+        buckets.for_each([&](ops::ContextBucket bucket) {
+            const auto visible = std::min(p.shape.max_context, ops::context_bucket_tokens(bucket));
+            ops::RaggedSequenceView ragged;
+            const auto batch = p.graph_inputs->stage_packed_prefill(width, visible, ragged);
+            p.resources.workspace.reset_peak();
+            DecodeGraphDefinition definition;
+            definition.capture(p.cuda.stream(),
+                               [&] { prefill_graph_body(p, layout, batch, ragged); });
+            Entry entry;
+            entry.executable.instantiate(definition);
+            definition.reset();
+            entry.executable.upload(p.cuda.stream());
+            entry.workspace_bytes = p.resources.workspace.peak_used();
+            built.emplace(PrefillGraphKey{width, bucket}, std::move(entry));
+        });
+    }
+    widths_         = std::move(widths);
+    entries_        = std::move(built);
+    workspace_peak_ = 0;
+}
+
+PrefillGraphSuite::Entry* PrefillGraphSuite::find(PrefillGraphKey key) noexcept {
+    const auto it = entries_.find(key);
+    return it == entries_.end() ? nullptr : &it->second;
+}
+
+const PrefillGraphSuite::Entry* PrefillGraphSuite::find(PrefillGraphKey key) const noexcept {
+    const auto it = entries_.find(key);
+    return it == entries_.end() ? nullptr : &it->second;
+}
+
+void PrefillGraphSuite::launch(Entry& entry, CudaExecutionView cuda) {
+    entry.executable.launch(cuda.stream());
+    workspace_peak_ = std::max(workspace_peak_, entry.workspace_bytes);
+}
 
 GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode mode) {
     if (!shape.cuda_graph) return {};
@@ -613,6 +783,7 @@ void RankProgramImpl::release_graphs() {
     resources.synchronize();
     overlay_graphs.reset();
     overlay_graph_plan.reset();
+    prefill_graphs.reset();
     graphs.reset();
     graph_inputs.reset();
 }

@@ -72,6 +72,15 @@ bool needs_dflash2_replay_context(const detail::SessionImpl& p, const detail::Se
     const std::uint64_t window = dflash2->sliding_window;
     return end >= s.replay_target || std::uint64_t(s.replay_target - end) < window;
 }
+bool has_competing_decode_lane(const detail::SessionImpl& p) noexcept {
+    return std::ranges::any_of(p.sequences, [](const auto& seq) {
+        return seq && seq->phase == detail::Phase::Active;
+    });
+}
+
+std::uint32_t effective_prefill_chunk(const detail::SessionImpl& p) noexcept {
+    return adaptive_prefill_chunk(p.shape.prefill_chunk, has_competing_decode_lane(p));
+}
 } // namespace
 
 // Fork: opt-in multi-sequence packed prefill. Default Chat/Anthropic/Responses requests set
@@ -80,8 +89,9 @@ bool needs_dflash2_replay_context(const detail::SessionImpl& p, const detail::Se
 // /v1/score) set allow_packed_prefill=true so eligible branches coalesce up to max_concurrency.
 runtime::PrefillBudgetPolicy Session::prefill_budget_policy() const noexcept {
     const auto& shape = impl_->shape;
-    return {.max_tokens_global           = shape.prefill_chunk,
-            .max_tokens_per_placement    = shape.prefill_chunk,
+    const auto chunk  = effective_prefill_chunk(*impl_);
+    return {.max_tokens_global           = chunk,
+            .max_tokens_per_placement    = chunk,
             .max_sequences_per_step      = shape.max_concurrency,
             .max_sequences_per_placement = shape.max_concurrency};
 }
@@ -132,7 +142,7 @@ Session::start_prefill(std::span<const SequenceHandle> members,
     std::vector<std::uint32_t> ends;
     ends.reserve(members.size());
     const auto mark         = p.next_membership_mark();
-    std::uint32_t remaining = p.shape.prefill_chunk;
+    std::uint32_t remaining = effective_prefill_chunk(p);
     for (std::size_t b = 0; b < members.size(); ++b) {
         auto& s = p.sequence(members[b]);
         if (s.phase != detail::Phase::Prefill || !s.permit ||

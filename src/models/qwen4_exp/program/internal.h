@@ -3,12 +3,14 @@
 #include "runtime/observability/gpu_timing.h"
 
 #include "models/qwen4_exp/program/program.h"
+#include "models/qwen4_exp/program/graph_preparation.h"
 #include "models/qwen4_exp/program/resources.h"
 #include "models/qwen4_exp/program/ple_pipeline.h"
 #include "models/qwen4_exp/program/graph_inputs.h"
 #include "models/qwen4_exp/program/graph_kernels.h"
 #include "models/qwen4_exp/execution/text.h"
 #include "models/qwen4_exp/execution/mtp.h"
+#include "core/decode_graph.h"
 #include "models/common/grammar_mask_upload.h"
 #include "models/common/graph/suite.h"
 #include "models/common/qwen/vision/vision.h"
@@ -16,6 +18,7 @@
 #include "ninfer/ops/sampling.h"
 
 #include <deque>
+#include <map>
 #include <vector>
 
 namespace ninfer::models::qwen4_exp::detail {
@@ -56,6 +59,31 @@ struct PackedPrefill {
     ops::RaggedSequenceView ragged;
 };
 
+class RankProgramImpl;
+
+class PrefillGraphSuite {
+public:
+    struct Entry {
+        DecodeGraphExecutable executable;
+        std::size_t workspace_bytes = 0;
+    };
+
+    void prepare(RankProgramImpl&, GraphPreparation&);
+    [[nodiscard]] Entry* find(PrefillGraphKey) noexcept;
+    [[nodiscard]] const Entry* find(PrefillGraphKey) const noexcept;
+    void launch(Entry&, CudaExecutionView);
+
+    [[nodiscard]] std::span<const std::uint32_t> widths() const noexcept { return widths_; }
+    [[nodiscard]] std::size_t graph_count() const noexcept { return entries_.size(); }
+    [[nodiscard]] std::size_t workspace_peak() const noexcept { return workspace_peak_; }
+    void reset_workspace_peak() noexcept { workspace_peak_ = 0; }
+
+private:
+    std::vector<std::uint32_t> widths_;
+    std::map<PrefillGraphKey, Entry> entries_;
+    std::size_t workspace_peak_ = 0;
+};
+
 struct ComputeFrame {
     runtime::ExecutionRequest<ExecutionTypes> request;
     ComputePhase phase = ComputePhase::Prepare;
@@ -67,6 +95,7 @@ struct ComputeFrame {
     std::unique_ptr<execution::TextRun> run;
     models::DecodeGraphSuite* active_graphs = nullptr;
     models::TargetGraphBody* graph          = nullptr;
+    PrefillGraphSuite::Entry* prefill_graph = nullptr;
     std::optional<speculative::RoundRoute> graph_route;
     TargetReplay target_replay;
     execution::BatchView batch;
@@ -159,6 +188,10 @@ public:
                                                              std::int32_t tokens, bool history,
                                                              ops::RaggedSequenceView&);
     void prepare_packed_device_ple(const PackedInputLayout&);
+    void prepare_packed_device_ple(const PackedInputLayout&, const execution::BatchView&,
+                                   const ops::RaggedSequenceView&);
+    [[nodiscard]] PrefillGraphSupport prefill_graph_support() const noexcept;
+    [[nodiscard]] PrefillGraphSuite::Entry* select_prefill_graph() noexcept;
     void align_packed_mtp();
     void align_mtp(std::span<const WorkRow>, std::uint32_t tokens, const Tensor& previous,
                    const Tensor& conditioning, std::optional<models::vision::EmbeddingView>);
@@ -226,6 +259,7 @@ public:
     PinnedHostBuffer draft_output;
     const ExecutionShape& shape;
     std::unique_ptr<models::DecodeGraphSuite> graphs;
+    std::unique_ptr<PrefillGraphSuite> prefill_graphs;
     std::unique_ptr<models::DecodeGraphSuite> overlay_graphs;
     std::optional<OverlayGraphPlan> overlay_graph_plan;
     std::unique_ptr<GraphInputs> graph_inputs;

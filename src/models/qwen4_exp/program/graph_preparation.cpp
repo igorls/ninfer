@@ -2,6 +2,11 @@
 #include "models/qwen4_exp/program/internal.h"
 #include "core/startup.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <stdexcept>
+#include <string_view>
+
 namespace ninfer::models::qwen4_exp {
 namespace {
 
@@ -13,6 +18,66 @@ ple::disk::TableGeometry ple_table_geometry(const PleTable& table) {
 }
 
 } // namespace
+
+bool prefill_graph_env_disabled() noexcept {
+    if (const char* env = std::getenv("CUDA_GRAPH_DISABLE");
+        env != nullptr && std::string_view(env) == "1")
+        return true;
+    return false;
+}
+
+bool prefill_graphs_supported(const PrefillGraphSupport& support) noexcept {
+    return support.cuda_graph && support.generation_purpose && support.device_ple &&
+           support.resident_experts && support.single_rank && support.prefill_chunk > 0 &&
+           support.max_context > 0 && support.prefill_chunk <= support.max_context;
+}
+
+std::vector<std::uint32_t> prefill_graph_widths(std::uint32_t prefill_chunk) {
+    if (prefill_chunk == 0) return {};
+    if (prefill_chunk > kAdaptiveConcurrentPrefillChunk)
+        return {kAdaptiveConcurrentPrefillChunk, prefill_chunk};
+    return {prefill_chunk};
+}
+
+ops::ContextBucketRange prefill_graph_buckets(std::uint32_t width, std::uint32_t max_context) {
+    if (width == 0 || max_context == 0 || width > max_context) {
+        throw std::invalid_argument("prefill graph bucket range requires 1 <= width <= max_context");
+    }
+    return {ops::select_context_bucket(width), ops::select_context_bucket(max_context)};
+}
+
+std::vector<ops::ContextBucket> prefill_graph_warmup_buckets(std::uint32_t width,
+                                                             std::uint32_t max_context) {
+    const auto range = prefill_graph_buckets(width, max_context);
+    std::vector<ops::ContextBucket> buckets;
+    buckets.reserve(3);
+    buckets.push_back(range.first);
+    if (range.first < ops::ContextBucket::K8 && ops::ContextBucket::K8 < range.last)
+        buckets.push_back(ops::ContextBucket::K8);
+    if (range.last != range.first) buckets.push_back(range.last);
+    return buckets;
+}
+
+std::optional<PrefillGraphKey>
+select_prefill_graph_key(const PrefillGraphRequest& request,
+                         std::span<const std::uint32_t> captured_widths,
+                         std::uint32_t max_context) {
+    if (!request.graphs_ready || !request.is_prefill || !request.packed_mode || request.host_ple ||
+        request.offloaded_experts || request.parallel || request.any_subspace || request.any_lora) {
+        return std::nullopt;
+    }
+    if (request.segments != 1 || request.tokens == 0 || request.visible < request.tokens ||
+        max_context == 0 || request.visible > max_context) {
+        return std::nullopt;
+    }
+    if (std::ranges::find(captured_widths, request.tokens) == captured_widths.end()) {
+        return std::nullopt;
+    }
+    const auto bucket = ops::select_context_bucket(request.visible);
+    const auto range  = prefill_graph_buckets(request.tokens, max_context);
+    if (bucket < range.first || bucket > range.last) return std::nullopt;
+    return PrefillGraphKey{request.tokens, bucket};
+}
 
 GraphPreparationPlan describe_graph_preparation(const EngineOptions& options,
                                                 const BatchExecutionPlan& batches,
