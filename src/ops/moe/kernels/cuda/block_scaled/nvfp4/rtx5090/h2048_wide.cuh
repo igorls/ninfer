@@ -125,6 +125,71 @@ __global__ void index_routes(const int* ids, ExpertSubsetKind subset, const int*
     g.inverse[a]          = packed;
 }
 
+// Cooperative fused count_tiles + scan_tiles + index_routes for T > 64.
+// Replaces 3 launches with 1 cooperative launch, eliminates global atomic contention on
+// g.cursors, and produces deterministic tile-ordered packed assignments.
+__global__ __launch_bounds__(E) void group_tiles_coop_h2048(
+    const int* ids, ExpertSubsetKind subset, const int* mask, block_scaled::Groups g,
+    int* gate_cursor, int* down_cursor, int* histograms, int assignments, int tiles, int columns) {
+    static_assert(kHistogramAssignments <= 32767);
+    __shared__ int smem_counts[E];
+    __shared__ int smem_global_base[E];
+    __shared__ int smem_tile_base[E];
+    __shared__ int scan_counts[E / 32];
+    __shared__ std::int16_t smem_ranks[kHistogramAssignments];
+
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int tile_idx = static_cast<int>(blockIdx.x);
+    const int begin    = tile_idx * kHistogramAssignments;
+    const int tile_len = min(kHistogramAssignments, assignments - begin);
+    if (!tid) pdl::trigger_dependents();
+
+    // Phase 1: per-tile shared histogram + local intra-tile rank (zero global atomics).
+    smem_counts[tid] = 0;
+    __syncthreads();
+    for (int i = tid; i < tile_len; i += E) {
+        const int e   = ids[begin + i];
+        smem_ranks[i] = expert_in_subset(subset, mask, e)
+                            ? static_cast<std::int16_t>(atomicAdd(smem_counts + e, 1))
+                            : static_cast<std::int16_t>(-1);
+    }
+    __syncthreads();
+    histograms[static_cast<std::int64_t>(tile_idx) * E + tid] = smem_counts[tid];
+
+    cooperative_groups::this_grid().sync();
+
+    // Phase 2: reduce tile histograms into total count and exclusive per-tile prefix.
+    int total  = 0;
+    int before = 0;
+    for (int t = 0; t < tiles; ++t) {
+        const int c = histograms[static_cast<std::int64_t>(t) * E + tid];
+        if (t < tile_idx) before += c;
+        total += c;
+    }
+    const int end_off     = small_batch::inclusive_scan_256(total, scan_counts);
+    const int base_off    = end_off - total;
+    smem_global_base[tid] = base_off;
+    smem_tile_base[tid]   = base_off + before;
+    if (tile_idx == 0) {
+        publish_groups(g, total, columns, gate_cursor, down_cursor);
+    }
+    const int tokens      = assignments / K;
+    const bool any_active = __syncthreads_or(total > 0);
+    const bool all_full   = __syncthreads_and(total == 0 || total == tokens);
+    const bool ordered    = any_active && all_full;
+
+    // Phase 3: deterministic scatter with zero global atomics.
+    for (int i = tid; i < tile_len; i += E) {
+        const int a = begin + i;
+        const int r = static_cast<int>(smem_ranks[i]);
+        const int packed =
+            r >= 0 ? (ordered ? smem_global_base[ids[a]] + a / K : smem_tile_base[ids[a]] + r)
+                   : -1;
+        g.inverse[a] = packed;
+        if (packed >= 0) g.assignments[packed] = a;
+    }
+}
+
 // Quantize BF16 x -> NVFP4 BEFORE pdl::wait_for_dependencies(), hiding quantization behind
 // route+group; trigger Gate PDL only after wait so groups & work_cursor are visible.
 __global__ void prepare_tma_a4_input(const __nv_bfloat16* x, std::uint8_t* input_codes,

@@ -588,13 +588,7 @@ int validation(DeviceContext& device) {
 }
 
 int zero_workspace(DeviceContext& device) {
-    Fixture f(4, 3, 2048, 0, Pattern::Dyadic);
-    f.reset(0, std::array{2048, 191, 0}, std::array{4, 2, 0});
     const auto cuda = device.execution_view();
-    MemoryArena workspace({nullptr, 0, cuda.device()});
-    if (ops::qsa_indexer_workspace_capacity_bytes(f.bucket, f.B, 1, f.T) != 0) return 1;
-
-    // Device VA with no mapping makes any accidental Q, key or table read fault.
     CUmemAllocationProp properties{};
     properties.type         = CU_MEM_ALLOCATION_TYPE_PINNED;
     properties.location     = {CU_MEM_LOCATION_TYPE_DEVICE, cuda.device().index()};
@@ -603,29 +597,47 @@ int zero_workspace(DeviceContext& device) {
         cuMemGetAllocationGranularity(&granularity, &properties,
                                       CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS)
         throw std::runtime_error("unable to query device VA granularity for K2");
-    const auto bytes =
-        std::max({f.query.bytes(), f.packed->storage().bytes,
-                  f.cache.keys.records.page_offsets.bytes(), f.batch.table_rows.bytes()});
 
     struct Reservation {
         CUdeviceptr address = 0;
-        std::size_t bytes;
+        std::size_t bytes   = 0;
 
         ~Reservation() {
             if (address) (void)cuMemAddressFree(address, bytes);
         }
-    } reserved{0, ((bytes + granularity - 1) / granularity) * granularity};
+    };
 
-    if (cuMemAddressReserve(&reserved.address, reserved.bytes, 0, 0, 0) != CUDA_SUCCESS)
-        throw std::runtime_error("unable to reserve unmapped device addresses for K2");
-    auto* unreadable                       = reinterpret_cast<void*>(reserved.address);
-    f.query.data                           = unreadable;
-    f.cache.keys.records.storage.data      = unreadable;
-    f.cache.keys.records.page_offsets.data = unreadable;
-    f.batch.table_rows.data                = unreadable;
-    f.launch(workspace, cuda);
-    device.synchronize();
-    return verify(f, "K2 with unreadable scoring operands", false) + (workspace.peak_used() != 0);
+    const auto check = [&](int t, int b, std::vector<int> ends, std::vector<int> lengths,
+                           const char* label) {
+        Fixture f(t, b, 2048, 0, Pattern::Dyadic);
+        f.reset(0, ends, lengths);
+        MemoryArena workspace({nullptr, 0, cuda.device()});
+        if (ops::qsa_indexer_workspace_capacity_bytes(f.bucket, f.B, 1, f.T) != 0) return 1;
+
+        // Device VA with no mapping makes any accidental Q, key or table read fault.
+        const auto bytes =
+            std::max({f.query.bytes(), f.packed->storage().bytes,
+                      f.cache.keys.records.page_offsets.bytes(), f.batch.table_rows.bytes()});
+        Reservation reserved{0, ((bytes + granularity - 1) / granularity) * granularity};
+        if (cuMemAddressReserve(&reserved.address, reserved.bytes, 0, 0, 0) != CUDA_SUCCESS)
+            throw std::runtime_error("unable to reserve unmapped device addresses for K2");
+        auto* unreadable                       = reinterpret_cast<void*>(reserved.address);
+        f.query.data                           = unreadable;
+        f.cache.keys.records.storage.data      = unreadable;
+        f.cache.keys.records.page_offsets.data = unreadable;
+        f.batch.table_rows.data                = unreadable;
+        f.launch(workspace, cuda);
+        device.synchronize();
+        return verify(f, label, false) + (workspace.peak_used() != 0);
+    };
+
+    int failures = 0;
+    failures += check(4, 3, {2048, 191, 0}, {4, 2, 0}, "K2 with unreadable scoring operands");
+    failures +=
+        check(512, 1, {2048}, {512}, "K2 persistent B=1 T=512 with unreadable scoring operands");
+    failures += check(512, 1, {1024}, {300},
+                      "K2 persistent B=1 T=512 partial valid with unreadable scoring operands");
+    return failures;
 }
 
 int single_partition_workspace(DeviceContext& device) {
@@ -646,6 +658,62 @@ int single_partition_workspace(DeviceContext& device) {
         failures += verify(f, "single-partition workspace");
         failures += scratch.verify_guards("scores-only workspace");
         failures += workspace.used() != 0 || workspace.peak_used() != bytes;
+    }
+    return failures;
+}
+
+int persistent_launch_count(DeviceContext& device) {
+    const auto cuda = device.execution_view();
+    int failures    = 0;
+    for (const auto bucket :
+         {ContextBucket::K2, ContextBucket::K8, ContextBucket::K32, ContextBucket::K256}) {
+        const int history = ops::context_bucket_tokens(bucket);
+        Fixture f(2048, 1, history, 0, Pattern::Dyadic, bucket);
+        f.reset(0);
+        const auto bytes = ops::qsa_indexer_workspace_capacity_bytes(bucket, 1, 2048, 2048);
+        GuardedDeviceBuffer scratch(std::max<std::size_t>(bytes, 256));
+        MemoryArena workspace(scratch.span());
+        CapturedKernelSequence capture(cuda, [&](auto execution) { f.launch(workspace, execution); });
+        if (capture.params().size() != 1) {
+            std::cerr << "persistent flat indexer " << ops::context_bucket_name(bucket)
+                      << " expected 1 kernel node, got " << capture.params().size() << "\n";
+            ++failures;
+        }
+    }
+    {
+        const std::vector<int> lengths{513, 255, 768, 512};
+        const auto bucket = ContextBucket::K256;
+        const int width   = *std::max_element(lengths.begin(), lengths.end());
+        Fixture f(width, int(lengths.size()), 262144, 0, Pattern::Dyadic, bucket);
+        f.reset(0, std::vector<int>{65536, 131072, 262144, 16384}, lengths);
+        RaggedFixture ragged(lengths);
+        const int n           = ragged.tokens();
+        const auto packed_q   = ragged.pack(f.q_host, width, 512);
+        const auto packed_pos = ragged.pack(f.positions, width, 1);
+        GuardedDeviceBuffer q(packed_q.size() * 2), pos(packed_pos.size() * 4);
+        GuardedDeviceBuffer rows(f.table_rows.size() * 4);
+        GuardedDeviceBuffer ids(std::size_t(n) * 512 * 4), counts(std::size_t(n) * 4);
+        q.copy_from_host(packed_q.data(), packed_q.size() * 2);
+        pos.copy_from_host(packed_pos.data(), packed_pos.size() * 4);
+        rows.copy_from_host(f.table_rows.data(), f.table_rows.size() * 4);
+        const auto bytes = ops::qsa_indexer_ragged_workspace_capacity_bytes(
+            bucket, n, n, int(lengths.size()), int(lengths.size()));
+        GuardedDeviceBuffer backing(std::max<std::size_t>(bytes, 256));
+        MemoryArena arena(backing.span());
+        Tensor query(q.span(), DType::BF16, {128, 4, n});
+        Tensor positions(pos.span(), DType::I32, {n});
+        Tensor table_rows(rows.span(), DType::I32, {int(lengths.size())});
+        ops::QsaRaggedBatchView batch{ragged.view, positions, table_rows};
+        ops::QsaBlockSelection selected{Tensor(ids.span(), DType::I32, {512, n}),
+                                        Tensor(counts.span(), DType::I32, {n})};
+        CapturedKernelSequence capture(cuda, [&](auto execution) {
+            ops::qsa_indexer(query, f.cache, batch, bucket, arena, selected, execution);
+        });
+        if (capture.params().size() != 1) {
+            std::cerr << "persistent ragged indexer K256 expected 1 kernel node, got "
+                      << capture.params().size() << "\n";
+            ++failures;
+        }
     }
     return failures;
 }
@@ -679,6 +747,21 @@ int main(int argc, char** argv) {
     suite.add("qsa_indexer/ragged/k512_m1", [] {
         return ragged_indexer({2, 3}, 0, Pattern::Dyadic, ContextBucket::M1, {524288, 1048576});
     });
+    suite.add("qsa_indexer/ragged/persistent_2048", [] {
+        return ragged_indexer({513, 255, 768, 512}, 0, Pattern::Dyadic, ContextBucket::K256,
+                              {2048, 16388, 131076, 262144});
+    });
+    suite.add("qsa_indexer/ragged/persistent_1024x2", [] {
+        return ragged_indexer({1024, 1024}, 1, Pattern::Dense, ContextBucket::K64, {32768, 65536});
+    });
+    suite.add("qsa_indexer/ragged/persistent_m1", [] {
+        return ragged_indexer({200, 100}, 0, Pattern::Dyadic, ContextBucket::M1, {524288, 1048576});
+    });
+#if NINFER_TARGET_RTX5090
+    suite.add("qsa_indexer/persistent_launch_count",
+              [] { return persistent_launch_count(cuda_environment().context); },
+              {{"execution", "graph"}});
+#endif
     suite.add("qsa_indexer/flat_graph_patch",
               [] { return flat_graph_patch(cuda_environment().context); },
               {{"execution", "graph"}});
@@ -688,6 +771,13 @@ int main(int argc, char** argv) {
     suite.add("qsa_indexer/graph_update",
               [] {
                   return graph_update(cuda_environment().context, 129, 1, 262144, 1,
+                                      Pattern::Dyadic,
+                                      {0, 2048, 2052, 8192, 32768, 65540, 131076, 262144, 2051});
+              },
+              {{"execution", "graph"}});
+    suite.add("qsa_indexer/graph_update_t257",
+              [] {
+                  return graph_update(cuda_environment().context, 257, 1, 262144, 1,
                                       Pattern::Dyadic,
                                       {0, 2048, 2052, 8192, 32768, 65540, 131076, 262144, 2051});
               },
@@ -748,7 +838,10 @@ int main(int argc, char** argv) {
     add(16, 17, 4096, 1, Pattern::Dyadic, true);
     add(64, 33, 4096, 0, Pattern::Dyadic, false);
     add(1, 65, 2055, 0, Pattern::Dyadic, false);
-    for (int t : {128, 256, 257, 1024, 2048, 4096}) add(t, 1, 262144, 0, Pattern::Dyadic);
+    for (int t : {128, 256, 257, 512, 1024, 2048, 4096}) add(t, 1, 262144, 0, Pattern::Dyadic);
+    add(512, 1, 16384, 0, Pattern::Dyadic);
+    add(512, 1, 65536, 0, Pattern::NearBoundary);
+    add(300, 1, 1048576, 0, Pattern::Dyadic);
     add(257, 1, 131076, 1, Pattern::Dense, true);
     add(129, 1, 131076, 0, Pattern::Dense, true);
     add(65, 4, 65540, 0, Pattern::NearBoundary, true);

@@ -1,5 +1,6 @@
 #include "core/decode_graph.h"
 #include "core/platform.h"
+#include "ops/graph_patch_check.h"
 #include "mix/fp8/support.h"
 
 #include <algorithm>
@@ -334,6 +335,49 @@ int verify_width_invariance(const f::Weights& w, bool unit) {
     return failed;
 }
 
+int verify_fused_launch_count(const f::Weights& w) {
+    auto exec       = cuda_environment().context.execution_view();
+    const int H     = w.geometry.H;
+    const int K     = 4 * H;
+    const float eps = 1e-6F;
+    auto bound      = w.bound;
+    bound.down.policy = ops::LinearPolicy::AllowA8;
+    bound.up.policy   = ops::LinearPolicy::AllowA8;
+
+    int failed = 0;
+    for (int m : {128, 512, 2048, 4096}) {
+        GuardedDeviceBuffer d_res(std::size_t(K) * m * 2);
+        GuardedDeviceBuffer d_blk(std::size_t(H) * m * 2);
+        GuardedDeviceBuffer d_pj(std::size_t(4) * m * sizeof(float));
+        GuardedDeviceBuffer d_nw(std::size_t(K) * 2);
+        GuardedDeviceBuffer d_upd(std::size_t(K) * m * 2);
+        GuardedDeviceBuffer d_out(std::size_t(H) * m * 2);
+        GuardedDeviceBuffer d_nj(std::size_t(4) * m * sizeof(float));
+        const std::size_t ws_bytes = ops::hc_combine_norm_mix_workspace_capacity_bytes(bound, 1, m);
+        GuardedDeviceBuffer d_ws(std::max<std::size_t>(ws_bytes, 256));
+        MemoryArena arena(d_ws.span());
+
+        Tensor t_res(d_res.data(), exec.device(), DType::BF16, {H, 4, m});
+        Tensor t_blk(d_blk.data(), exec.device(), DType::BF16, {H, m});
+        Tensor t_pj(d_pj.data(), exec.device(), DType::FP32, {4, m});
+        Tensor t_nw(d_nw.data(), exec.device(), DType::BF16, {H, 4});
+        Tensor t_upd(d_upd.data(), exec.device(), DType::BF16, {H, 4, m});
+        Tensor t_out(d_out.data(), exec.device(), DType::BF16, {H, m});
+        Tensor t_nj(d_nj.data(), exec.device(), DType::FP32, {4, m});
+
+        CapturedKernelSequence capture(exec, [&](auto view) {
+            ops::hc_combine_norm_mix(t_res, t_blk, t_pj, t_nw, eps, bound, arena, t_upd, t_out,
+                                     t_nj, view);
+        });
+        if (capture.params().size() != 4) {
+            std::cerr << "hc_combine_norm_mix M=" << m << " expected 4 kernel nodes, got "
+                      << capture.params().size() << "\n";
+            ++failed;
+        }
+    }
+    return failed;
+}
+
 } // namespace
 
 int main() {
@@ -343,9 +387,10 @@ int main() {
     try {
         f::Weights w2048(f::Pattern::Dense, f::kH2048);
         int failed = 0;
-        for (int m : {1, 2, 3, 4, 5, 8, 16, 17, 24, 32, 33, 64, 128, 257, 321, 615}) {
+        for (int m :
+             {1, 2, 3, 4, 5, 8, 16, 17, 24, 32, 33, 64, 128, 257, 321, 512, 615, 2048, 4096}) {
             failed += run_case(w2048, m, false, false, true, ops::LinearPolicy::AllowA8,
-                               m == 1 || m == 8 || m == 33 || m == 64,
+                               m == 1 || m == 8 || m == 33 || m == 64 || m == 2048,
                                (m == 257 || m == 615) ? 20 : 1);
             if (m == 1 || m == 3 || m == 8 || m == 24 || m == 64 || m == 257) {
                 failed += run_case(w2048, m, true, false, false, ops::LinearPolicy::AllowA8, false);
@@ -355,6 +400,7 @@ int main() {
         }
         failed += verify_width_invariance(w2048, false);
         failed += verify_width_invariance(w2048, true);
+        failed += verify_fused_launch_count(w2048);
         if (failed != 0) {
             std::cerr << "hc_combine_norm_mix FP8 test failed with " << failed << " errors\n";
             return 1;

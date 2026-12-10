@@ -44,11 +44,55 @@ void dispatch_small_shared_gate(const __nv_bfloat16* x, SharedMatrix matrix, flo
 
 void launch_small_shared_gate(const Tensor& x, const ScaledSwiGLUTerm& shared, const Storage& s,
                               CudaExecutionView execution) {
+    const int tokens = x.ne[1];
     const auto stream = execution.stream();
     with_shared_matrix(shared.weights.gate_up.weight, [&](auto matrix) {
         dispatch_small_shared_gate(static_cast<const __nv_bfloat16*>(x.data), matrix,
-                                   s.shared_activation_f32, x.ne[1], stream);
+                                   s.shared_activation_f32, tokens, stream);
     });
+}
+
+void launch_group_tiles(const int* ids, ExpertSubsetKind subset, const int* mask, const Storage& s,
+                        int assignments, int columns, CudaExecutionView execution) {
+    const int tiles   = histogram_tiles(assignments);
+    const auto stream = execution.stream();
+    const int device  = execution.device().index();
+    static std::array<std::atomic<int>, 32> cached_blocks{};
+    int blocks_per_sm = 0;
+    if (device >= 0 && device < int(cached_blocks.size())) {
+        blocks_per_sm = cached_blocks[device].load(std::memory_order_relaxed);
+    }
+    if (blocks_per_sm <= 0) {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_per_sm, wide::group_tiles_coop_h2048, E, 0));
+        if (device >= 0 && device < int(cached_blocks.size()) && blocks_per_sm > 0) {
+            cached_blocks[device].store(blocks_per_sm, std::memory_order_relaxed);
+        }
+    }
+    if (blocks_per_sm > 0 && tiles <= blocks_per_sm * execution.multiprocessor_count()) {
+        cudaLaunchAttribute cooperative{};
+        cooperative.id              = cudaLaunchAttributeCooperative;
+        cooperative.val.cooperative = 1;
+        cudaLaunchConfig_t config{};
+        config.gridDim          = dim3(tiles);
+        config.blockDim         = dim3(E);
+        config.dynamicSmemBytes = 0;
+        config.stream           = stream;
+        config.attrs            = &cooperative;
+        config.numAttrs         = 1;
+        CUDA_CHECK(cudaLaunchKernelEx(&config, wide::group_tiles_coop_h2048, ids, subset, mask,
+                                      s.groups, s.gate_work_cursor, s.down_work_cursor,
+                                      s.histograms, assignments, tiles, columns));
+        return;
+    }
+    wide::count_tiles<<<tiles, E, 0, stream>>>(ids, subset, mask, s.histograms, assignments);
+    CUDA_CHECK(cudaGetLastError());
+    wide::scan_tiles<<<1, E, 0, stream>>>(s.groups, s.gate_work_cursor, s.down_work_cursor,
+                                          s.histograms, tiles, columns);
+    CUDA_CHECK(cudaGetLastError());
+    wide::index_routes<<<(assignments + 255) / 256, 256, 0, stream>>>(ids, subset, mask, s.groups,
+                                                                      assignments);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template <class SharedMatrix, class Output>
@@ -598,16 +642,7 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
             prep_pdl_dependent = true;
         }
     } else {
-        const int tiles = histogram_tiles(assignments);
-        wide::count_tiles<<<tiles, E, 0, stream>>>(ids, subset.kind, mask, s.histograms,
-                                                   assignments);
-        CUDA_CHECK(cudaGetLastError());
-        wide::scan_tiles<<<1, E, 0, stream>>>(s.groups, s.gate_work_cursor, s.down_work_cursor,
-                                              s.histograms, tiles, columns);
-        CUDA_CHECK(cudaGetLastError());
-        wide::index_routes<<<(assignments + 255) / 256, 256, 0, stream>>>(
-            ids, subset.kind, mask, s.groups, assignments);
-        CUDA_CHECK(cudaGetLastError());
+        launch_group_tiles(ids, subset.kind, mask, s, assignments, columns, execution);
         prep_pdl_dependent = true;
     }
 
@@ -770,16 +805,7 @@ void launch_split3(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiG
             prep_pdl_dependent = true;
         }
     } else {
-        const int tiles = histogram_tiles(assignments);
-        wide::count_tiles<<<tiles, E, 0, stream>>>(ids, ExpertSubsetKind::All, nullptr,
-                                                   s.histograms, assignments);
-        CUDA_CHECK(cudaGetLastError());
-        wide::scan_tiles<<<1, E, 0, stream>>>(s.groups, s.gate_work_cursor, s.down_work_cursor,
-                                              s.histograms, tiles, columns);
-        CUDA_CHECK(cudaGetLastError());
-        wide::index_routes<<<(assignments + 255) / 256, 256, 0, stream>>>(
-            ids, ExpertSubsetKind::All, nullptr, s.groups, assignments);
-        CUDA_CHECK(cudaGetLastError());
+        launch_group_tiles(ids, ExpertSubsetKind::All, nullptr, s, assignments, columns, execution);
         prep_pdl_dependent = true;
     }
 
