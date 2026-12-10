@@ -490,6 +490,133 @@ struct ContextPool::Impl {
         return std::nullopt;
     }
 
+    // Exact PoolAssessment equivalent of plan() without copying per-block slot/free vectors
+    // or constructing relocation placements.
+    PoolAssessment assess_plan(std::span<const std::size_t> counts,
+                               std::span<const AllocationId> releases,
+                               bool ignore_retirement = false) const {
+        PoolAssessment assessment{PoolAvailability::Ready, revision};
+        if (maintenance) {
+            assessment.status = PoolAvailability::MaintenanceInProgress;
+            return assessment;
+        }
+        const auto block_count = blocks.size();
+        const auto class_count = classes.size();
+        std::vector<std::uint32_t> occ(block_count);
+        for (std::size_t b = 0; b < block_count; ++b)
+            occ[b] = static_cast<std::uint32_t>(blocks[b].occupied());
+
+        std::vector<std::uint32_t> removed_ids;
+        if (!releases.empty()) {
+            removed_ids.reserve(releases.size());
+            for (const auto allocation : releases) {
+                const auto& e = require(allocation);
+                if (e.state != State::Live && e.state != State::Reserved)
+                    throw std::invalid_argument(
+                        "ContextPool: projected release is not immediately releasable");
+                removed_ids.push_back(allocation.index);
+            }
+            std::sort(removed_ids.begin(), removed_ids.end());
+            removed_ids.erase(std::unique(removed_ids.begin(), removed_ids.end()),
+                              removed_ids.end());
+            for (const auto index : removed_ids) --occ[entry(index).block];
+        }
+        if (ignore_retirement) {
+            for (std::uint32_t i = 0; i < entry_count; ++i) {
+                const auto& e = entry(i);
+                if (e.state == State::PendingRetirement && e.reservation == 0) --occ[e.block];
+            }
+        }
+        std::vector<std::size_t> occupied(class_count), assigned(class_count);
+        std::size_t empty = 0;
+        for (std::size_t b = 0; b < block_count; ++b) {
+            const auto rc = blocks[b].record_class;
+            if (rc == absent || occ[b] == 0) {
+                ++empty;
+                continue;
+            }
+            occupied[rc] += occ[b];
+            ++assigned[rc];
+        }
+        std::vector<std::size_t> required(class_count), spare(class_count);
+        std::size_t total = 0, needed = 0;
+        for (std::size_t i = 0; i < class_count; ++i) {
+            required[i] = ceil_div(checked_add(occupied[i], counts[i]),
+                                   geometry.classes[i].records_per_block);
+            total       = checked_add(total, required[i]);
+            if (required[i] > assigned[i])
+                needed += required[i] - assigned[i];
+            else
+                spare[i] = assigned[i] - required[i];
+        }
+        if (total > block_count) {
+            assessment.reclaim_bytes =
+                checked_multiply(total - block_count, geometry.block_bytes);
+            assessment.status = PoolAvailability::InsufficientCapacity;
+            return assessment;
+        }
+        std::size_t missing = needed > empty ? needed - empty : 0;
+        if (missing == 0) return assessment;
+
+        // Only blocks in spare classes can become donors; inspect their live/pending counts
+        // directly from blocks[b].slots without copying any Block vectors.
+        struct AssessCandidate {
+            std::uint32_t block;
+            std::size_t bytes;
+            std::size_t occupied;
+            std::size_t live_count;
+        };
+
+        std::vector<AssessCandidate> candidates;
+        for (std::uint32_t b = 0; b < block_count; ++b) {
+            const auto rc = blocks[b].record_class;
+            if (rc == absent || occ[b] == 0 || spare[rc] == 0) continue;
+            std::size_t live_count = 0;
+            bool movable           = true;
+            const bool check_removed = !removed_ids.empty();
+            for (const auto index : blocks[b].slots) {
+                if (index == absent) continue;
+                if (check_removed &&
+                    std::binary_search(removed_ids.begin(), removed_ids.end(), index))
+                    continue;
+                const auto& e = entry(index);
+                if (e.state == State::PendingRetirement) {
+                    if (ignore_retirement && e.reservation == 0) continue;
+                    if (!ignore_retirement) {
+                        movable = false;
+                        break;
+                    }
+                }
+                if (e.state == State::Live) ++live_count;
+            }
+            if (movable)
+                candidates.push_back(
+                    {b, live_count * geometry.classes[rc].spec.bytes, occ[b], live_count});
+        }
+        std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+            if (a.bytes != b.bytes) return a.bytes < b.bytes;
+            if (a.occupied != b.occupied) return a.occupied < b.occupied;
+            return a.block < b.block;
+        });
+        for (const auto& candidate : candidates) {
+            if (missing == 0) break;
+            const auto c = blocks[candidate.block].record_class;
+            if (spare[c] == 0) continue;
+            --spare[c];
+            --missing;
+            assessment.move_bytes += candidate.bytes;
+            assessment.move_count += candidate.live_count;
+        }
+        if (missing != 0) {
+            assessment.status     = PoolAvailability::WaitingForRetirement;
+            assessment.move_bytes = 0;
+            assessment.move_count = 0;
+            return assessment;
+        }
+        assessment.status = PoolAvailability::NeedsMaintenance;
+        return assessment;
+    }
+
     Plan plan(std::span<const std::size_t> counts, std::span<const AllocationId> releases,
               bool ignore_retirement = false) const {
         Plan result;
@@ -859,14 +986,14 @@ PoolAssessment ContextPool::assess(std::span<const RecordRequest> demand,
         if (direct.status != PoolAvailability::InsufficientCapacity) return direct;
     }
     const auto projected = impl_->projected_assessment(counts, releases);
-    auto result          = projected ? *projected : impl_->plan(counts, releases).assessment;
+    auto result          = projected ? *projected : impl_->assess_plan(counts, releases);
     if (result.status == PoolAvailability::InsufficientCapacity &&
         std::any_of(
             impl_->classes.begin(), impl_->classes.end(),
             [](const auto& c) {
                 return c.records[static_cast<std::size_t>(Impl::State::PendingRetirement)] != 0;
             }) &&
-        impl_->plan(counts, releases, true).assessment.feasible())
+        impl_->assess_plan(counts, releases, true).feasible())
         result.status = PoolAvailability::WaitingForRetirement;
     return result;
 }

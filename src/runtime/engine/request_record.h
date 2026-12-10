@@ -147,9 +147,10 @@ struct RequestRecord {
     using Clock          = std::chrono::steady_clock;
     using PreparedPrompt = typename ModelContract::PreparedPrompt;
     using OutputSession  = typename ModelContract::OutputSession;
-    using BasePlan       = typename ModelContract::RequestBasePlan;
-    using SequenceHandle = typename ModelContract::SequenceHandle;
-    using ResumeState    = typename ModelContract::ResumeState;
+    using BasePlan         = typename ModelContract::RequestBasePlan;
+    using SequenceHandle   = typename ModelContract::SequenceHandle;
+    using CheckpointHandle = typename ModelContract::CheckpointHandle;
+    using ResumeState      = typename ModelContract::ResumeState;
     using StreamEvent = std::variant<GenerationTimingObservation, GenerationFirstTokenObservation,
                                      OutputEvent, std::unique_ptr<GenerationSchedulingObservation>>;
 
@@ -232,7 +233,13 @@ struct RequestRecord {
     std::atomic<bool> cancelled{false};
     EngineRequestState model_state        = EngineRequestState::Waiting;
     bool capture_pending                  = false;
+    bool capturing_structural_prefix      = false;
     EngineRequestState post_capture_state = EngineRequestState::Prefill;
+    // Structural prefix checkpoints published by this request; excluded from shrinking
+    // this same request's later InputReplay/turn-closure capture budget.
+    std::vector<CheckpointHandle> own_structural_captures;
+    // Single-flight shared frontiers discovered while this leader is still materializing.
+    std::vector<std::uint32_t> pending_shared_captures;
     std::optional<FinishReason> terminal_reason;
     std::exception_ptr terminal_error;
     bool consumed_by_commit = false;

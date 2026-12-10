@@ -16,21 +16,25 @@ void EngineCore<Instance>::reserve_active_capture(const std::shared_ptr<Request>
         instance_.session->skip_capture(*request->sequence);
         request->capture_pending = false;
         capture_decisions_[request->lane->value].reset();
+        request_admission_check();
         return;
     }
     if (!prepare_semantic_capture(request)) return;
-    const auto started = instance_.session->start_capture(*request->sequence);
+    const bool is_structural = instance_.session->capture_is_discovered_prefix(*request->sequence);
+    const auto started       = instance_.session->start_capture(*request->sequence);
     if (started == ContextStart::Deferred) return;
     auto& decision = capture_decisions_[request->lane->value];
     if (started == ContextStart::Stale) {
         decision.reset();
         request->capture_pending = false;
+        request_admission_check();
         return;
     }
     if (decision && decision->pending)
         resources_.accept_action(decision->reclaim, *decision->pending);
     decision.reset();
-    context_owner_ = request;
+    request->capturing_structural_prefix = is_structural;
+    context_owner_                       = request;
 }
 
 template <class Instance>
@@ -38,10 +42,13 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                                                     bool allow_reclaim) {
     auto& decision = capture_decisions_[request->lane->value];
     if (decision && decision->sequence != *request->sequence) { decision.reset(); }
+    typename ResourceManagement::ScopedEvaluation eval_scope;
     while (const auto capture = instance_.session->prepare_capture(*request->sequence)) {
         if (scheduler_.progress_owner()) {
             instance_.session->skip_capture(*request->sequence);
+            eval_scope.reset();
             decision.reset();
+            request_admission_check();
             continue;
         }
         const auto cost = instance_.session->capture_cost(*request->sequence, capture->frontier);
@@ -50,7 +57,9 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                 *instance_.session, *request->base_plan, capture->frontier,
                 instance_.session->placement(*request->sequence), capture->evidence, &cost)) {
             instance_.session->skip_capture(*request->sequence, CaptureSkip::Retained);
+            eval_scope.reset();
             decision.reset();
+            request_admission_check();
             continue;
         }
         if (const auto source = resources_.capture_source(
@@ -60,6 +69,7 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
             if (!shared.empty()) {
                 for (const auto checkpoint : shared)
                     resources_.publish(*instance_.session, request->continuation_owner, checkpoint);
+                eval_scope.reset();
                 decision.reset();
                 request_admission_check();
                 continue;
@@ -71,28 +81,35 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
             // A piggyback capture can use an in-place reservation without starting
             // maintenance or transfers to acquire one.
             instance_.session->skip_capture(*request->sequence);
+            eval_scope.reset();
             decision.reset();
+            request_admission_check();
             continue;
         }
+        const bool is_structural =
+            instance_.session->capture_is_discovered_prefix(*request->sequence);
+        // Fork: a leading structural shared prefix is admitted on its first sighting under
+        // the ordinary optional-capture budget. Exclude this request's own newly published
+        // structural captures from shrinking the same request's later InputReplay/turn-closure
+        // gain so multi-turn conversation chains still survive a full cache.
+        const auto excluded_fallbacks =
+            is_structural ? std::span<const Checkpoint>{}
+                          : std::span<const Checkpoint>(request->own_structural_captures);
         const auto admission = resources_.capture_admission(
             *instance_.session, request->continuation_owner, *request->base_plan, capture->frontier,
             instance_.session->capture_is_input(*request->sequence) ? CheckpointRole::InputReplay
                                                                     : CheckpointRole::SharedPrefix,
-            instance_.session->placement(*request->sequence), &cost);
-        // Fork: a discovered shared prefix takes free space only on first sighting; the next
-        // request to cross it publishes it under the ordinary optional-capture budget.
-        if (instance_.session->capture_is_discovered_prefix(*request->sequence) &&
-            !resources_.sighted_by_another(*request->base_plan, capture->frontier, request->id)) {
-            instance_.session->skip_capture(*request->sequence);
-            decision.reset();
-            continue;
-        }
+            instance_.session->placement(*request->sequence), &cost, excluded_fallbacks);
         if (!decision || decision->frontier != capture->frontier) {
-            decision.emplace(
-                CaptureDecision{*request->sequence,
-                                capture->frontier,
-                                resources_.begin_reclaim(*instance_.session, admission),
-                                {}});
+            eval_scope.reset();
+            decision.emplace(CaptureDecision{
+                *request->sequence,
+                capture->frontier,
+                resources_.begin_reclaim(*instance_.session, admission, {}, true),
+                {}});
+            eval_scope.bind(&decision->reclaim);
+        } else {
+            eval_scope.bind(&decision->reclaim);
         }
         decision->reclaim.admission = admission;
         if (capture->reserved) {
@@ -100,7 +117,9 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                 resources_.quote_capture(*instance_.session, cost, decision->reclaim);
             if (decision->pending) return true;
             instance_.session->skip_capture(*request->sequence);
+            eval_scope.reset();
             decision.reset();
+            request_admission_check();
             continue;
         }
         if (instance_.session->has_context_operation()) return false;
@@ -110,8 +129,10 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
             decision->reclaim.admission->target         = host_cost.retained;
             decision->reclaim.admission->pending_action = resources_.action_cost(host_cost.work);
             if (resources_.quote_capture(*instance_.session, host_cost, decision->reclaim)) {
-                if (!instance_.session->can_place_host(capture->host))
-                    (void)instance_.session->release_redundant_host({}, request->sequence);
+                if (!instance_.session->can_place_host(capture->host) &&
+                    instance_.session->release_redundant_host({}, request->sequence)) {
+                    eval_scope.invalidate();
+                }
                 if (const auto victims = resources_.host_victims(
                         *instance_.session, capture->host, std::nullopt, {}, {},
                         decision->reclaim.admission, &decision->reclaim);
@@ -162,8 +183,11 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
             if (retry && retry->reserved) continue;
         }
         instance_.session->skip_capture(*request->sequence);
+        eval_scope.reset();
         decision.reset();
+        request_admission_check();
     }
+    eval_scope.reset();
     decision.reset();
     return true;
 }
@@ -275,6 +299,12 @@ void EngineCore<Instance>::resolve_context_progress(
             cumulative_stats_.reused_prompt_tokens += control.summary.reused_prompt_tokens;
             cumulative_stats_.prompt_tokens += control.summary.prompt_tokens;
             cumulative_stats_.last_selected_frontier_tokens = control.summary.reused_prompt_tokens;
+            for (const auto frontier : request->pending_shared_captures)
+                (void)instance_.session->add_shared_capture(*request->sequence, frontier);
+            request->pending_shared_captures.clear();
+            if (const auto discovered =
+                    instance_.session->discovered_shared_frontier(*request->sequence))
+                resources_.observe_prior_sighting(*request->base_plan, *discovered);
             // Generation start was published when the first binding obtained its resources.
         }
         finish_engine_phase(boundary, EngineHostPhase::Boundary);
@@ -312,10 +342,13 @@ void EngineCore<Instance>::resolve_context_progress(
             } else {
                 ++cumulative_stats_.active_captures_aborted;
             }
-            request->capture_pending = false;
-            request->model_state     = request->post_capture_state;
+            request->capture_pending    = false;
+            request->model_state        = request->post_capture_state;
+            const bool was_structural   = request->capturing_structural_prefix;
+            request->capturing_structural_prefix = false;
             for (const auto point : progress.captured_checkpoints) {
                 resources_.publish(*instance_.session, request->continuation_owner, point);
+                if (was_structural) request->own_structural_captures.push_back(point);
             }
         }
         context_owner_.reset();
@@ -625,6 +658,80 @@ void EngineCore<Instance>::set_placement_load(Request& request,
 }
 
 template <class Instance>
+bool EngineCore<Instance>::single_flight_wait(const std::shared_ptr<Request>& request,
+                                              std::uint32_t best_reused) {
+    constexpr std::uint32_t kMinSingleFlightTokens = 64;
+    if (!request->base_plan || !request->options.execution.allow_prefix_reuse) return false;
+    const auto prompt_tokens = request->base_plan->summary().prompt_tokens;
+    if (prompt_tokens < best_reused + kMinSingleFlightTokens) return false;
+    const auto min_frontier  = best_reused + kMinSingleFlightTokens;
+    const bool auto_discover = request->base_plan->context_cache().automatic_checkpoints;
+
+    const auto matches_upcoming = [&](const std::shared_ptr<Request>& leader,
+                                      std::span<const std::uint32_t> frontiers) -> bool {
+        for (const auto frontier : frontiers) {
+            if (frontier < min_frontier || frontier > prompt_tokens) continue;
+            const auto rk = request->base_plan->prefix_key(frontier);
+            const auto lk = leader->base_plan->prefix_key(frontier);
+            if (rk && lk && *rk == *lk) return true;
+        }
+        return false;
+    };
+
+    if (materializing_ && !materializing_->resumed) {
+        const auto& leader = materializing_->request;
+        if (leader && leader != request && !leader->cancelled.load(std::memory_order_acquire) &&
+            leader->base_plan && leader->base_plan->summary().publish_continuation) {
+            const auto leader_reused = materializing_->summary.reused_prompt_tokens;
+            std::vector<std::uint32_t> upcoming;
+            for (const auto& opp : leader->base_plan->context_cache().opportunities) {
+                if (opp.kind != PromptCacheMarkerKind::PrivateLongAnchor &&
+                    opp.frontier > leader_reused)
+                    upcoming.push_back(opp.frontier);
+            }
+            for (const auto f : leader->pending_shared_captures)
+                if (f > leader_reused) upcoming.push_back(f);
+            if (matches_upcoming(leader, upcoming)) return true;
+            if (auto_discover && leader->base_plan->context_cache().automatic_checkpoints) {
+                const auto common =
+                    leader->base_plan->common_prefix_frontier(*request->base_plan);
+                if (common >= min_frontier && common > leader_reused &&
+                    common <= leader->base_plan->summary().prompt_tokens &&
+                    common <= prompt_tokens) {
+                    if (std::find(leader->pending_shared_captures.begin(),
+                                  leader->pending_shared_captures.end(),
+                                  common) == leader->pending_shared_captures.end()) {
+                        leader->pending_shared_captures.push_back(common);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+
+    for (const auto& leader : slots_) {
+        if (!leader || leader == request || !leader->sequence ||
+            leader->cancelled.load(std::memory_order_acquire) || !leader->base_plan ||
+            !leader->base_plan->summary().publish_continuation)
+            continue;
+        if (leader->model_state != EngineRequestState::Prefill && !leader->capture_pending)
+            continue;
+        const auto upcoming = instance_.session->upcoming_shared_captures(*leader->sequence);
+        if (matches_upcoming(leader, upcoming)) return true;
+        if (auto_discover && leader->base_plan->context_cache().automatic_checkpoints &&
+            leader->model_state == EngineRequestState::Prefill) {
+            const auto common = leader->base_plan->common_prefix_frontier(*request->base_plan);
+            if (common >= min_frontier && common <= leader->base_plan->summary().prompt_tokens &&
+                common <= prompt_tokens &&
+                instance_.session->add_shared_capture(*leader->sequence, common)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+template <class Instance>
 bool EngineCore<Instance>::try_admit_one(bool restoring) {
     if (!restoring && quiescence_pending_.load(std::memory_order_acquire)) return false;
     if (instance_.session->has_context_operation()) { return false; }
@@ -694,6 +801,11 @@ bool EngineCore<Instance>::try_admit_one(bool restoring) {
                                       request->id, request->publication_order,
                                       restoring ? &*request->suspended : nullptr);
             if (lane) { order_binding_sources(request, LaneId{*lane}, sources); }
+            if (!restoring) {
+                const auto best_reused =
+                    sources.empty() ? 0U : sources.front().source.reused_tokens;
+                if (single_flight_wait(request, best_reused)) { continue; }
+            }
             if (!restoring && !sources.empty()) {
                 const auto preferred = sources.front().source.reused_tokens;
                 if (!request->admission_observed) {

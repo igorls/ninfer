@@ -353,6 +353,22 @@ std::vector<std::uint32_t> StateDirectory::ranks(std::uint32_t variant) const {
     return result;
 }
 
+StateDirectory::RestoreProbe StateDirectory::probe_restore(StateId handle,
+                                                           std::uint32_t rank) const {
+    const auto& object = require(handle);
+    const auto& value  = part(object, rank);
+    RestoreProbe out;
+    if (value.device) {
+        out.has_device    = true;
+        out.device_record = {value.device->domain(), value.device->allocation()};
+        out.bytes         = value.device->binding().bytes;
+    } else {
+        if (!value.host) throw std::logic_error("StateImage rank part has no Host storage");
+        out.bytes = value.host->binding().bytes;
+    }
+    return out;
+}
+
 std::uint32_t StateDirectory::capacity() const noexcept { return objects_.limit(); }
 
 std::uint32_t StateDirectory::occupied() const noexcept {

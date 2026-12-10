@@ -244,12 +244,7 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
     if (!removed_device.empty()) throw std::invalid_argument("Inkling2 has no Host demotion");
     const auto& p = *impl_;
     std::vector<RecoveryPoint> result;
-    for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
-        const auto handle = p.checkpoints.handle(i);
-        if (!p.checkpoints.valid(handle)) continue;
-        if (!selected.empty() &&
-            std::find(selected.begin(), selected.end(), handle) == selected.end())
-            continue;
+    const auto emit = [&](CheckpointHandle handle) {
         const auto& record = p.checkpoints.at(handle);
         runtime::RecoveryDescription value;
         value.restores.reserve(p.placements.size());
@@ -286,6 +281,23 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
         }
         result.push_back(
             {handle, context::recovery_description(recovery_budget(), std::move(value))});
+    };
+    if (!selected.empty()) {
+        std::vector<CheckpointHandle> handles;
+        handles.reserve(selected.size());
+        for (const auto handle : selected)
+            if (p.checkpoints.valid(handle)) handles.push_back(handle);
+        std::sort(handles.begin(), handles.end(),
+                  [](auto a, auto b) { return a.index < b.index; });
+        handles.erase(std::unique(handles.begin(), handles.end()), handles.end());
+        result.reserve(handles.size());
+        for (const auto handle : handles) emit(handle);
+        return result;
+    }
+    result.reserve(p.checkpoints.size());
+    for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
+        const auto handle = p.checkpoints.handle(i);
+        if (p.checkpoints.valid(handle)) emit(handle);
     }
     return result;
 }

@@ -185,7 +185,17 @@ public:
     StateDirectory(StateDirectory&&)                 = delete;
     StateDirectory& operator=(StateDirectory&&)      = delete;
 
+    struct RestoreProbe {
+        bool has_device             = false;
+        RecordRelease device_record{};
+        std::size_t bytes           = 0;
+    };
+
     [[nodiscard]] std::size_t image_bytes(std::uint32_t rank = 0, std::uint32_t variant = 0) const;
+    [[nodiscard]] const StateLayoutSpec& layout(std::uint32_t variant = 0) const {
+        return layout_spec(variant);
+    }
+    [[nodiscard]] RestoreProbe probe_restore(StateId image, std::uint32_t rank) const;
     [[nodiscard]] std::vector<std::uint32_t> ranks(std::uint32_t variant = 0) const;
     [[nodiscard]] std::uint32_t variant(StateId image) const;
     [[nodiscard]] std::optional<StateId> image_for_allocation(AllocationId allocation) const;

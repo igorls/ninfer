@@ -664,6 +664,67 @@ std::vector<std::uint32_t> PageDirectory::ranks(PageId handle) const {
     return result;
 }
 
+PageDirectory::RestoreProbe PageDirectory::probe_restore(PageId handle, std::uint32_t rank,
+                                                         std::uint32_t columns) const {
+    const auto& page = require(handle);
+    for (const auto& local : page.parts) {
+        if (local.rank != rank) continue;
+        RestoreProbe out;
+        out.has_rank = true;
+        if (local.device && local.device->columns >= columns) {
+            out.device_covers = true;
+            out.device_record = {local.device->record.domain(), local.device->record.allocation()};
+            out.bytes         = local.device->record.binding().bytes;
+        } else {
+            if (!local.host) throw std::logic_error("KV page has no Host replica on this rank");
+            out.bytes = local.host->record.binding().bytes;
+        }
+        return out;
+    }
+    return {};
+}
+
+std::size_t PageDirectory::drop_redundant_host_replicas(std::span<const PageId> excluded) {
+    if (!occupied_) return 0;
+    std::vector<std::uint32_t> excluded_indices;
+    if (!excluded.empty()) {
+        excluded_indices.reserve(excluded.size());
+        for (const auto id : excluded) excluded_indices.push_back(id.index);
+        std::sort(excluded_indices.begin(), excluded_indices.end());
+    }
+    std::size_t released_bytes = 0;
+    for (std::uint32_t i = 0; i < initialized_; ++i) {
+        if (!pages_.is_allocated(i)) continue;
+        auto& page = pages_[i];
+        if (!page.occupied) continue;
+        bool has_both = false;
+        for (const auto& local : page.parts) {
+            if (local.host && (page.references == 0 || local.device)) {
+                has_both = true;
+                break;
+            }
+        }
+        if (!has_both) continue;
+        if (!excluded_indices.empty() &&
+            std::binary_search(excluded_indices.begin(), excluded_indices.end(), i))
+            continue;
+        const PageId handle{pool_id_, i, page.generation};
+        for (auto& local : page.parts) {
+            if (!local.host || local.host->readers || local.backing_up) continue;
+            if (page.references != 0 &&
+                (!local.device || local.device->columns < page.required_columns))
+                continue;
+            const auto size = local.host->record.binding().bytes;
+            allocation_pages_->erase(local.host->record.allocation());
+            local.host = nullptr;
+            released_bytes += size;
+            retire_unowned(handle);
+            if (!pages_.is_allocated(i) || !pages_[i].occupied) break;
+        }
+    }
+    return released_bytes;
+}
+
 ContextRecordBinding PageDirectory::physical(PageId handle, std::uint32_t rank) const {
     const auto& local = part(require(handle), rank);
     if (!local.device) throw std::logic_error("KV page has no Device replica on this rank");

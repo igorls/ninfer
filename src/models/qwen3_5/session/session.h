@@ -70,6 +70,7 @@ public:
     [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept;
     [[nodiscard]] const models::frontend::PreparedContextCache& context_cache() const noexcept;
     [[nodiscard]] std::optional<PrefixKey> prefix_key(std::uint32_t frontier) const;
+    [[nodiscard]] std::uint32_t common_prefix_frontier(const RequestBasePlan& other) const;
 
 private:
     explicit RequestBasePlan(std::shared_ptr<const detail::RequestBasePlanImpl> impl) noexcept;
@@ -443,6 +444,9 @@ public:
     [[nodiscard]] std::vector<CheckpointHandle> share_capture(SequenceHandle sequence,
                                                               CheckpointHandle source);
     [[nodiscard]] bool capture_is_discovered_prefix(SequenceHandle) const;
+    [[nodiscard]] std::optional<std::uint32_t> discovered_shared_frontier(SequenceHandle) const;
+    [[nodiscard]] std::vector<std::uint32_t> upcoming_shared_captures(SequenceHandle) const;
+    bool add_shared_capture(SequenceHandle, std::uint32_t frontier);
     [[nodiscard]] bool capture_is_input(SequenceHandle sequence) const;
     [[nodiscard]] bool capture_is_shared(SequenceHandle) const;
     [[nodiscard]] std::vector<std::uint32_t> capture_frontiers(SequenceHandle, std::uint32_t begin,

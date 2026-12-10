@@ -128,6 +128,31 @@ const MediaIdentityView* InputIdentityView::media_at(std::uint32_t i) const {
     return found != media.end() && found->item->token_spans.front().begin == i ? &*found : nullptr;
 }
 
+std::uint32_t common_prefix_frontier(const InputIdentityView& a, const InputIdentityView& b,
+                                     std::uint32_t limit) {
+    const auto end =
+        static_cast<std::uint32_t>(std::min<std::size_t>({a.size(), b.size(), limit}));
+    MediaCursor media_a(a, 0), media_b(b, 0);
+    for (std::uint32_t i = 0; i < end; ++i) {
+        if (a.tokens[i] != b.tokens[i] || attribute(a, i) != attribute(b, i) ||
+            !equal_media(media_a.take(i), media_b.take(i)))
+            return i;
+    }
+    return end;
+}
+
+std::uint32_t align_media_boundary(const InputIdentityView& input,
+                                   std::uint32_t frontier) noexcept {
+    for (const auto& entry : input.media) {
+        if (!entry.item || entry.item->token_spans.empty()) continue;
+        const auto begin = entry.item->token_spans.front().begin;
+        const auto& last = entry.item->token_spans.back();
+        const auto end   = last.begin + last.count;
+        if (frontier > begin && frontier < end) return begin;
+    }
+    return frontier;
+}
+
 PrefixKey PrefixFingerprints::key(std::uint32_t domain, const InputIdentityView& input,
                                   std::uint32_t frontier) const {
     if (frontier > input.size()) throw std::out_of_range("prefix key exceeds input");
@@ -867,6 +892,14 @@ std::vector<PrefixId> PrefixQuery::ancestors() const { return store_->ancestors(
 PrefixId PrefixQuery::endpoint(std::uint32_t f) const {
     const auto found = match();
     return store_->ancestor(found.edge, std::min(f, found.frontier));
+}
+
+std::uint32_t PrefixQuery::matched_frontier() const { return match().frontier; }
+
+std::uint32_t PrefixQuery::common_prefix_frontier(const PrefixQuery& other,
+                                                  std::uint32_t limit) const {
+    if (domain_ != other.domain_) return 0;
+    return context::common_prefix_frontier(input_, other.input_, limit);
 }
 
 PrefixRef PrefixStore::retain(PrefixId id) { return PrefixRef(*this, id); }

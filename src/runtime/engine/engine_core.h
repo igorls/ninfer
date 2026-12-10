@@ -957,6 +957,9 @@ private:
     void order_binding_sources(const std::shared_ptr<Request>&, LaneId,
                                std::vector<typename ResourceManagement::SourceChoice>&);
 
+    [[nodiscard]] bool single_flight_wait(const std::shared_ptr<Request>& request,
+                                          std::uint32_t best_reused);
+
     void finish_source_wait(const std::shared_ptr<Request>& request,
                             Clock::time_point now) noexcept;
 

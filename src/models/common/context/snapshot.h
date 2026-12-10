@@ -104,53 +104,50 @@ public:
     restore_requirements(const ContextDirectory& directory,
                          const ContextReleaseSet& removed_device = {}) const {
         std::vector<runtime::ContextTransferRequirement> result;
-        const auto state_records = states_->allocations(continuation_.image);
-        for (const auto rank : states_->ranks(states_->variant(continuation_.image))) {
-            if (std::any_of(state_records.begin(), state_records.end(), [&](const auto& record) {
-                    return record.domain.rank == rank &&
-                           record.domain.memory == ContextMemory::Device &&
-                           std::find(removed_device.records.begin(), removed_device.records.end(),
-                                     record) == removed_device.records.end();
-                }))
-                continue;
-            const auto source =
-                std::any_of(state_records.begin(), state_records.end(),
-                            [&](const auto& record) {
-                                return record.domain.rank == rank &&
-                                       record.domain.memory == ContextMemory::Device;
-                            })
-                    ? states_->device_binding(continuation_.image, rank)
-                    : states_->host_binding(continuation_.image, rank);
+        const auto& removed_records = removed_device.records;
+        const bool has_removed      = !removed_records.empty();
+        const auto record_less      = [](const RecordRelease& a, const RecordRelease& b) {
+            return std::tuple(a.domain.rank, a.domain.memory, a.allocation.pool_id,
+                              a.allocation.index, a.allocation.generation) <
+                   std::tuple(b.domain.rank, b.domain.memory, b.allocation.pool_id,
+                              b.allocation.index, b.allocation.generation);
+        };
+        const bool removed_sorted =
+            has_removed &&
+            std::is_sorted(removed_records.begin(), removed_records.end(), record_less);
+        const auto is_removed = [&](const RecordRelease& record) {
+            if (!has_removed) return false;
+            return removed_sorted
+                       ? std::binary_search(removed_records.begin(), removed_records.end(), record,
+                                            record_less)
+                       : std::find(removed_records.begin(), removed_records.end(), record) !=
+                             removed_records.end();
+        };
+        for (const auto& part : states_->layout(states_->variant(continuation_.image)).parts) {
+            const auto probe = states_->probe_restore(continuation_.image, part.rank);
+            if (probe.has_device && !is_removed(probe.device_record)) continue;
             auto requirement = state_transfer_requirement(
-                {source.bytes, 1}, runtime::ContextTransferDirection::HostToDevice);
-            requirement.rank = rank;
+                {probe.bytes, 1}, runtime::ContextTransferDirection::HostToDevice);
+            requirement.rank = part.rank;
             result.push_back(requirement);
         }
         for (const auto& prefix : prefixes_) {
-            const auto pool     = prefix.history().pool_id;
-            const auto& storage = directory.pool(pool);
-            for (const auto& part : storage.pages().layout().parts) {
+            const auto pool      = prefix.history().pool_id;
+            const auto& storage  = directory.pool(pool);
+            const auto& pages    = storage.pages();
+            const auto& histories = storage.histories();
+            const auto num_pages = kv_pages_for_frontier(prefix.frontier());
+            for (const auto& part : pages.layout().parts) {
                 std::uint32_t missing = 0;
                 TransferWork work;
-                for (std::uint32_t i = 0; i < kv_pages_for_frontier(prefix.frontier()); ++i) {
-                    const auto page  = storage.histories().logical_page(prefix.history(), i);
-                    const auto ranks = storage.pages().ranks(page);
-                    if (std::find(ranks.begin(), ranks.end(), part.rank) == ranks.end()) continue;
+                for (std::uint32_t i = 0; i < num_pages; ++i) {
+                    const auto page    = histories.logical_page(prefix.history(), i);
                     const auto columns = std::min<std::uint32_t>(
                         kPagedKVPageSize, prefix.frontier() - i * kPagedKVPageSize);
-                    const bool resident = storage.pages().device_covers(page, part.rank, columns);
-                    bool removed        = false;
-                    if (resident && !removed_device.records.empty())
-                        for (const auto& record :
-                             storage.pages().records(page, ContextMemory::Device))
-                            removed |= record.domain.rank == part.rank &&
-                                       std::find(removed_device.records.begin(),
-                                                 removed_device.records.end(),
-                                                 record) != removed_device.records.end();
-                    if (resident && !removed) continue;
-                    const auto source = resident ? storage.pages().physical(page, part.rank)
-                                                 : storage.pages().host_binding(page, part.rank);
-                    work.payload_bytes += source.bytes;
+                    const auto probe = pages.probe_restore(page, part.rank, columns);
+                    if (!probe.has_rank) continue;
+                    if (probe.device_covers && !is_removed(probe.device_record)) continue;
+                    work.payload_bytes += probe.bytes;
                     ++work.copy_operations;
                     ++missing;
                 }

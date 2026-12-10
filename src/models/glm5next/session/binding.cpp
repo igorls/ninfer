@@ -298,6 +298,7 @@ ResidencyBinding SessionImpl::context_binding(BindOperation& operation) {
         sequence.resume_phase              = previous.phase;
         sequence.next_capture              = previous.next_capture;
         sequence.captures                  = previous.captures;
+        sequence.discovered_shared_frontier = previous.discovered_shared_frontier;
         sequence.last_saved                = previous.last_saved;
         sequence.last_intermediate_attempt = previous.last_intermediate_attempt;
         sequence.speculative               = previous.speculative;
@@ -309,6 +310,36 @@ ResidencyBinding SessionImpl::context_binding(BindOperation& operation) {
         sequence.ledger       = context::RequestLedger(operation.request->prompt.token_ids);
         sequence.reused       = operation.frontier;
         sequence.captures     = operation.request->captures;
+        // Auto-discover intra-message shared prefix via PrefixStore divergence frontier.
+        if (operation.request->reuse && operation.request->summary.publish_continuation &&
+            operation.request->prompt.context_cache.automatic_checkpoints &&
+            operation.request->summary.prompt_tokens > 1) {
+            const auto limit = operation.request->summary.prompt_tokens - 1U;
+            auto matched     = std::min(operation.request->query.matched_frontier(), limit);
+            matched          = context::align_media_boundary(operation.request->identity_view(), matched);
+            if (matched >= operation.frontier + context::kMinDiscoveredSharedPrefixTokens &&
+                operation.request->can_checkpoint(matched)) {
+                auto found = std::find_if(
+                    sequence.captures.begin(), sequence.captures.end(),
+                    [matched](const CapturePoint& c) { return c.frontier == matched; });
+                if (found == sequence.captures.end()) {
+                    sequence.captures.push_back(
+                        {matched,
+                         {runtime::CheckpointRole::SharedPrefix},
+                         runtime::CheckpointOrigin::Semantic,
+                         SharedCandidateEvidence::DefaultAutomatic});
+                    std::sort(sequence.captures.begin(), sequence.captures.end(),
+                              [](const auto& a, const auto& b) { return a.frontier < b.frontier; });
+                } else {
+                    found->evidence |= SharedCandidateEvidence::DefaultAutomatic;
+                    if (std::find(found->roles.begin(), found->roles.end(),
+                                  runtime::CheckpointRole::SharedPrefix) == found->roles.end()) {
+                        found->roles.push_back(runtime::CheckpointRole::SharedPrefix);
+                    }
+                }
+                sequence.discovered_shared_frontier = matched;
+            }
+        }
         sequence.last_saved   = operation.frontier;
         sequence.resume_phase = Phase::Prefill;
         if (shape.draft_tokens) {

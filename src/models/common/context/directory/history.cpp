@@ -922,41 +922,77 @@ HistoryDirectory::retained_after(HistoryId h, std::span<const HistoryPrefix* con
 
 std::vector<HistoryId>
 HistoryDirectory::released_histories(std::span<const HistoryPrefix* const> removed) const {
-    std::vector<HistoryId> result;
+    if (removed.empty()) return {};
+    std::vector<HistoryId> handles;
+    handles.reserve(removed.size());
     for (const auto* prefix : removed) {
         if (!prefix || prefix->store_ != this)
             throw std::invalid_argument("foreign history retirement proof");
-        const auto handle   = prefix->history();
+        const auto handle = prefix->history();
+        (void)require(handle);
+        handles.push_back(handle);
+    }
+    std::sort(handles.begin(), handles.end(),
+              [](const auto a, const auto b) { return a.index < b.index; });
+    std::vector<HistoryId> result;
+    for (std::size_t begin = 0; begin < handles.size();) {
+        auto end = begin + 1;
+        while (end < handles.size() && handles[end].index == handles[begin].index) ++end;
+        const auto handle   = handles[begin];
         const auto& history = require(handle);
-        if (history.owned || std::find(result.begin(), result.end(), handle) != result.end())
-            continue;
-        const auto count = std::count_if(removed.begin(), removed.end(),
-                                         [&](const auto* p) { return p->history() == handle; });
-        if (count == history.prefix_count) result.push_back(handle);
+        if (!history.owned && end - begin == history.prefix_count) result.push_back(handle);
+        begin = end;
     }
     return result;
 }
 
 std::vector<PageId>
 HistoryDirectory::released_pages(std::span<const HistoryPrefix* const> removed) const {
-    std::map<std::uint32_t, HistoryId> touched;
+    if (removed.empty()) return {};
+    std::vector<const HistoryPrefix*> sorted;
+    sorted.reserve(removed.size());
     for (const auto* prefix : removed) {
         if (!prefix || prefix->store_ != this)
             throw std::invalid_argument("foreign KV prefix release");
         (void)require(prefix->history());
-        touched.emplace(prefix->history().index, prefix->history());
+        sorted.push_back(prefix);
     }
+    std::sort(sorted.begin(), sorted.end(), [](const auto* a, const auto* b) {
+        if (a->history().index != b->history().index)
+            return a->history().index < b->history().index;
+        return a->frontier() < b->frontier();
+    });
 
     std::vector<PageId> candidates;
-    for (const auto& [index, handle] : touched) {
+    for (std::size_t begin = 0; begin < sorted.size();) {
+        const auto handle = sorted[begin]->history();
+        auto end          = begin + 1;
+        while (end < sorted.size() && sorted[end]->history().index == handle.index) ++end;
         const auto& history = require(handle);
-        if (history.owned) continue;
-        const auto retained = retained_after(handle, removed);
-        for (auto i = page_count(retained); i < history.page_count; ++i) {
-            const auto page = membership(history, i);
-            (void)pages_->descriptor_index(page);
-            candidates.push_back(page);
+        if (!history.owned) {
+            std::uint32_t retained = 0;
+            std::size_t cursor     = end;
+            for (auto it = history.prefixes.rbegin(); it != history.prefixes.rend(); ++it) {
+                while (cursor > begin && sorted[cursor - 1]->frontier() > it->frontier) --cursor;
+                std::size_t erased = 0;
+                while (cursor > begin && sorted[cursor - 1]->frontier() == it->frontier) {
+                    ++erased;
+                    --cursor;
+                }
+                if (erased > it->count)
+                    throw std::logic_error("KV release counts a prefix more than once");
+                if (erased < it->count) {
+                    retained = it->frontier;
+                    break;
+                }
+            }
+            for (auto i = page_count(retained); i < history.page_count; ++i) {
+                const auto page = membership(history, i);
+                (void)pages_->descriptor_index(page);
+                candidates.push_back(page);
+            }
         }
+        begin = end;
     }
     std::vector<PageId> result;
     std::sort(candidates.begin(), candidates.end(),

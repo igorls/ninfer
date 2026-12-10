@@ -1961,23 +1961,64 @@ void test_committed_repeated_demand_admits_a_new_short_working_set() {
             "publishing the newly learned Shared point lost its actual demand evidence");
 }
 
-void test_a_second_request_sights_a_crossed_frontier() {
+void test_prior_sighting_promotes_discovered_frontier_on_commit() {
     Fixture f(0);
-    const Base incoming{.tokens = tokens(3, 1000), .captures = {2}};
-    require(!f.cache.sighted_by_another(incoming, 2, 7), "an uncrossed frontier was sighted");
+    const Base incoming{.tokens = tokens(200, 1000), .captures = {160}};
+    require(!f.cache.capture_admission(f.program, 0, incoming, 160, Role::SharedPrefix)
+                 .demand.reused(),
+            "an unseen frontier qualified repeated demand");
+    f.cache.observe_prior_sighting(incoming, 160);
+    require(!f.cache.capture_admission(f.program, 0, incoming, 160, Role::SharedPrefix)
+                 .demand.reused(),
+            "a single seeded prior sighting prematurely qualified repeated demand");
     (void)f.begin(incoming);
-    f.cache.observe_committed(incoming, 7, 0, 3, incoming.captures);
-    require(!f.cache.sighted_by_another(incoming, 2, 7),
-            "a request's own crossing counted as another sighting");
-    require(f.cache.sighted_by_another(incoming, 2, 8),
-            "the second request did not sight a frontier the first one crossed");
-    require(!f.cache.capture_admission(f.program, 0, incoming, 2, ninfer::runtime::CheckpointRole::SharedPrefix).demand.reused(),
-            "a sighting before the second request's commit qualified repeated demand");
-    (void)f.begin(incoming);
-    f.cache.observe_committed(incoming, 8, 0, 3, incoming.captures);
-    require(f.cache.sighted_by_another(incoming, 2, 7) &&
-                f.cache.sighted_by_another(incoming, 2, 8),
-            "repeated demand stopped counting as a sighting for its own requests");
+    f.cache.observe_committed(incoming, 8, 0, 200, incoming.captures);
+    require(f.cache.capture_admission(f.program, 0, incoming, 160, Role::SharedPrefix)
+                .demand.reused(),
+            "committing across a frontier with a prior sighting did not promote it to repeated demand");
+}
+
+void test_excluded_fallbacks_preserve_turn_capture_budget() {
+    // Full cache with 2 cold fillers (100 tokens each, 1 device block each).
+    Fixture f(128);
+    const auto filler1 = f.program.add(tokens(100, 1000));
+    const auto filler2 = f.program.add(tokens(100, 2000));
+    f.publish(filler1);
+    f.publish(filler2);
+
+    // Turn 1 has a 500-token system prefix (EngineStructural) + 10-token user suffix = 510 tokens.
+    const Base turn1{.tokens = tokens(510, 3000), .captures = {500, 510}};
+    // Step 1: Turn 1 publishes H_sys at 500 (replacing filler1).
+    const auto sys_admission =
+        f.cache.capture_admission(f.program, 0, turn1, 500, Role::SharedPrefix);
+    auto sys_decision = f.cache.begin_reclaim(f.program, sys_admission);
+    const auto sys_victims =
+        f.cache.capture_victims(f.program, f.program.pressure(1), sys_decision);
+    require(sys_victims && sys_victims->size() == 1,
+            "first-sighting structural prefix could not evict a shorter cold filler");
+    for (const auto v : *sys_victims) require(f.program.release_checkpoint(v), "release filler");
+    const auto h_sys = f.program.add(tokens(500, 3000));
+    f.publish(h_sys);
+
+    // Step 2: Without excluding h_sys, turn1's 510-token SharedPrefix gain is only 10 tokens (< 100
+    // filler2), so capture_victims is rejected.
+    const auto shrunk_admission =
+        f.cache.capture_admission(f.program, 0, turn1, 510, Role::SharedPrefix);
+    auto shrunk_decision = f.cache.begin_reclaim(f.program, shrunk_admission);
+    require(!f.cache.capture_victims(f.program, f.program.pressure(1), shrunk_decision).has_value(),
+            "control check: unexcluded h_sys should shrink 510-token gain below filler2");
+
+    // Step 3: With h_sys passed in excluded_fallbacks (because turn1 itself just published h_sys),
+    // 510's gain is evaluated as full 510 tokens (> 100 filler2), so filler2 is evicted and BOTH
+    // h_sys(500) and turn1(510) survive in the cache.
+    const std::array<Handle, 1> excluded{h_sys};
+    const auto protected_admission = f.cache.capture_admission(
+        f.program, 0, turn1, 510, Role::SharedPrefix, {}, nullptr, excluded);
+    auto protected_decision = f.cache.begin_reclaim(f.program, protected_admission);
+    const auto turn_victims =
+        f.cache.capture_victims(f.program, f.program.pressure(1), protected_decision);
+    require(turn_victims && turn_victims->size() == 1 && turn_victims->front() != h_sys,
+            "excluding own structural prefix did not preserve turn-closure budget against filler");
 }
 
 void test_optional_capture_budget_spans_host_and_device_actions() {
@@ -3869,7 +3910,8 @@ int main() {
         test_optional_capture_does_not_inherit_required_eviction_rights();
         test_physical_host_alias_uses_all_holders_priority();
         test_committed_repeated_demand_admits_a_new_short_working_set();
-        test_a_second_request_sights_a_crossed_frontier();
+        test_prior_sighting_promotes_discovered_frontier_on_commit();
+        test_excluded_fallbacks_preserve_turn_capture_budget();
         test_cold_writeback_protects_reused_history();
         test_host_preflight_counts_aliases_and_has_no_partial_deletion();
         test_candidates_keep_all_frontiers_and_independent_contents();

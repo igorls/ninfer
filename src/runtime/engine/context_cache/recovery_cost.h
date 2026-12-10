@@ -374,44 +374,53 @@ class RecoveryCostEvaluation {
 public:
     RecoveryCostEvaluation(Session& session, std::span<const Handle> advertised, Ledger* ledger,
                            const ContextMachineCostModel& costs,
-                           std::span<const Point> projected = {})
+                           std::span<const Point> projected = {}, bool reuse_ledger_basis = false)
         : memory_(session.recovery_budget()), session_(session), ledger_(ledger), costs_(costs),
           view_{*this}, topology_(session.recovery_budget()) {
-        auto current = session.recovery_points();
-        memory_.acquire(current.capacity() * sizeof(Point));
-        const auto by_slot = [](const auto& a, const auto& b) {
-            return a.handle.index < b.handle.index;
-        };
-        std::sort(current.begin(), current.end(), by_slot);
-        memory_.reserve(entries_, current.size() + (ledger ? ledger->basis.size() : 0));
-        for (auto& point : current) {
-            if (ledger && !ledger->contains(point.handle)) continue;
-            auto value = std::make_shared<Value>(session, *point.description, costs);
-            Entry entry{point.handle, value, value, value, false, false, !ledger};
-            if (ledger) {
-                auto old =
-                    std::lower_bound(ledger->basis.begin(), ledger->basis.end(), point, by_slot);
-                while (old != ledger->basis.end() && old->handle.index == point.handle.index &&
-                       old->handle != point.handle)
-                    ++old;
-                entry.target = old != ledger->basis.end() && old->handle == point.handle;
-                if (entry.target && ledger->affected(point.handle)) {
-                    entry.reference          = old->description;
-                    entry.restored_reference = true;
-                }
-            }
-            entries_.push_back(std::move(entry));
-        }
-        if (ledger)
+        if (ledger && reuse_ledger_basis) {
+            memory_.reserve(entries_, ledger->basis.size());
             for (const auto& old : ledger->basis) {
-                const auto live = std::lower_bound(current.begin(), current.end(), old, by_slot);
-                if (live != current.end() && live->handle == old.handle) continue;
-                // External deletion is absent from both source views. Its identity remains
-                // a scoring target; only our own deletion restores a reference source.
-                const bool ours = ledger->retired(old.handle);
-                entries_.push_back(
-                    {old.handle, old.description, {}, {}, false, false, true, ours, !ours});
+                entries_.push_back({old.handle, old.description, old.description, old.description,
+                                    false, false, true});
             }
+        } else {
+            auto current = session.recovery_points();
+            memory_.acquire(current.capacity() * sizeof(Point));
+            const auto by_slot = [](const auto& a, const auto& b) {
+                return a.handle.index < b.handle.index;
+            };
+            std::sort(current.begin(), current.end(), by_slot);
+            memory_.reserve(entries_, current.size() + (ledger ? ledger->basis.size() : 0));
+            for (auto& point : current) {
+                if (ledger && !ledger->contains(point.handle)) continue;
+                auto value = std::make_shared<Value>(session, *point.description, costs);
+                Entry entry{point.handle, value, value, value, false, false, !ledger};
+                if (ledger) {
+                    auto old =
+                        std::lower_bound(ledger->basis.begin(), ledger->basis.end(), point, by_slot);
+                    while (old != ledger->basis.end() && old->handle.index == point.handle.index &&
+                           old->handle != point.handle)
+                        ++old;
+                    entry.target = old != ledger->basis.end() && old->handle == point.handle;
+                    if (entry.target && ledger->affected(point.handle)) {
+                        entry.reference          = old->description;
+                        entry.restored_reference = true;
+                    }
+                }
+                entries_.push_back(std::move(entry));
+            }
+            if (ledger)
+                for (const auto& old : ledger->basis) {
+                    const auto live = std::lower_bound(current.begin(), current.end(), old, by_slot);
+                    if (live != current.end() && live->handle == old.handle) continue;
+                    // External deletion is absent from both source views. Its identity remains
+                    // a scoring target; only our own deletion restores a reference source.
+                    const bool ours = ledger->retired(old.handle);
+                    entries_.push_back(
+                        {old.handle, old.description, {}, {}, false, false, true, ours, !ours});
+                }
+            memory_.release(current.capacity() * sizeof(Point));
+        }
         for (const auto& entry : entries_)
             native_capacity_ = std::max<std::size_t>(native_capacity_, entry.handle.index + 1);
         memory_.reserve(native_slots_, native_capacity_);
@@ -570,8 +579,7 @@ public:
         }
         baseline_ = baseline_sum_.value();
         if (ledger_) ledger_->loss_after = baseline_;
-        memory_.release(current.capacity() * sizeof(Point) +
-                        target_counts.capacity() * sizeof(std::size_t));
+        memory_.release(target_counts.capacity() * sizeof(std::size_t));
     }
 
     bool contains(Handle h) const { return find(h).has_value(); }
@@ -677,11 +685,13 @@ public:
     }
 
     std::uint64_t recovery_cost(const RecoveryDescription& target,
-                                std::span<const Handle> removed = {}) const {
+                                std::span<const Handle> removed  = {},
+                                std::span<const Handle> excluded = {}) const {
         auto before = costs_.prefill_ns(target.work->rebuild(0));
         for (const auto& entry : entries_) {
             const auto& source = entry.current;
             if (!source || !entry.current_visible || contains(removed, entry.handle) ||
+                contains(excluded, entry.handle) ||
                 !session_.recovery_precedes(source->prefix, source->frontier, target.prefix,
                                             target.frontier))
                 continue;
@@ -697,8 +707,9 @@ public:
     }
 
     std::uint64_t gain(const RecoveryDescription& target,
-                       std::span<const Handle> removed = {}) const {
-        return gain_from(recovery_cost(target, removed), target);
+                       std::span<const Handle> removed  = {},
+                       std::span<const Handle> excluded = {}) const {
+        return gain_from(recovery_cost(target, removed, excluded), target);
     }
 
     // Precomputed prefix sources for a fixed recovery target, sorted by ascending cost so
@@ -709,13 +720,15 @@ public:
         std::vector<std::pair<Handle, std::uint64_t>> sources;
     };
 
-    [[nodiscard]] PreparedTarget prepare_target(const RecoveryDescription& target) const {
+    [[nodiscard]] PreparedTarget
+    prepare_target(const RecoveryDescription& target,
+                   std::span<const Handle> excluded = {}) const {
         PreparedTarget result;
         result.root_cost   = costs_.prefill_ns(target.work->rebuild(0));
         result.target_cost = restore_cost(target, target.placement);
         for (const auto& entry : entries_) {
             const auto& source = entry.current;
-            if (!source || !entry.current_visible ||
+            if (!source || !entry.current_visible || contains(excluded, entry.handle) ||
                 !session_.recovery_precedes(source->prefix, source->frontier, target.prefix,
                                             target.frontier))
                 continue;

@@ -56,6 +56,7 @@ public:
         std::optional<Handle> checkpoint;
         std::optional<Handle> replacement;
         std::vector<Handle> sources;
+        std::vector<Handle> excluded_fallbacks;
         PlacementId placement;
         std::shared_ptr<const RecoveryDescription> target;
         std::uint64_t pending_action = 0;
@@ -84,8 +85,56 @@ public:
         std::uint64_t id = 0;
         mutable std::unique_ptr<Ledger> ledger;
         mutable std::uint64_t ledger_catalog_revision = 0;
+        mutable std::shared_ptr<void> scoped_eval;
+        mutable std::uint64_t scoped_eval_catalog_revision = 0;
+        mutable std::uint64_t scoped_eval_ledger_revision  = 0;
+        mutable bool scoped_eval_active                    = false;
         ReclaimRights rights;
         std::vector<Handle> protected_points;
+
+        void invalidate_evaluation() const noexcept { scoped_eval.reset(); }
+    };
+
+    class ScopedEvaluation {
+    public:
+        ScopedEvaluation() = default;
+        explicit ScopedEvaluation(const ReclaimCursor* cursor) noexcept : cursor_(cursor) {
+            if (cursor_) cursor_->scoped_eval_active = true;
+        }
+        ScopedEvaluation(const ScopedEvaluation&)            = delete;
+        ScopedEvaluation& operator=(const ScopedEvaluation&) = delete;
+        ScopedEvaluation(ScopedEvaluation&& other) noexcept
+            : cursor_(std::exchange(other.cursor_, nullptr)) {}
+        ScopedEvaluation& operator=(ScopedEvaluation&& other) noexcept {
+            if (this != &other) {
+                reset();
+                cursor_ = std::exchange(other.cursor_, nullptr);
+            }
+            return *this;
+        }
+        ~ScopedEvaluation() { reset(); }
+
+        void bind(const ReclaimCursor* cursor) noexcept {
+            if (cursor_ == cursor) return;
+            reset();
+            cursor_ = cursor;
+            if (cursor_) cursor_->scoped_eval_active = true;
+        }
+
+        void invalidate() const noexcept {
+            if (cursor_) cursor_->invalidate_evaluation();
+        }
+
+        void reset() noexcept {
+            if (cursor_) {
+                cursor_->scoped_eval_active = false;
+                cursor_->invalidate_evaluation();
+                cursor_ = nullptr;
+            }
+        }
+
+    private:
+        const ReclaimCursor* cursor_ = nullptr;
     };
 
     struct ReclaimActionQuote {
@@ -672,8 +721,9 @@ public:
 
     [[nodiscard]] Admission capture_admission(Session& session, OwnerToken owner, const Base& base,
                                               std::uint32_t frontier, CheckpointRole purpose,
-                                              PlacementId placement         = {},
-                                              const CaptureCostQuote* quote = nullptr) const {
+                                              PlacementId placement                   = {},
+                                              const CaptureCostQuote* quote           = nullptr,
+                                              std::span<const Handle> excluded_fallbacks = {}) const {
         auto demand = demand_priority(base.prefix_key(frontier));
         if (!demand.reused() && purpose == CheckpointRole::InputReplay) {
             if (const auto* entry = find_owner(owner);
@@ -688,33 +738,32 @@ public:
                                                                   : std::nullopt;
         if (replacement && !session.checkpoint_recovery_frontier(*replacement, base, frontier))
             replacement.reset();
-        return {.priority       = priority,
-                .demand         = demand,
-                .purpose        = purpose,
-                .owner          = owner,
-                .base           = &base,
-                .frontier       = frontier,
-                .replacement    = replacement,
-                .placement      = placement,
-                .target         = quote ? quote->retained : nullptr,
-                .pending_action = quote ? action_cost(quote->work) : 0};
+        return {.priority           = priority,
+                .demand             = demand,
+                .purpose            = purpose,
+                .owner              = owner,
+                .base               = &base,
+                .frontier           = frontier,
+                .replacement        = replacement,
+                .excluded_fallbacks = {excluded_fallbacks.begin(), excluded_fallbacks.end()},
+                .placement          = placement,
+                .target             = quote ? quote->retained : nullptr,
+                .pending_action     = quote ? action_cost(quote->work) : 0};
     }
 
-    // A capture runs before its own request's crossing is observed, so a frontier that another
-    // request has already crossed is being sighted for at least the second time.
-    [[nodiscard]] bool sighted_by_another(const Base& base, std::uint32_t frontier,
-                                          std::uint64_t request_id) const {
+    // Seed one prior sighting for a divergence frontier discovered against a retained
+    // PrefixStore edge so the discovering request's own commit promotes it to repeat demand.
+    void observe_prior_sighting(const Base& base, std::uint32_t frontier) {
+        if (!enabled_ || !frontier) return;
         const auto key = base.prefix_key(frontier);
-        if (!key) { return false; }
-        const auto found = demand_lookup_.find(*key);
-        return found != demand_lookup_.end() &&
-               (found->second->priority.at(request_epoch_).reused() ||
-                found->second->request_id != request_id);
+        if (!key || demand_lookup_.contains(*key)) return;
+        remember_demand(*key, frontier, 0);
     }
 
     [[nodiscard]] ReclaimCursor begin_reclaim(Session& session,
                                               std::optional<Admission> admission = std::nullopt,
-                                              ReclaimRights rights               = {}) {
+                                              ReclaimRights rights               = {},
+                                              bool cache_evaluation              = false) {
         prune(session);
         auto cursor      = reclaim_order(session);
         cursor.id        = ++decision_clock_;
@@ -728,8 +777,13 @@ public:
                             cursor.protected_points.push_back(point.handle);
         }
         if (admission) {
-            Evaluation evaluation{.cursor = &cursor};
-            (void)recovery(session, evaluation);
+            if (cache_evaluation) {
+                auto& eval = cursor_evaluation(session, cursor);
+                (void)recovery(session, eval);
+            } else {
+                Evaluation evaluation{.cursor = &cursor};
+                (void)recovery(session, evaluation);
+            }
         }
         return cursor;
     }
@@ -745,7 +799,8 @@ public:
             if (session.valid_checkpoint(victim.handle) && referenced[victim.handle.index])
                 allowed.push_back(victim.handle);
         auto plan = session.plan_releases(allowed, {}, assessment.demand);
-        Evaluation evaluation{.cursor = &cursor};
+        Evaluation local{.cursor = &cursor};
+        auto& evaluation = reuse_or_local_evaluation(session, cursor, local);
         const std::array<const Admission*, 1> admissions{cursor.admission ? &*cursor.admission
                                                                           : nullptr};
         ReclaimSelection<ResourceManager> selection(*this, session, assessment, cursor, evaluation,
@@ -768,7 +823,8 @@ public:
             if (session.valid_checkpoint(victim.handle) && referenced[victim.handle.index])
                 allowed.push_back(victim.handle);
         auto plans = session.plan_reclaim(allowed, {}, assessment.demand);
-        Evaluation evaluation{.cursor = &cursor};
+        Evaluation local{.cursor = &cursor};
+        auto& evaluation = reuse_or_local_evaluation(session, cursor, local);
         using Demotion = typename decltype(plans.demotions)::value_type;
         std::optional<Demotion> combined;
         std::vector<bool> selected(plans.demotions.size());
@@ -871,6 +927,7 @@ public:
             if (started == ContextStart::Started) {
                 cursor.ledger->accept(best->plan.sources, {}, best->quote.loss_after,
                                       best->quote.action_cost, best->quote.budgeted);
+                cursor.invalidate_evaluation();
                 return session.has_context_operation() ? ReclaimProgress::Transferring
                                                        : ReclaimProgress::Changed;
             }
@@ -887,13 +944,14 @@ public:
                  std::optional<Admission> admission      = std::nullopt,
                  const ReclaimCursor* decision = nullptr, ReclaimRights rights = {}) {
         prune(session);
-        Evaluation evaluation{.cursor = decision};
         if (decision) {
+            Evaluation local{.cursor = decision};
+            auto& evaluation = reuse_or_local_evaluation(session, *decision, local);
             return host_victims_in_order(session, write, incoming, later_snapshots, excluded,
                                          decision->admission, *decision, evaluation);
         }
-        auto cursor       = begin_reclaim(session, admission, rights);
-        evaluation.cursor = &cursor;
+        auto cursor = begin_reclaim(session, admission, rights);
+        Evaluation evaluation{.cursor = &cursor};
         return host_victims_in_order(session, write, incoming, later_snapshots, excluded, admission,
                                      cursor, evaluation);
     }
@@ -902,8 +960,9 @@ public:
                                                    std::span<const Handle> handles,
                                                    const ReclaimCursor& cursor) const {
         include_required_snapshots(session, cursor, handles);
-        Evaluation evaluation{.cursor = &cursor};
-        auto& values = recovery(session, evaluation);
+        Evaluation local{.cursor = &cursor};
+        auto& evaluation = reuse_or_local_evaluation(session, cursor, local);
+        auto& values     = recovery(session, evaluation);
         return {cursor.id,
                 cursor.ledger->revision,
                 {handles.begin(), handles.end()},
@@ -1018,7 +1077,8 @@ public:
     [[nodiscard]] std::optional<ReclaimActionQuote>
     quote_capture(Session& session, const CaptureCostQuote& capture, const ReclaimCursor& cursor,
                   std::span<const Handle> removed = {}) const {
-        Evaluation evaluation{.cursor = &cursor};
+        Evaluation local{.cursor = &cursor};
+        auto& evaluation   = reuse_or_local_evaluation(session, cursor, local);
         auto& values       = recovery(session, evaluation);
         const auto loss    = values.total_loss(removed);
         const auto action  = action_cost(capture.work);
@@ -1032,9 +1092,10 @@ public:
 
     [[nodiscard]] ReclaimProgress maintain(Session& session, const ContextAssessment& assessment,
                                            const ReclaimCursor& cursor) const {
-        Evaluation evaluation{.cursor = &cursor};
-        auto& values    = recovery(session, evaluation);
-        const auto cost = action_cost(session.maintenance_work(assessment));
+        Evaluation local{.cursor = &cursor};
+        auto& evaluation = reuse_or_local_evaluation(session, cursor, local);
+        auto& values     = recovery(session, evaluation);
+        const auto cost  = action_cost(session.maintenance_work(assessment));
         if (cursor.admission) {
             const auto& a = *cursor.admission;
             const auto target =
@@ -1051,6 +1112,7 @@ public:
         const auto started = session.start_maintenance(assessment);
         if (started == ContextStart::Started) {
             cursor.ledger->accept({}, {}, values.total_loss(), cost);
+            cursor.invalidate_evaluation();
             return session.has_context_operation() ? ReclaimProgress::Transferring
                                                    : ReclaimProgress::Changed;
         }
@@ -1063,6 +1125,7 @@ public:
             quote.revision != cursor.ledger->revision || !quote.retired.empty())
             throw std::logic_error("context action differs from its decision quote");
         cursor.ledger->accept({}, {}, quote.loss_after, quote.action_cost, quote.budgeted);
+        cursor.invalidate_evaluation();
     }
 
     void adopt_release(Session& session, std::span<const Handle> handles, ReclaimCursor& cursor,
@@ -1078,6 +1141,7 @@ public:
         }
         cursor.ledger->accept(handles, handles, quote.loss_after, quote.action_cost,
                               quote.budgeted);
+        cursor.invalidate_evaluation();
         prune(session);
     }
 
@@ -1914,24 +1978,68 @@ private:
         return projected;
     }
 
-    void prepare_ledger(Session& session, const ReclaimCursor& cursor) const {
+    bool prepare_ledger(Session& session, const ReclaimCursor& cursor,
+                        Evaluation* active = nullptr) const {
         const auto revision = session.checkpoint_catalog_revision();
-        if (cursor.ledger && cursor.ledger_catalog_revision == revision) return;
+        if (cursor.ledger && cursor.ledger_catalog_revision == revision) return false;
         if (cursor.ledger && (!cursor.ledger->effects.empty() || cursor.ledger->paid_actions ||
                               cursor.ledger->loss_after || cursor.ledger->bounded_actions))
-            return;
+            return false;
         // Before any action is accepted, a new catalog invalidates the unexecuted quote.
         // Once execution starts, its priced capabilities and paid fees remain fixed.
         const auto next = cursor.ledger ? cursor.ledger->revision + 1 : 0;
         cursor.ledger.reset();
-        cursor.ledger           = std::make_unique<Ledger>(session, advertised(session), costs_);
-        cursor.ledger->revision = next;
+        cursor.ledger                  = std::make_unique<Ledger>(session, advertised(session), costs_);
+        cursor.ledger->revision        = next;
         cursor.ledger_catalog_revision = revision;
+        if (active && cursor.scoped_eval.get() == active) {
+            active->retained.reset();
+            active->recovery.reset();
+            active->host.reset();
+            active->facts.reset();
+            cursor.scoped_eval_catalog_revision = revision;
+            cursor.scoped_eval_ledger_revision  = next;
+        } else {
+            cursor.invalidate_evaluation();
+        }
+        return true;
+    }
+
+    Evaluation& cursor_evaluation(Session& session, const ReclaimCursor& cursor) const {
+        const auto catalog_rev = session.checkpoint_catalog_revision();
+        const auto ledger_rev  = cursor.ledger ? cursor.ledger->revision : UINT64_MAX;
+        if (!cursor.scoped_eval || cursor.scoped_eval_catalog_revision != catalog_rev ||
+            cursor.scoped_eval_ledger_revision != ledger_rev) {
+            auto created                        = std::make_shared<Evaluation>();
+            created->cursor                     = &cursor;
+            cursor.scoped_eval                  = std::move(created);
+            cursor.scoped_eval_catalog_revision = catalog_rev;
+            cursor.scoped_eval_ledger_revision  = ledger_rev;
+        }
+        auto& eval  = *static_cast<Evaluation*>(cursor.scoped_eval.get());
+        eval.cursor = &cursor;
+        return eval;
+    }
+
+    Evaluation& reuse_or_local_evaluation(Session& session, const ReclaimCursor& cursor,
+                                          Evaluation& local) const {
+        if (cursor.scoped_eval_active) return cursor_evaluation(session, cursor);
+        if (!cursor.scoped_eval) return local;
+        const auto catalog_rev = session.checkpoint_catalog_revision();
+        const auto ledger_rev  = cursor.ledger ? cursor.ledger->revision : UINT64_MAX;
+        if (cursor.scoped_eval_catalog_revision != catalog_rev ||
+            cursor.scoped_eval_ledger_revision != ledger_rev) {
+            cursor.invalidate_evaluation();
+            return local;
+        }
+        auto& eval  = *static_cast<Evaluation*>(cursor.scoped_eval.get());
+        eval.cursor = &cursor;
+        return eval;
     }
 
     void include_required_snapshots(Session& session, const ReclaimCursor& cursor,
                                     std::span<const Handle> handles) const {
-        prepare_ledger(session, cursor);
+        (void)prepare_ledger(session, cursor);
         if (cursor.admission || cursor.rights.purpose != ReclaimPurpose::Execution) return;
         std::vector<Handle> added;
         for (auto h : handles)
@@ -1939,14 +2047,17 @@ private:
         if (added.empty()) return;
         const auto points = session.recovery_points({}, added);
         cursor.ledger->include_required(session, points, advertised(session), costs_);
+        cursor.invalidate_evaluation();
     }
 
     [[nodiscard]] Recovery& recovery(Session& session, Evaluation& evaluation) const {
-        if (evaluation.cursor) prepare_ledger(session, *evaluation.cursor);
+        const bool fresh_ledger =
+            evaluation.cursor ? prepare_ledger(session, *evaluation.cursor, &evaluation) : false;
         if (!evaluation.recovery)
             evaluation.recovery.emplace(
                 session, retained(session, evaluation),
-                evaluation.cursor ? evaluation.cursor->ledger.get() : nullptr, costs_);
+                evaluation.cursor ? evaluation.cursor->ledger.get() : nullptr, costs_,
+                std::span<const RecoveryPoint<Handle>>{}, fresh_ledger);
         if (evaluation.cursor && evaluation.cursor->admission) {
             auto& ledger = *evaluation.cursor->ledger;
             if (!ledger.initial_gain) {
@@ -1959,7 +2070,8 @@ private:
                                                          admission.placement)
                                : nullptr);
                 if (target) {
-                    ledger.target_before = evaluation.recovery->recovery_cost(*target);
+                    ledger.target_before = evaluation.recovery->recovery_cost(
+                        *target, {}, admission.excluded_fallbacks);
                     ledger.initial_gain =
                         evaluation.recovery->gain_from(*ledger.target_before, *target);
                 } else {
@@ -2288,7 +2400,8 @@ private:
                                     ? admission.target
                                     : session.recovery_target(*admission.base, admission.frontier,
                                                               admission.placement);
-            return recovery(session, evaluation).gain(*target, removed);
+            return recovery(session, evaluation)
+                .gain(*target, removed, admission.excluded_fallbacks);
         }
         if (admission.checkpoint && session.valid_checkpoint(*admission.checkpoint)) {
             auto sources = admission.sources;

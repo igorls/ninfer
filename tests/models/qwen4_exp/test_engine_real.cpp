@@ -512,23 +512,20 @@ bool conversation_chain_survives_a_full_cache() {
             history.push_back(message(ninfer::ChatRole::Assistant, reply.content));
             history.push_back(message(ninfer::ChatRole::User, followup));
         }
-        // The conversation's first turn was the system prefix's first sighting; turns resumed
-        // past it. Another client's question sights it again and publishes it, so a third
-        // question resumes from it instead of prefilling the whole system message.
-        std::uint32_t system_reuse = 0;
-        for (const char* question :
-             {"How many boxes does Entry 7 hold?", "Which shelf holds Entry 9?"}) {
-            system_reuse =
-                engine
-                    .generate(engine.prepare(chat({message(ninfer::ChatRole::System, system),
-                                                   message(ninfer::ChatRole::User, question)})),
-                              greedy(4))
-                    .stats.reused_prompt_tokens;
-        }
-        std::cout << "a third question reused " << system_reuse << " of the first turn's "
-                  << first_prompt << " prompt tokens\n";
+        // The conversation's first turn published the leading system prefix on first sighting
+        // without shrinking its own turn-closure budget, so the very next independent client
+        // question reuses the system prefix immediately without a second cold miss.
+        const auto system_reuse =
+            engine
+                .generate(engine.prepare(chat({message(ninfer::ChatRole::System, system),
+                                               message(ninfer::ChatRole::User,
+                                                       "How many boxes does Entry 7 hold?")})),
+                          greedy(4))
+                .stats.reused_prompt_tokens;
+        std::cout << "the next independent question reused " << system_reuse
+                  << " of the first turn's " << first_prompt << " prompt tokens\n";
         if (system_reuse + 48U < first_prompt) {
-            return fail("a system prefix sighted by a second request was not published");
+            return fail("a system prefix was not published on its first sighting");
         }
         return true;
     });
