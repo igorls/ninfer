@@ -39,6 +39,7 @@ struct PhysicalReclaim {
         std::vector<StateId> states;
         std::vector<std::vector<Page>> pages;
         ContextReleaseSet released;
+        bool has_released = false;
     };
 
     std::vector<Group> groups;
@@ -47,7 +48,7 @@ struct PhysicalReclaim {
     template <class Store>
     PhysicalReclaim(const Store& checkpoints, const ContextDirectory& directory,
                     std::span<const ReclaimPool> pools, std::span<const CheckpointHandle> allowed,
-                    std::span<const CheckpointHandle> excluded)
+                    std::span<const CheckpointHandle> excluded, bool keep_group_released = true)
         : inventory(std::make_shared<ReleaseInventory<ContextReleaseSet>>(checkpoints.size())) {
         const auto& states = directory.states();
         std::vector<bool> eligible(checkpoints.size());
@@ -142,8 +143,10 @@ struct PhysicalReclaim {
             };
 
             std::vector<PageOwners> owners;
+            owners.resize(releasable.size());
             std::vector<std::vector<std::uint32_t>> holder_sets;
             std::unordered_map<std::uint64_t, std::uint32_t> merged_sets;
+            std::vector<PageId> interval_pages;
             for (const auto& history : histories_by_id) {
                 if (history.holders.empty()) continue;
                 std::vector<std::uint32_t> boundaries{0};
@@ -163,17 +166,25 @@ struct PhysicalReclaim {
                     const auto last_owner = holders.back();
                     const auto set        = static_cast<std::uint32_t>(holder_sets.size());
                     holder_sets.push_back(std::move(holders));
-                    for (auto position = begin; position < end; ++position) {
-                        const auto page  = histories.logical_page(history.handle, position);
-                        const auto index = pages.descriptor_index(page);
+                    interval_pages.clear();
+                    histories.append_page_range(history.handle, begin, end, interval_pages);
+                    std::uint32_t prev_in = none, prev_out = none;
+                    for (std::uint32_t offset = 0; offset < interval_pages.size(); ++offset) {
+                        const auto page     = interval_pages[offset];
+                        const auto position = begin + offset;
+                        const auto index    = page.index;
                         if (owners.size() <= index) owners.resize(std::size_t(index) + 1);
                         auto& entry  = owners[index];
                         entry.handle = page;
-                        if (entry.holders == none)
+                        if (entry.holders == none) {
                             entry.holders = set;
-                        else {
-                            const auto key       = (std::uint64_t(entry.holders) << 32) | set;
-                            auto [merged, added] = merged_sets.try_emplace(key, holder_sets.size());
+                        } else if (entry.holders == prev_in) {
+                            entry.holders = prev_out;
+                        } else {
+                            prev_in = entry.holders;
+                            const auto key = (std::uint64_t(entry.holders) << 32) | set;
+                            auto [merged, added] = merged_sets.try_emplace(
+                                key, static_cast<std::uint32_t>(holder_sets.size()));
                             if (added) {
                                 std::vector<std::uint32_t> joined;
                                 const auto& left  = holder_sets[entry.holders];
@@ -182,7 +193,8 @@ struct PhysicalReclaim {
                                                std::back_inserter(joined));
                                 holder_sets.push_back(std::move(joined));
                             }
-                            entry.holders = merged->second;
+                            prev_out      = merged->second;
+                            entry.holders = prev_out;
                         }
                         if (last_owner >= entry.last_owner) {
                             entry.last_owner = last_owner;
@@ -194,16 +206,20 @@ struct PhysicalReclaim {
             // Resolve each unique holder set into cohorts at most once instead of per KV page.
             std::vector<Group*> set_groups(holder_sets.size(), nullptr);
             std::vector<std::uint8_t> set_state(holder_sets.size(), 0); // 0=unvisited, 1=ok, 2=denied
+            std::vector<std::pair<Group*, std::size_t>> pool_release_starts;
+            pool_release_starts.reserve(holder_sets.size());
             for (std::uint32_t i = 0; i < owners.size(); ++i) {
                 const auto& entry = owners[i];
                 if (entry.holders == none) continue;
                 auto& state = set_state[entry.holders];
                 if (state == 0) {
                     if (permitted(holder_sets[entry.holders])) {
-                        state                    = 1;
-                        auto& group              = cohorts[holder_sets[entry.holders]];
+                        state                     = 1;
+                        auto& group               = cohorts[holder_sets[entry.holders]];
                         if (group.pages.size() < pools.size()) group.pages.resize(pools.size());
                         set_groups[entry.holders] = &group;
+                        if (group.pages[pool].empty())
+                            pool_release_starts.emplace_back(&group, group.released.pages.size());
                     } else {
                         state = 2;
                     }
@@ -212,32 +228,30 @@ struct PhysicalReclaim {
                 auto& group         = *set_groups[entry.holders];
                 const bool released = i < releasable.size() && releasable[i];
                 group.pages[pool].push_back({entry.handle, entry.position, released});
-                if (released) {
-                    if (pages.device_resident(entry.handle)) {
-                        for (const auto& part : pages.layout().parts) {
-                            const auto probe = pages.probe_restore(entry.handle, part.rank, 0);
-                            if (probe.has_rank && probe.device_covers)
-                                group.released.records.push_back(probe.device_record);
-                        }
-                    }
-                    if (pages.host_resident(entry.handle)) {
-                        const auto host_records =
-                            pages.records(entry.handle, ContextMemory::Host);
-                        group.released.records.insert(group.released.records.end(),
-                                                      host_records.begin(), host_records.end());
-                    }
-                    group.released.pages.push_back(entry.handle);
+                if (released) group.released.pages.push_back(entry.handle);
+            }
+            for (const auto& [group_ptr, start_idx] : pool_release_starts) {
+                const auto& rel_pages = group_ptr->released.pages;
+                if (rel_pages.size() > start_idx) {
+                    pages.collect_all_records(
+                        std::span<const PageId>(rel_pages).subspan(start_idx),
+                        group_ptr->released.records);
                 }
             }
         }
         for (auto& [indices, group] : cohorts) {
+            group.has_released = !group.released.empty();
             group.released.normalize();
             for (const auto i : indices) group.sources.push_back(checkpoints.handle(i));
             for (auto& pages : group.pages)
                 std::sort(pages.begin(), pages.end(),
                           [](const auto& a, const auto& b) { return a.position > b.position; });
             if (group.pages.size() < pools.size()) group.pages.resize(pools.size());
-            inventory->add(group.sources, group.released);
+            if (keep_group_released) {
+                inventory->add(group.sources, group.released);
+            } else {
+                inventory->add(group.sources, std::move(group.released));
+            }
             groups.push_back(std::move(group));
         }
     }

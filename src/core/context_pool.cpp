@@ -484,6 +484,21 @@ struct ContextPool::Impl {
         if (minimum > blocks.size()) {
             result.status        = PoolAvailability::InsufficientCapacity;
             result.reclaim_bytes = checked_multiply(minimum - blocks.size(), geometry.block_bytes);
+            result.block_bytes   = geometry.block_bytes;
+            result.class_shortages.resize(classes.size());
+            for (std::size_t c = 0; c < classes.size(); ++c) {
+                const auto per_block = geometry.classes[c].records_per_block;
+                const auto occ_after = classes[c].blocks * per_block - classes[c].free_records - released[c];
+                const auto available = classes[c].free_records + released[c] - emptied[c] * per_block;
+                const auto deficit   = counts[c] > available ? counts[c] - available : 0;
+                const auto req       = ceil_div(checked_add(occ_after, counts[c]), per_block);
+                std::size_t drop_one = 0;
+                if (req > 0) {
+                    const auto need = checked_add(occ_after, counts[c]) - (req - 1) * per_block;
+                    if (need <= occ_after) drop_one = need;
+                }
+                result.class_shortages[c] = {deficit, drop_one, per_block};
+            }
             return result;
         }
         if (needed <= empty) return result;
@@ -509,16 +524,21 @@ struct ContextPool::Impl {
         std::vector<std::uint32_t> removed_ids;
         if (!releases.empty()) {
             removed_ids.reserve(releases.size());
+            bool sorted_unique = true;
             for (const auto allocation : releases) {
                 const auto& e = require(allocation);
                 if (e.state != State::Live && e.state != State::Reserved)
                     throw std::invalid_argument(
                         "ContextPool: projected release is not immediately releasable");
+                if (!removed_ids.empty() && allocation.index <= removed_ids.back())
+                    sorted_unique = false;
                 removed_ids.push_back(allocation.index);
             }
-            std::sort(removed_ids.begin(), removed_ids.end());
-            removed_ids.erase(std::unique(removed_ids.begin(), removed_ids.end()),
-                              removed_ids.end());
+            if (!sorted_unique) {
+                std::sort(removed_ids.begin(), removed_ids.end());
+                removed_ids.erase(std::unique(removed_ids.begin(), removed_ids.end()),
+                                  removed_ids.end());
+            }
             for (const auto index : removed_ids) --occ[entry(index).block];
         }
         if (ignore_retirement) {
@@ -552,6 +572,19 @@ struct ContextPool::Impl {
         if (total > block_count) {
             assessment.reclaim_bytes =
                 checked_multiply(total - block_count, geometry.block_bytes);
+            assessment.block_bytes = geometry.block_bytes;
+            assessment.class_shortages.resize(class_count);
+            for (std::size_t i = 0; i < class_count; ++i) {
+                const auto per_block = geometry.classes[i].records_per_block;
+                const auto available = assigned[i] * per_block - occupied[i];
+                const auto deficit   = counts[i] > available ? counts[i] - available : 0;
+                std::size_t drop_one = 0;
+                if (required[i] > 0) {
+                    const auto need = checked_add(occupied[i], counts[i]) - (required[i] - 1) * per_block;
+                    if (need <= occupied[i]) drop_one = need;
+                }
+                assessment.class_shortages[i] = {deficit, drop_one, per_block};
+            }
             assessment.status = PoolAvailability::InsufficientCapacity;
             return assessment;
         }
@@ -568,12 +601,21 @@ struct ContextPool::Impl {
         };
 
         std::vector<AssessCandidate> candidates;
+        candidates.reserve(block_count);
         for (std::uint32_t b = 0; b < block_count; ++b) {
             const auto rc = blocks[b].record_class;
             if (rc == absent || occ[b] == 0 || spare[rc] == 0) continue;
-            std::size_t live_count = 0;
-            bool movable           = true;
-            const bool check_removed = !removed_ids.empty();
+            const bool all_live =
+                classes[rc].records[static_cast<std::size_t>(State::PendingRetirement)] == 0 &&
+                classes[rc].records[static_cast<std::size_t>(State::Reserved)] == 0;
+            if (all_live) {
+                candidates.push_back(
+                    {b, std::size_t(occ[b]) * geometry.classes[rc].spec.bytes, occ[b], occ[b]});
+                continue;
+            }
+            std::size_t live_count   = 0;
+            bool movable             = true;
+            const bool check_removed = !removed_ids.empty() && occ[b] != blocks[b].occupied();
             for (const auto index : blocks[b].slots) {
                 if (index == absent) continue;
                 if (check_removed &&

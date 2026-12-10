@@ -297,10 +297,11 @@ public:
                                               bool released) const;
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
                                                   std::span<const CheckpointHandle>,
-                                                  const ContextDemand&) const;
+                                                  const ContextDemand&,
+                                                  bool materialize_releases = true) const;
     [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
     plan_releases(std::span<const CheckpointHandle>, std::span<const CheckpointHandle>,
-                  const ContextDemand&) const;
+                  const ContextDemand&, bool materialize_releases = true) const;
     [[nodiscard]] PhysicalUsageSnapshot usage() const noexcept;
     std::shared_ptr<const ModelDefinition> definition;
     const SessionPlan plan;

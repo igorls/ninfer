@@ -368,10 +368,12 @@ public:
     // Finite physical actions, each including every optional holder needed for its release.
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle> allowed,
                                                   std::span<const CheckpointHandle> excluded,
-                                                  const ContextDemand&) const;
+                                                  const ContextDemand&,
+                                                  bool materialize_releases = true) const;
     [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
     plan_releases(std::span<const CheckpointHandle> allowed,
-                  std::span<const CheckpointHandle> excluded, const ContextDemand&) const;
+                  std::span<const CheckpointHandle> excluded, const ContextDemand&,
+                  bool materialize_releases = true) const;
     [[nodiscard]] runtime::ContextStart
     start_demote(const ContextDemotion&, std::span<const CheckpointHandle> host_victims);
     [[nodiscard]] runtime::ContextStart submit_demotion(const ContextDemotion&,

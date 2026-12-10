@@ -259,6 +259,15 @@ public:
     binding_demand(const HistoryPrefix* source, std::uint32_t frontier, std::uint32_t peak_frontier,
                    std::span<const HistoryPrefix* const> retired = {},
                    std::span<const std::uint32_t> placement      = {}) const;
+    // O(1 + |retired|) tail-only check for replay_requirements(); avoids scanning 0..page_count(frontier).
+    [[nodiscard]] HistoryBindingDemand
+    tail_copy_demand(const HistoryPrefix& source,
+                     std::span<const HistoryPrefix* const> retired = {}) const;
+    // O(|pages| + |owners|) exclusivity check for valid_demotion(): returns true iff every
+    // history holding each page in `pages` is unowned and releases the page when `owners` retire.
+    [[nodiscard]] bool
+    pages_owned_exclusively_by(std::span<const PageId> pages,
+                               std::span<const HistoryPrefix* const> owners) const;
     [[nodiscard]] HistoryBinding
     prepare_binding(const HistoryPrefix* source, std::uint32_t frontier,
                     std::uint32_t peak_frontier, std::int32_t execution_row,
@@ -307,6 +316,8 @@ public:
     [[nodiscard]] std::int32_t bound_row(HistoryId history) const;
     [[nodiscard]] const RowLease& execution_row(HistoryId history) const;
     [[nodiscard]] PageId logical_page(HistoryId history, std::uint32_t index) const;
+    void append_page_range(HistoryId history, std::uint32_t begin, std::uint32_t end,
+                           std::vector<PageId>& out) const;
     [[nodiscard]] ContextRecordBinding physical_page(HistoryId history, std::uint32_t index,
                                                      std::uint32_t rank) const;
     [[nodiscard]] std::span<const std::uint32_t> placement(HistoryId history) const;

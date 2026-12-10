@@ -159,6 +159,14 @@ public:
         return std::exchange(speculative_startup_, std::nullopt);
     }
 
+    // Configures per-cycle wall-clock budgets for synchronous fresh-admission reclaim
+    // slices (negative disables the deadline). Exposed for deterministic scheduling tests.
+    void set_admission_reclaim_budgets(std::chrono::nanoseconds active_budget,
+                                       std::chrono::nanoseconds idle_budget) noexcept {
+        active_admission_reclaim_budget_ns_.store(active_budget.count(), std::memory_order_relaxed);
+        idle_admission_reclaim_budget_ns_.store(idle_budget.count(), std::memory_order_relaxed);
+    }
+
     ~EngineCore() noexcept {
         request_stop();
         if (worker_.joinable()) { worker_.join(); }
@@ -826,6 +834,8 @@ private:
             // lanes finish and this converges instead of being refilled.
             return false;
         }
+        admission_decision_.reset();
+        admission_reclaim_yielded_ = false;
         QuiescenceRequest request;
         {
             std::lock_guard lock(quiescence_mutex_);
@@ -892,12 +902,30 @@ private:
         return true;
     }
 
+    static constexpr std::chrono::milliseconds kDefaultActiveAdmissionReclaimBudget{12};
+    static constexpr std::chrono::milliseconds kDefaultIdleAdmissionReclaimBudget{50};
+    static constexpr std::uint32_t kTinySuffixCaptureThreshold = 100;
+
+    enum class CaptureReclaimMode : std::uint8_t { All, EssentialOnly, None };
+
+    struct AdmissionAttemptResult {
+        bool progressed       = false;
+        bool reclaimed        = false;
+        bool budget_exhausted = false;
+    };
+
     void commit_pending(PendingBatch&& pending, ComputeFlight flight);
 
     void reserve_active_capture(const std::shared_ptr<Request>& request, EngineRequestState next);
 
+    [[nodiscard]] bool is_awaited_shared_frontier(std::uint64_t leader_id,
+                                                  std::uint32_t frontier) const noexcept;
+    void prune_awaited_shared_frontiers() noexcept;
+    [[nodiscard]] bool is_explicit_packed_scoring_branch(const Request& request) const noexcept;
+    void abort_explicit_single_token_terminals();
+
     bool prepare_semantic_capture(const std::shared_ptr<Request>& request,
-                                  bool allow_reclaim = true);
+                                  CaptureReclaimMode reclaim_mode = CaptureReclaimMode::All);
 
     void resolve_prefill_progress(typename ModelContract::PrefillProgress&& progress,
                                   ComputeFlight flight);
@@ -967,7 +995,8 @@ private:
                                  const typename ResourceManagement::SourceChoice& choice,
                                  bool restoring);
 
-    bool try_admit_one(bool restoring);
+    AdmissionAttemptResult try_admit_one(bool restoring,
+                                         Clock::time_point reclaim_deadline = Clock::time_point::max());
 
     void observe_scheduling(const std::shared_ptr<Request>& request,
                             GenerationSchedulingTransition transition, Clock::time_point now = {});
@@ -1147,6 +1176,14 @@ private:
     std::vector<std::shared_ptr<Request>> slots_;
     std::optional<MaterializingRequest> materializing_;
     std::optional<AdmissionDecision> admission_decision_;
+    bool admission_reclaim_yielded_ = false;
+    std::atomic<std::int64_t> active_admission_reclaim_budget_ns_{
+        std::chrono::duration_cast<std::chrono::nanoseconds>(kDefaultActiveAdmissionReclaimBudget)
+            .count()};
+    std::atomic<std::int64_t> idle_admission_reclaim_budget_ns_{
+        std::chrono::duration_cast<std::chrono::nanoseconds>(kDefaultIdleAdmissionReclaimBudget)
+            .count()};
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> awaited_shared_frontiers_;
     std::map<std::uint32_t, PlacementLoad> placement_loads_;
     std::uint64_t admission_generation_ = 1;
     std::vector<std::optional<CaptureDecision>> capture_decisions_;

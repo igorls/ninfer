@@ -38,8 +38,81 @@ void EngineCore<Instance>::reserve_active_capture(const std::shared_ptr<Request>
 }
 
 template <class Instance>
+bool EngineCore<Instance>::is_awaited_shared_frontier(std::uint64_t leader_id,
+                                                      std::uint32_t frontier) const noexcept {
+    return std::find(awaited_shared_frontiers_.begin(), awaited_shared_frontiers_.end(),
+                     std::pair<std::uint64_t, std::uint32_t>{leader_id, frontier}) !=
+           awaited_shared_frontiers_.end();
+}
+
+template <class Instance>
+void EngineCore<Instance>::prune_awaited_shared_frontiers() noexcept {
+    if (awaited_shared_frontiers_.empty()) return;
+    std::erase_if(awaited_shared_frontiers_, [&](const auto& entry) {
+        if (materializing_ && materializing_->request &&
+            materializing_->request->id == entry.first) {
+            return false;
+        }
+        for (const auto& request : slots_) {
+            if (request && request->id == entry.first && !request->is_model_finished()) {
+                return false;
+            }
+        }
+        return true;
+    });
+}
+
+template <class Instance>
+bool EngineCore<Instance>::is_explicit_packed_scoring_branch(const Request& request) const noexcept {
+    const auto& exec = request.options.execution;
+    if (exec.requested_output_tokens > 1 || !exec.allow_packed_prefill ||
+        !exec.logprobs.enabled || exec.logprobs.candidates.empty() || !request.base_plan) {
+        return false;
+    }
+    const auto& cc = request.base_plan->context_cache();
+    if (cc.automatic_checkpoints) return false;
+    const std::uint32_t prompt_tokens =
+        request.admitted_begin ? request.admitted_begin->prompt_tokens
+                               : request.base_plan->summary().prompt_tokens;
+    bool has_mid_prompt_shared = false;
+    for (const auto& opp : cc.opportunities) {
+        if (opp.kind == PromptCacheMarkerKind::PrivateLongAnchor) continue;
+        if (opp.frontier >= prompt_tokens) return false;
+        has_mid_prompt_shared = true;
+    }
+    return has_mid_prompt_shared;
+}
+
+template <class Instance>
+void EngineCore<Instance>::abort_explicit_single_token_terminals() {
+    if (instance_.session->has_context_operation()) return;
+    for (const auto& request : slots_) {
+        if (!request || !request->is_model_finished() || request->capture_pending ||
+            request->consumed_by_commit || request->terminal_error || !request->terminal_reason ||
+            *request->terminal_reason != FinishReason::OutputLimit || !request->sequence ||
+            !request->base_plan || instance_.session->execution_pending(*request->sequence)) {
+            continue;
+        }
+        if (!is_explicit_packed_scoring_branch(*request)) continue;
+        // Packed candidate-logprob 1-token scoring branches with mid-prompt-only shared
+        // markers (e.g. SystemOne Wave-0 state publishers): keep shared-prefix checkpoints
+        // published during prefill, but skip detaching an extra post-answer Continuation leaf.
+        auto aborted = instance_.session->abort(*request->sequence);
+        if (aborted.status != ConsumeStatus::Consumed) {
+            throw std::logic_error(
+                "terminal explicit-breakpoint scoring sequence could not be aborted");
+        }
+        resources_.finish(*instance_.session, request->continuation_owner, *request->base_plan,
+                          request->publication_order);
+        request->continuation_owner = 0;
+        request->speculative_stats  = std::move(aborted.speculative);
+        request->consumed_by_commit = true;
+    }
+}
+
+template <class Instance>
 bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Request>& request,
-                                                    bool allow_reclaim) {
+                                                    CaptureReclaimMode reclaim_mode) {
     auto& decision = capture_decisions_[request->lane->value];
     if (decision && decision->sequence != *request->sequence) { decision.reset(); }
     typename ResourceManagement::ScopedEvaluation eval_scope;
@@ -75,19 +148,63 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                 continue;
             }
         }
+        const bool is_explicit = has_shared_candidate_evidence(
+            capture->evidence, SharedCandidateEvidence::ExplicitBoundary);
+        const bool is_requested = has_shared_candidate_evidence(
+            capture->evidence, SharedCandidateEvidence::RequestedAutomatic);
+        const bool is_structural =
+            instance_.session->capture_is_discovered_prefix(*request->sequence);
+        const bool is_input   = instance_.session->capture_is_input(*request->sequence);
+        const auto discovered = instance_.session->discovered_shared_frontier(*request->sequence);
+        const bool is_discovered = discovered && *discovered == capture->frontier;
+        const bool is_awaited    = is_awaited_shared_frontier(request->id, capture->frontier);
+        if (is_input && !is_explicit && !is_requested && !is_structural && !is_discovered &&
+            !is_awaited && is_explicit_packed_scoring_branch(*request)) {
+            instance_.session->skip_capture(*request->sequence, CaptureSkip::Retained);
+            eval_scope.reset();
+            decision.reset();
+            request_admission_check();
+            continue;
+        }
+        const std::uint32_t prompt_tokens =
+            request->admitted_begin
+                ? request->admitted_begin->prompt_tokens
+                : (request->base_plan ? request->base_plan->summary().prompt_tokens : 0U);
+        const std::uint32_t reused_tokens =
+            request->admitted_begin ? request->admitted_begin->reused_prompt_tokens : 0U;
+        const std::uint32_t uncached_suffix =
+            prompt_tokens > reused_tokens ? prompt_tokens - reused_tokens : 0U;
+        // Suppress mid-suffix capture splitting on tiny uncached suffixes (< 100 tokens)
+        // unless an explicit, requested, structural, discovered, or follower-awaited shared
+        // prefix targets this exact frontier.
+        if (reclaim_mode != CaptureReclaimMode::All && capture->frontier < prompt_tokens &&
+            uncached_suffix < kTinySuffixCaptureThreshold && !is_explicit && !is_requested &&
+            !is_structural && !is_discovered && !is_awaited) {
+            instance_.session->skip_capture(*request->sequence, CaptureSkip::Unavailable);
+            eval_scope.reset();
+            decision.reset();
+            request_admission_check();
+            continue;
+        }
         // Native zero-copy capture with available storage needs no catalog evaluation.
         if (capture->reserved && !decision && !resources_.action_cost(cost.work)) return true;
+        const bool essential_mid_prompt =
+            capture->frontier < prompt_tokens &&
+            (is_explicit || is_requested || is_structural || is_discovered || is_awaited ||
+             (is_input && uncached_suffix >= kTinySuffixCaptureThreshold));
+        const bool allow_reclaim =
+            reclaim_mode == CaptureReclaimMode::All ||
+            (reclaim_mode == CaptureReclaimMode::EssentialOnly && essential_mid_prompt);
         if (!capture->reserved && !allow_reclaim) {
-            // A piggyback capture can use an in-place reservation without starting
-            // maintenance or transfers to acquire one.
+            // Optional pre-prefill and piggyback captures use available storage without
+            // blocking TTFT on synchronous full-cache reclaim or D2H spills; prompt-end
+            // captures retry automatically after the first token via retry_capture().
             instance_.session->skip_capture(*request->sequence);
             eval_scope.reset();
             decision.reset();
             request_admission_check();
             continue;
         }
-        const bool is_structural =
-            instance_.session->capture_is_discovered_prefix(*request->sequence);
         // Fork: a leading structural shared prefix is admitted on its first sighting under
         // the ordinary optional-capture budget. Exclude this request's own newly published
         // structural captures from shrinking the same request's later InputReplay/turn-closure
@@ -97,8 +214,7 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                           : std::span<const Checkpoint>(request->own_structural_captures);
         const auto admission = resources_.capture_admission(
             *instance_.session, request->continuation_owner, *request->base_plan, capture->frontier,
-            instance_.session->capture_is_input(*request->sequence) ? CheckpointRole::InputReplay
-                                                                    : CheckpointRole::SharedPrefix,
+            is_input ? CheckpointRole::InputReplay : CheckpointRole::SharedPrefix,
             instance_.session->placement(*request->sequence), &cost, excluded_fallbacks);
         if (!decision || decision->frontier != capture->frontier) {
             eval_scope.reset();
@@ -667,13 +783,24 @@ bool EngineCore<Instance>::single_flight_wait(const std::shared_ptr<Request>& re
     const auto min_frontier  = best_reused + kMinSingleFlightTokens;
     const bool auto_discover = request->base_plan->context_cache().automatic_checkpoints;
 
+    const auto note_awaited = [&](std::uint64_t leader_id, std::uint32_t frontier) {
+        const std::pair<std::uint64_t, std::uint32_t> entry{leader_id, frontier};
+        if (std::find(awaited_shared_frontiers_.begin(), awaited_shared_frontiers_.end(), entry) ==
+            awaited_shared_frontiers_.end()) {
+            awaited_shared_frontiers_.push_back(entry);
+        }
+    };
+
     const auto matches_upcoming = [&](const std::shared_ptr<Request>& leader,
                                       std::span<const std::uint32_t> frontiers) -> bool {
         for (const auto frontier : frontiers) {
             if (frontier < min_frontier || frontier > prompt_tokens) continue;
             const auto rk = request->base_plan->prefix_key(frontier);
             const auto lk = leader->base_plan->prefix_key(frontier);
-            if (rk && lk && *rk == *lk) return true;
+            if (rk && lk && *rk == *lk) {
+                note_awaited(leader->id, frontier);
+                return true;
+            }
         }
         return false;
     };
@@ -703,6 +830,7 @@ bool EngineCore<Instance>::single_flight_wait(const std::shared_ptr<Request>& re
                                   common) == leader->pending_shared_captures.end()) {
                         leader->pending_shared_captures.push_back(common);
                     }
+                    note_awaited(leader->id, common);
                     return true;
                 }
             }
@@ -724,6 +852,7 @@ bool EngineCore<Instance>::single_flight_wait(const std::shared_ptr<Request>& re
             if (common >= min_frontier && common <= leader->base_plan->summary().prompt_tokens &&
                 common <= prompt_tokens &&
                 instance_.session->add_shared_capture(*leader->sequence, common)) {
+                note_awaited(leader->id, common);
                 return true;
             }
         }
@@ -732,23 +861,46 @@ bool EngineCore<Instance>::single_flight_wait(const std::shared_ptr<Request>& re
 }
 
 template <class Instance>
-bool EngineCore<Instance>::try_admit_one(bool restoring) {
-    if (!restoring && quiescence_pending_.load(std::memory_order_acquire)) return false;
-    if (instance_.session->has_context_operation()) { return false; }
+typename EngineCore<Instance>::AdmissionAttemptResult
+EngineCore<Instance>::try_admit_one(bool restoring, Clock::time_point reclaim_deadline) {
+    AdmissionAttemptResult result;
+    if (!restoring && quiescence_pending_.load(std::memory_order_acquire)) {
+        admission_decision_.reset();
+        admission_reclaim_yielded_ = false;
+        return result;
+    }
+    if (instance_.session->has_context_operation()) { return result; }
+    if (admission_decision_ && admission_decision_->restoring != restoring) {
+        admission_decision_.reset();
+    }
     const auto lane      = free_lane();
     const auto owner     = scheduler_.progress_owner();
     const auto suspended = restoring ? std::find_if(paused_.begin(), paused_.end(),
                                                     [&](const auto& r) { return r->id == owner; })
                                      : paused_.end();
-    if (restoring && suspended == paused_.end()) return false;
+    if (restoring && suspended == paused_.end()) {
+        admission_decision_.reset();
+        return result;
+    }
+    if (admission_decision_ && restoring && *suspended != admission_decision_->request) {
+        admission_decision_.reset();
+    }
     if (!lane && restoring) {
         const auto victims = scheduler_.preemption_candidates(slots_);
-        if (!victims.empty()) return pause_resident(victims.front());
-        return false;
+        if (!victims.empty()) {
+            result.progressed = pause_resident(victims.front());
+            return result;
+        }
+        return result;
     }
-    if (admission_decision_ && (admission_decision_->restoring != restoring ||
-                                (restoring && *suspended != admission_decision_->request))) {
-        admission_decision_.reset();
+    if (admission_decision_ && !admission_decision_->restoring) {
+        const auto& req    = admission_decision_->request;
+        bool still_pending = !req->cancelled.load(std::memory_order_acquire);
+        if (still_pending) {
+            std::lock_guard lock(queue_mutex_);
+            still_pending = std::find(pending_.begin(), pending_.end(), req) != pending_.end();
+        }
+        if (!still_pending) { admission_decision_.reset(); }
     }
     std::vector<std::shared_ptr<Request>> candidates;
     if (admission_decision_) {
@@ -782,7 +934,8 @@ bool EngineCore<Instance>::try_admit_one(bool restoring) {
                 }
                 complete_error(request, error);
                 request_admission_check();
-                return true;
+                result.progressed = true;
+                return result;
             }
             const auto retained = resources_.retained_source(request->id);
             const auto revoked  = resources_.source_revocations(request->id);
@@ -883,15 +1036,26 @@ bool EngineCore<Instance>::try_admit_one(bool restoring) {
                     decision.reclaim.emplace(
                         resources_.begin_reclaim(*instance_.session, std::nullopt, rights));
                 const auto reclaimed = reclaim(assessment, restoring, excluded, &*decision.reclaim);
-                if (reclaimed == ReclaimProgress::Transferring) return true;
+                if (reclaimed != ReclaimProgress::Blocked) { result.reclaimed = true; }
+                if (reclaimed == ReclaimProgress::Transferring) {
+                    result.progressed = true;
+                    return result;
+                }
                 if (reclaimed == ReclaimProgress::Deferred) {
                     if (!waiting_choice) { waiting_choice = choice; }
                     deferred = true;
                     ++decision.current;
                     continue;
                 }
-                if (reclaimed == ReclaimProgress::Changed || reclaimed == ReclaimProgress::Retry)
+                if (reclaimed == ReclaimProgress::Changed || reclaimed == ReclaimProgress::Retry) {
+                    if (!restoring && reclaim_deadline != Clock::time_point::max() &&
+                        Clock::now() >= reclaim_deadline) {
+                        result.progressed       = true;
+                        result.budget_exhausted = true;
+                        return result;
+                    }
                     continue;
+                }
                 // Another waiting reference may be the only obstacle to a Move.
                 // Grant its revocation only when the resulting complete bind succeeds.
                 {
@@ -968,7 +1132,8 @@ bool EngineCore<Instance>::try_admit_one(bool restoring) {
                 request->queue_wait_recorded = true;
                 publish_generation_start(request, begin);
             }
-            return true;
+            result.progressed = true;
+            return result;
         }
         if (waiting_choice &&
             resources_.prepare_source(*instance_.session, *request->base_plan, *waiting_choice,
@@ -978,17 +1143,20 @@ bool EngineCore<Instance>::try_admit_one(bool restoring) {
         }
         admission_decision_.reset();
         if (deferred) {
-            if (restoring) { return false; }
+            if (restoring) { return result; }
             continue;
         }
-        if (admission_check_pending_.load(std::memory_order_acquire)) { return true; }
+        if (admission_check_pending_.load(std::memory_order_acquire)) {
+            result.progressed = true;
+            return result;
+        }
         if (resident_empty()) {
             throw std::logic_error("isolated request cannot reserve its first legal unit after "
                                    "context reclamation");
         }
-        if (restoring) { return false; }
+        if (restoring) { return result; }
     }
-    return false;
+    return result;
 }
 
 template <class Instance>
@@ -1221,6 +1389,7 @@ template <class Instance>
 
 template <class Instance>
 [[nodiscard]] bool EngineCore<Instance>::schedule_prefill() {
+    EnginePhaseScope phase(*this, EngineHostPhase::Boundary);
     const auto policy = instance_.session->prefill_budget_policy();
     auto& selected    = prefill_membership_;
     std::fill(prefill_excluded_.begin(), prefill_excluded_.end(), 0);
@@ -1259,8 +1428,12 @@ template <class Instance>
         const auto result =
             reserve_resident_unit(lane, {sequence, kind, selected.grants.front().max_tokens});
         if (result == ResidentReservation::Pending) return false;
-        if (result == ResidentReservation::Ready && prepare_semantic_capture(slots_[lane])) {
-            if (selected.is_replay) return start_prefill(selected);
+        if (result == ResidentReservation::Ready &&
+            prepare_semantic_capture(slots_[lane], CaptureReclaimMode::EssentialOnly)) {
+            if (selected.is_replay) {
+                phase.finish();
+                return start_prefill(selected);
+            }
 
             // A reserved capture boundary can shorten the primary window. Reuse its full
             // token budget immediately, with the primary kept first and within its permit.
@@ -1277,7 +1450,7 @@ template <class Instance>
                 if (reserve_resident_unit(other, {member, UnitKind::Prefill, grant.max_tokens},
                                           false) != ResidentReservation::Ready)
                     continue;
-                (void)prepare_semantic_capture(slots_[other], false);
+                (void)prepare_semantic_capture(slots_[other], CaptureReclaimMode::None);
                 grant.max_tokens = std::min(
                     grant.max_tokens, instance_.session->prefill_candidate(member).unit_max_tokens);
                 selected.lanes[accepted]     = other;
@@ -1290,6 +1463,7 @@ template <class Instance>
             for (std::size_t row = 0; row < selected.size(); ++row)
                 selected.grants[row].constrained =
                     slots_[selected.lanes[row]]->output.constrained();
+            phase.finish();
             return start_prefill(selected);
         }
         if (instance_.session->has_context_operation()) return false;
@@ -1305,6 +1479,8 @@ void EngineCore<Instance>::begin_cycle(HostPhaseMeasurement& boundary) {
     std::fill(control_executed_.begin(), control_executed_.end(), 0);
     CompletionScope completions(*this);
     (void)expire_pending_requests();
+    prune_awaited_shared_frontiers();
+    abort_explicit_single_token_terminals();
     (void)settle_terminal_requests(boundary);
     cancel_active_requests(snapshot_cancellations(), boundary);
     if (!instance_.session->has_context_operation()) {
@@ -1352,22 +1528,58 @@ void EngineCore<Instance>::begin_cycle(HostPhaseMeasurement& boundary) {
         if (instance_.session->has_context_operation()) (void)poll_execution(boundary);
     }
     reserve_resident_units();
+    admission_reclaim_yielded_ = false;
     if (!scheduler_.progress_owner() && paused_.empty() && !context_owner_ && !recovering) {
         if (!admission_decision_ && consume_admission_check()) {
             ++admission_generation_;
             scheduler_.begin_admission_scan();
         }
+        const auto any_resident_active = [&]() noexcept {
+            return std::any_of(slots_.begin(), slots_.end(), [](const auto& r) {
+                return r && r->sequence && !r->cancelled.load(std::memory_order_acquire) &&
+                       !r->is_model_finished();
+            });
+        };
+        const bool initial_resident_active = any_resident_active();
+        const auto budget_ns =
+            initial_resident_active
+                ? active_admission_reclaim_budget_ns_.load(std::memory_order_relaxed)
+                : idle_admission_reclaim_budget_ns_.load(std::memory_order_relaxed);
+        const auto reclaim_deadline =
+            budget_ns >= 0 ? Clock::now() + std::chrono::nanoseconds(budget_ns)
+                           : Clock::time_point::max();
+        bool reclaimed_in_cycle = false;
         for (std::uint32_t attempts = 0;
              attempts < max_concurrency_ && !instance_.session->has_context_operation();
              ++attempts) {
-            if (scheduler_.progress_owner() || context_owner_) break;
+            if (scheduler_.progress_owner() || context_owner_) {
+                if (admission_decision_ && !admission_decision_->restoring) {
+                    admission_decision_.reset();
+                }
+                break;
+            }
             if (!admission_decision_ && !scheduler_.admission_scan_pending()) break;
-            const bool changed = try_admit_one(false);
+            const auto attempt = try_admit_one(false, reclaim_deadline);
+            reclaimed_in_cycle |= attempt.reclaimed;
             if (instance_.session->has_context_operation()) (void)poll_execution(boundary);
             if (instance_.session->has_context_operation()) break;
-            if (!changed) break;
+            if (attempt.budget_exhausted) {
+                reserve_resident_units();
+                if (scheduler_.progress_owner() || context_owner_) {
+                    admission_decision_.reset();
+                } else {
+                    admission_reclaim_yielded_ = true;
+                }
+                break;
+            }
+            if (!attempt.progressed) break;
             reserve_resident_units();
+            if (reclaimed_in_cycle && any_resident_active()) break;
         }
+    } else if (admission_decision_ && !admission_decision_->restoring) {
+        // Clear any yielded fresh-admission cursor while pressure, pause, active capture, or
+        // recovery gates off fresh admission so stale sources/cursors never outlive the episode.
+        admission_decision_.reset();
     }
     if (instance_.session->has_context_operation()) {
         (void)poll_execution(boundary);
@@ -1510,7 +1722,8 @@ void EngineCore<Instance>::worker_loop() noexcept {
             if (revision != published_revision_) publish_runtime_stats();
             const bool schedule = progressed || revision != scheduled_revision ||
                                   !execution_outstanding() || Clock::now() >= pending_deadline_ ||
-                                  (prefill_coalesce_waits_ && !materializing_);
+                                  (prefill_coalesce_waits_ && !materializing_) ||
+                                  admission_reclaim_yielded_;
             if (cycle_step_ == CycleStep::Boundary && !compute_pending() && schedule) {
                 scheduled_revision = revision;
                 set_host_work_class(HostWorkClass::Control);
@@ -1548,7 +1761,8 @@ void EngineCore<Instance>::worker_loop() noexcept {
             report_fatal_error(error);
             return;
         }
-        if (!outstanding && !progressed) {
+        if (!outstanding && !progressed &&
+            !(admission_reclaim_yielded_ && cycle_step_ == CycleStep::Boundary)) {
             std::unique_lock lock(queue_mutex_);
             queue_cv_.wait_for(lock, std::chrono::milliseconds(1));
         }

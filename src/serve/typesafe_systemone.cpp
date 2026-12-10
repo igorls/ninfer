@@ -906,11 +906,10 @@ SystemOneRequest parse_systemone_request(const SystemOneJson& body,
     return request;
 }
 
-bool should_publish_systemone_state(const SystemOneRequest& request, std::size_t state_tokens,
-                                    bool read_only) noexcept {
+bool should_publish_systemone_state(const SystemOneRequest& request, bool read_only) noexcept {
     if (read_only) { return false; }
     return request.questions.size() > 1 || !request.images.empty() ||
-           state_tokens >= kSystemOnePublishStateMinTokens || !request.prompt_cache_key.empty();
+           !request.prompt_cache_key.empty();
 }
 
 bool should_split_systemone_state_prefix(const SystemOneRequest& request,
@@ -1047,6 +1046,12 @@ GenerationRequest build_systemone_generation_request(const SystemOneMessages& me
         req.constraint_param = options.constraint_param;
     }
 
+    const CacheBoundary cache_boundary{
+        .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+        .evidence = options.explicit_cache_hint
+                        ? ninfer::SharedCandidateEvidence::ExplicitBoundary
+                        : ninfer::SharedCandidateEvidence::RequestedAutomatic};
+
     req.messages.reserve(messages.size());
     for (const SystemOneTurn& turn : messages) {
         ChatTurn chat_turn;
@@ -1076,7 +1081,7 @@ GenerationRequest build_systemone_generation_request(const SystemOneMessages& me
                 cp.source.kind       = ninfer::product::media_acquire::SourceKind::Bytes;
                 cp.source.media_type = img.media_type;
                 if (img.raw_bytes) { cp.source.bytes = *img.raw_bytes; }
-                if (split_here) { cp.cache_boundary_after = CacheBoundary{}; }
+                if (split_here) { cp.cache_boundary_after = cache_boundary; }
                 chat_turn.content.push_back(std::move(cp));
             } else if (split_here && turn.prefix_breakpoint->text_bytes > 0 &&
                        turn.prefix_breakpoint->text_bytes < part.text.size()) {
@@ -1085,7 +1090,7 @@ GenerationRequest build_systemone_generation_request(const SystemOneMessages& me
                 prefix_part.kind                 = ContentKind::Text;
                 prefix_part.type_raw             = "text";
                 prefix_part.text                 = part.text.substr(0, cut);
-                prefix_part.cache_boundary_after = CacheBoundary{};
+                prefix_part.cache_boundary_after = cache_boundary;
                 chat_turn.content.push_back(std::move(prefix_part));
 
                 ContentPart suffix_part;
@@ -1098,7 +1103,7 @@ GenerationRequest build_systemone_generation_request(const SystemOneMessages& me
                 cp.kind     = ContentKind::Text;
                 cp.type_raw = "text";
                 cp.text     = part.text;
-                if (split_here) { cp.cache_boundary_after = CacheBoundary{}; }
+                if (split_here) { cp.cache_boundary_after = cache_boundary; }
                 chat_turn.content.push_back(std::move(cp));
             }
         }
@@ -1109,7 +1114,7 @@ GenerationRequest build_systemone_generation_request(const SystemOneMessages& me
             chat_turn.content.push_back(std::move(empty));
         }
         if (options.publish && turn.cache_breakpoint) {
-            chat_turn.content.back().cache_boundary_after = CacheBoundary{};
+            chat_turn.content.back().cache_boundary_after = cache_boundary;
         }
         req.messages.push_back(std::move(chat_turn));
     }
@@ -1753,7 +1758,43 @@ nlohmann::ordered_json systemone_model_entries(std::string_view served_model_id,
     return models;
 }
 
-void SystemOneOutcomeAccumulator::record(const GenerationOutcome& outcome, bool is_primary) {
+namespace {
+
+double nonneg_finite(double value) noexcept {
+    return (std::isfinite(value) && value > 0.0) ? value : 0.0;
+}
+
+double merge_interval_seconds(std::vector<std::pair<double, double>> intervals) {
+    std::erase_if(intervals, [](const auto& span) {
+        return !std::isfinite(span.first) || !std::isfinite(span.second) ||
+               span.second <= span.first;
+    });
+    if (intervals.empty()) { return 0.0; }
+    std::sort(intervals.begin(), intervals.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) { return a.first < b.first; }
+        return a.second < b.second;
+    });
+    double total    = 0.0;
+    double cur_low  = intervals.front().first;
+    double cur_high = intervals.front().second;
+    for (std::size_t i = 1; i < intervals.size(); ++i) {
+        if (intervals[i].first <= cur_high) {
+            cur_high = std::max(cur_high, intervals[i].second);
+        } else {
+            total += cur_high - cur_low;
+            cur_low  = intervals[i].first;
+            cur_high = intervals[i].second;
+        }
+    }
+    total += cur_high - cur_low;
+    return total;
+}
+
+} // namespace
+
+void SystemOneOutcomeAccumulator::record(const GenerationOutcome& outcome, bool is_primary,
+                                         std::optional<BranchWindow> window,
+                                         bool is_independent_root) {
     const bool first_recorded = (branch_count_ == 0);
     const bool primary        = is_primary && !have_primary_;
     ++branch_count_;
@@ -1761,11 +1802,13 @@ void SystemOneOutcomeAccumulator::record(const GenerationOutcome& outcome, bool 
     if (outcome.finish_reason == ninfer::FinishReason::Cancelled) { any_cancelled_ = true; }
     const auto prompt = static_cast<std::uint32_t>(std::max(0, outcome.prompt_tokens));
     const std::uint32_t clamped_reused = std::min(outcome.stats.reused_prompt_tokens, prompt);
+    raw_prompt_tokens_ += prompt;
     if (first_recorded) {
         outcome_.finish_reason           = outcome.finish_reason;
         outcome_.stats.engine_request_id = outcome.stats.engine_request_id;
         outcome_.service_prepare_seconds = outcome.service_prepare_seconds;
         first_reused_tokens_             = clamped_reused;
+        first_was_independent_root_      = !primary && is_independent_root;
     }
     if (primary) {
         have_primary_                    = true;
@@ -1784,16 +1827,104 @@ void SystemOneOutcomeAccumulator::record(const GenerationOutcome& outcome, bool 
         }
     }
 
-    deduplicated_prompt_tokens_ += systemone_billed_input_tokens(
-        outcome.prompt_tokens, outcome.stats.reused_prompt_tokens, primary);
+    if (primary) {
+        deduplicated_prompt_tokens_ += systemone_billed_input_tokens(
+            outcome.prompt_tokens, outcome.stats.reused_prompt_tokens, true);
+    } else if (is_independent_root) {
+        independent_nonprimary_reused_tokens_ += clamped_reused;
+        deduplicated_prompt_tokens_ += prompt;
+    } else {
+        intra_request_reused_tokens_ += clamped_reused;
+        deduplicated_prompt_tokens_ += systemone_billed_input_tokens(
+            outcome.prompt_tokens, outcome.stats.reused_prompt_tokens, false);
+    }
     total_completion_tokens_ += std::max(0, outcome.completion_tokens);
     total_reasoning_tokens_ += std::max(0, outcome.reasoning_tokens);
     total_computed_prefill_ += outcome.stats.computed_prefill_tokens;
-    outcome_.stats.timings.prepare_seconds = std::max(outcome_.stats.timings.prepare_seconds,
-                                                      outcome.stats.timings.prepare_seconds);
-    outcome_.stats.timings.vision_seconds += outcome.stats.timings.vision_seconds;
-    outcome_.stats.timings.prefill_seconds += outcome.stats.timings.prefill_seconds;
-    outcome_.stats.timings.decode_seconds += outcome.stats.timings.decode_seconds;
+    outcome_.stats.timings.prepare_seconds = std::max(
+        outcome_.stats.timings.prepare_seconds, nonneg_finite(outcome.stats.timings.prepare_seconds));
+
+    const double prefill_s = nonneg_finite(outcome.stats.timings.prefill_seconds);
+    const double decode_s  = nonneg_finite(outcome.stats.timings.decode_seconds);
+    const double vision_s  = nonneg_finite(outcome.stats.timings.vision_seconds);
+    sum_prefill_seconds_ += prefill_s;
+    sum_decode_seconds_ += decode_s;
+    sum_vision_seconds_ += vision_s;
+    if (window.has_value()) {
+        const double w_start = nonneg_finite(window->start_seconds);
+        const double w_end   = std::max(w_start, nonneg_finite(window->end_seconds));
+        const double span    = w_end - w_start;
+        const double q_raw   = nonneg_finite(outcome.stats.engine_timing.queue_wait_seconds);
+        if (prefill_s > 0.0) {
+            if (span > 0.0) {
+                const double dur = std::min(prefill_s, span);
+                const double q   = std::min(q_raw, std::max(0.0, span - dur));
+                prefill_intervals_.emplace_back(w_start + q, w_start + q + dur);
+            } else {
+                prefill_intervals_.emplace_back(w_start, w_start + prefill_s);
+            }
+        }
+        if (vision_s > 0.0) {
+            if (span > 0.0) {
+                const double dur = std::min(vision_s, span);
+                const double q   = std::min(q_raw, std::max(0.0, span - dur));
+                vision_intervals_.emplace_back(w_start + q, w_start + q + dur);
+            } else {
+                vision_intervals_.emplace_back(w_start, w_start + vision_s);
+            }
+        }
+        if (decode_s > 0.0) {
+            if (span > 0.0) {
+                const double dur = std::min(decode_s, span);
+                decode_intervals_.emplace_back(w_end - dur, w_end);
+            } else {
+                decode_intervals_.emplace_back(w_start, w_start + decode_s);
+            }
+        }
+    } else {
+        all_have_windows_ = false;
+    }
+
+    auto& dst_eng       = outcome_.stats.engine_timing;
+    const auto& src_eng = outcome.stats.engine_timing;
+    dst_eng.queue_wait_seconds =
+        std::max(dst_eng.queue_wait_seconds, nonneg_finite(src_eng.queue_wait_seconds));
+    dst_eng.engine_boundary_exposed_seconds = std::max(
+        dst_eng.engine_boundary_exposed_seconds, nonneg_finite(src_eng.engine_boundary_exposed_seconds));
+    dst_eng.session_call_exposed_seconds = std::max(
+        dst_eng.session_call_exposed_seconds, nonneg_finite(src_eng.session_call_exposed_seconds));
+    dst_eng.executor_poll_exposed_seconds = std::max(
+        dst_eng.executor_poll_exposed_seconds, nonneg_finite(src_eng.executor_poll_exposed_seconds));
+    dst_eng.engine_commit_output_exposed_seconds =
+        std::max(dst_eng.engine_commit_output_exposed_seconds,
+                 nonneg_finite(src_eng.engine_commit_output_exposed_seconds));
+    dst_eng.engine_maintenance_exposed_seconds =
+        std::max(dst_eng.engine_maintenance_exposed_seconds,
+                 nonneg_finite(src_eng.engine_maintenance_exposed_seconds));
+    dst_eng.scheduler_yield_exposed_seconds = std::max(
+        dst_eng.scheduler_yield_exposed_seconds, nonneg_finite(src_eng.scheduler_yield_exposed_seconds));
+    dst_eng.executor_flush_exposed_seconds = std::max(
+        dst_eng.executor_flush_exposed_seconds, nonneg_finite(src_eng.executor_flush_exposed_seconds));
+    dst_eng.decode_host_exposed_seconds = std::max(
+        dst_eng.decode_host_exposed_seconds, nonneg_finite(src_eng.decode_host_exposed_seconds));
+    dst_eng.decode_scheduler_yield_exposed_seconds =
+        std::max(dst_eng.decode_scheduler_yield_exposed_seconds,
+                 nonneg_finite(src_eng.decode_scheduler_yield_exposed_seconds));
+    dst_eng.prefill_units += src_eng.prefill_units;
+    dst_eng.decode_rounds += src_eng.decode_rounds;
+    dst_eng.control_units += src_eng.control_units;
+
+    auto& dst_sched       = outcome_.stats.scheduling;
+    const auto& src_sched = outcome.stats.scheduling;
+    dst_sched.preemptions += src_sched.preemptions;
+    dst_sched.snapshot_restores += src_sched.snapshot_restores;
+    dst_sched.direct_restores += src_sched.direct_restores;
+    dst_sched.replay_restores += src_sched.replay_restores;
+    dst_sched.replayed_tokens += src_sched.replayed_tokens;
+    dst_sched.paused_ns = std::max(dst_sched.paused_ns, src_sched.paused_ns);
+    dst_sched.device_to_host_bytes += src_sched.device_to_host_bytes;
+    dst_sched.host_to_device_bytes += src_sched.host_to_device_bytes;
+
     outcome_.stats.thinking.model_thinking_tokens += outcome.stats.thinking.model_thinking_tokens;
     outcome_.stats.thinking.injected_tokens += outcome.stats.thinking.injected_tokens;
     outcome_.stats.thinking.applied =
@@ -1808,10 +1939,12 @@ GenerationOutcome SystemOneOutcomeAccumulator::finalize(double wall_seconds,
     }
 
     std::int64_t total_prompt = deduplicated_prompt_tokens_;
-    std::uint32_t reused_raw  = primary_reused_tokens_;
-    if (!have_primary_ && branch_count_ > 0) {
+    std::uint64_t reused_raw  = static_cast<std::uint64_t>(primary_reused_tokens_) +
+                               independent_nonprimary_reused_tokens_;
+    if (!have_primary_ && branch_count_ > 0 && !first_was_independent_root_) {
         total_prompt += static_cast<std::int64_t>(first_reused_tokens_);
-        reused_raw = first_reused_tokens_;
+        reused_raw = static_cast<std::uint64_t>(first_reused_tokens_) +
+                     independent_nonprimary_reused_tokens_;
     }
 
     const std::int64_t prompt_clamped = std::clamp<std::int64_t>(
@@ -1825,8 +1958,8 @@ GenerationOutcome SystemOneOutcomeAccumulator::finalize(double wall_seconds,
     final_outcome.stats.computed_prefill_tokens = static_cast<std::uint32_t>(std::min<std::uint64_t>(
         total_computed_prefill_,
         static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())));
-    const std::uint32_t reused =
-        std::min<std::uint32_t>(reused_raw, static_cast<std::uint32_t>(prompt_clamped));
+    const std::uint32_t reused = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(reused_raw, static_cast<std::uint64_t>(prompt_clamped)));
     final_outcome.stats.reused_prompt_tokens = reused;
     final_outcome.stats.prefix_reuse_path =
         reused > 0 ? ninfer::PrefixReusePath::Checkpoint : ninfer::PrefixReusePath::Root;
@@ -1835,8 +1968,27 @@ GenerationOutcome SystemOneOutcomeAccumulator::finalize(double wall_seconds,
         (std::isfinite(wall_seconds) && wall_seconds > 0.0) ? wall_seconds : 0.0;
     const double prepare_seconds =
         std::min(std::max(0.0, final_outcome.service_prepare_seconds), safe_wall);
+    const double engine_wall = std::max(0.0, safe_wall - prepare_seconds);
     final_outcome.service_prepare_seconds      = prepare_seconds;
-    final_outcome.stats.timings.total_seconds = std::max(0.0, safe_wall - prepare_seconds);
+    final_outcome.stats.timings.total_seconds  = engine_wall;
+    const auto resolve_phase_seconds = [&](const std::vector<std::pair<double, double>>& intervals,
+                                           double sum_seconds) {
+        if (all_have_windows_ && !intervals.empty()) {
+            const double merged = merge_interval_seconds(intervals);
+            return safe_wall > 0.0 ? std::min(merged, safe_wall) : merged;
+        }
+        if (safe_wall > 0.0) {
+            const double cap = engine_wall > 0.0 ? engine_wall : safe_wall;
+            return std::min(sum_seconds, cap);
+        }
+        return sum_seconds;
+    };
+    final_outcome.stats.timings.prefill_seconds =
+        resolve_phase_seconds(prefill_intervals_, sum_prefill_seconds_);
+    final_outcome.stats.timings.decode_seconds =
+        resolve_phase_seconds(decode_intervals_, sum_decode_seconds_);
+    final_outcome.stats.timings.vision_seconds =
+        resolve_phase_seconds(vision_intervals_, sum_vision_seconds_);
     return final_outcome;
 }
 

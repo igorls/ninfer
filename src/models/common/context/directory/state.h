@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace ninfer::models::context {
@@ -207,6 +208,7 @@ public:
     [[nodiscard]] std::uint32_t occupied() const noexcept;
     [[nodiscard]] std::uint32_t device_occupied() const noexcept;
     [[nodiscard]] std::uint32_t host_occupied() const noexcept;
+    [[nodiscard]] std::uint64_t residency_revision() const noexcept { return residency_revision_; }
     [[nodiscard]] std::optional<StateId> reserve_destination(RecordReservation reservation,
                                                              std::uint32_t variant = 0);
     [[nodiscard]] std::optional<StateId> reserve_destination(std::uint32_t variant = 0);
@@ -324,6 +326,12 @@ private:
     void abort_transfer(Transfer& transfer) noexcept;
     static void consume(Transfer& transfer) noexcept;
 
+    void index_allocation(AllocationId allocation, StateId image);
+    void unindex_allocation(AllocationId allocation) noexcept;
+    [[nodiscard]] static std::uint64_t allocation_key(AllocationId allocation) noexcept {
+        return (static_cast<std::uint64_t>(allocation.pool_id) << 32) | allocation.index;
+    }
+
     StateDirectorySpec spec_;
     RecordDomains* records_ = nullptr;
     MetadataAccount metadata_account_;
@@ -333,12 +341,14 @@ private:
     std::uint32_t initialized_objects_ = 0;
 
     std::vector<std::uint32_t> free_objects_;
-    std::uint32_t free_object_count_  = 0;
-    std::uint32_t device_images_      = 0; // Reserved transfers and published replicas.
-    std::uint32_t host_images_        = 0; // Reserved transfers and published replicas.
-    std::uint32_t next_generation_    = 0;
-    std::uint64_t next_content_epoch_ = 0;
-    std::uint64_t next_transfer_id_   = 0;
+    std::uint32_t free_object_count_   = 0;
+    std::uint32_t device_images_       = 0; // Reserved transfers and published replicas.
+    std::uint32_t host_images_         = 0; // Reserved transfers and published replicas.
+    std::uint32_t next_generation_     = 0;
+    std::uint64_t next_content_epoch_  = 0;
+    std::uint64_t next_transfer_id_    = 0;
+    std::uint64_t residency_revision_  = 1;
+    std::unordered_map<std::uint64_t, StateId> allocation_index_;
 };
 
 template <class Metadata>
