@@ -1225,26 +1225,17 @@ int main() {
                           "letter answers parse strictly");
     }
 
-    // 1Q state publish & mid-prompt prefix split gating (read_only, >=1024 tokens, images,
-    // cache key, multi-Q).
+    // 1Q state publish & mid-prompt prefix split gating (read_only, unkeyed 1Q text-only never
+    // publishes, images, cache key, multi-Q).
     {
-        failures += check(kSystemOnePublishStateMinTokens == 1024,
-                          "1Q unkeyed publish threshold is 1024 tokens");
         const Json single_q = Json{
             {"state", "short state"},
             {"model", "jev-latest"},
             {"questions", Json{{"q1", Json{{"type", "noul"}, {"instructions", "Yes?"}}}}}};
         const SystemOneRequest req_1q = parse_systemone_request(single_q);
-        failures += check(!should_publish_systemone_state(req_1q, 32, false),
-                          "1Q short text state skips publish");
-        failures += check(!should_publish_systemone_state(req_1q, 512, false),
-                          "1Q 512-token unkeyed text state skips publish");
-        failures += check(!should_publish_systemone_state(req_1q, kSystemOnePublishStateMinTokens - 1, false),
-                          "1Q text below min token threshold skips publish");
-        failures += check(should_publish_systemone_state(req_1q, kSystemOnePublishStateMinTokens, false),
-                          "1Q text at min token threshold publishes state");
-        failures += check(!should_publish_systemone_state(req_1q, 2048, true),
-                          "read_only never publishes state even when long");
+        failures += check(!should_publish_systemone_state(req_1q, false) &&
+                              !should_publish_systemone_state(req_1q, true),
+                          "1Q unkeyed text-only state never publishes");
         failures += check(!should_split_systemone_state_prefix(req_1q, false) &&
                               !should_split_systemone_state_prefix(req_1q, true),
                           "unkeyed text-only 1Q never sets mid-prompt state cache_breakpoint");
@@ -1256,8 +1247,8 @@ int main() {
         const SystemOneRequest keyed_req =
             parse_systemone_request(parse_systemone_body(keyed_in.body), {}, keyed_in.transport);
         failures += check(keyed_req.prompt_cache_key == "tenant-a:doc-42" &&
-                              should_publish_systemone_state(keyed_req, 8, false) &&
-                              !should_publish_systemone_state(keyed_req, 8, true) &&
+                              should_publish_systemone_state(keyed_req, false) &&
+                              !should_publish_systemone_state(keyed_req, true) &&
                               should_split_systemone_state_prefix(keyed_req, false) &&
                               !should_split_systemone_state_prefix(keyed_req, true),
                           "1Q with X-Prompt-Cache-Key header publishes and splits unless read_only");
@@ -1268,8 +1259,8 @@ int main() {
             {"questions", Json{{"q1", Json{{"type", "noul"}, {"instructions", "A?"}}},
                                {"q2", Json{{"type", "noul"}, {"instructions", "B?"}}}}}};
         const SystemOneRequest req_2q = parse_systemone_request(two_q);
-        failures += check(should_publish_systemone_state(req_2q, 4, false) &&
-                              !should_publish_systemone_state(req_2q, 4, true) &&
+        failures += check(should_publish_systemone_state(req_2q, false) &&
+                              !should_publish_systemone_state(req_2q, true) &&
                               should_split_systemone_state_prefix(req_2q, false) &&
                               !should_split_systemone_state_prefix(req_2q, true),
                           "multi-Q always publishes and splits unless read_only");
@@ -1283,8 +1274,8 @@ int main() {
                   Json{{"img-ref", Json{{"format", "png"}, {"data_base64", encode64(png_bytes)}}}}},
                  {"questions", Json{{"q1", Json{{"type", "noul"}, {"instructions", "Cat?"}}}}}},
             {}, images_on);
-        failures += check(should_publish_systemone_state(req_img, 4, false) &&
-                              !should_publish_systemone_state(req_img, 4, true) &&
+        failures += check(should_publish_systemone_state(req_img, false) &&
+                              !should_publish_systemone_state(req_img, true) &&
                               should_split_systemone_state_prefix(req_img, false) &&
                               !should_split_systemone_state_prefix(req_img, true),
                           "1Q with image publishes and splits unless read_only");
@@ -1497,11 +1488,41 @@ int main() {
         failures += check(pub_txt.messages[1].content.size() == 2 &&
                               pub_txt.messages[1].content[0].text == "Evidence:\nPlain text state.\n\n" &&
                               pub_txt.messages[1].content[0].cache_boundary_after.has_value() &&
+                              pub_txt.messages[1].content[0].cache_boundary_after->evidence ==
+                                  ninfer::SharedCandidateEvidence::ExplicitBoundary &&
                               !pub_txt.messages[1].content[1].cache_boundary_after.has_value() &&
                               ro_txt.messages[1].content.size() == 1 &&
                               pub_txt.messages[1].content[0].text + pub_txt.messages[1].content[1].text ==
                                   ro_txt.messages[1].content[0].text,
                           "text-only Framed breakpoint splits after state with zero byte change");
+
+        // Unkeyed SystemOne multi-Q publication downgrades state cache boundary evidence from
+        // ExplicitBoundary to RequestedAutomatic so one-shot bursts keep Wave-1/Wave-2 intra-request
+        // reuse without claiming explicit eviction protection over shared chat checkpoints.
+        const GenerationRequest unkeyed_framed = build_systemone_generation_request(
+            framed_txt.messages, req_txt.images,
+            SystemOneBranchOptions{.publish = true, .explicit_cache_hint = false});
+        SystemOneMessages native_msgs = build_systemone_messages(req_txt);
+        native_msgs.back().cache_breakpoint = true;
+        native_msgs.push_back(SystemOneTurn{.role    = SystemOneTurn::Role::User,
+                                            .content = build_question_prompt(req_txt.questions[0])});
+        const GenerationRequest keyed_native = build_systemone_generation_request(
+            native_msgs, req_txt.images,
+            SystemOneBranchOptions{.publish = true, .explicit_cache_hint = true});
+        const GenerationRequest unkeyed_native = build_systemone_generation_request(
+            native_msgs, req_txt.images,
+            SystemOneBranchOptions{.publish = true, .explicit_cache_hint = false});
+        failures += check(
+            unkeyed_framed.messages[1].content[0].cache_boundary_after.has_value() &&
+                unkeyed_framed.messages[1].content[0].cache_boundary_after->evidence ==
+                    ninfer::SharedCandidateEvidence::RequestedAutomatic &&
+                keyed_native.messages[0].content.back().cache_boundary_after.has_value() &&
+                keyed_native.messages[0].content.back().cache_boundary_after->evidence ==
+                    ninfer::SharedCandidateEvidence::ExplicitBoundary &&
+                unkeyed_native.messages[0].content.back().cache_boundary_after.has_value() &&
+                unkeyed_native.messages[0].content.back().cache_boundary_after->evidence ==
+                    ninfer::SharedCandidateEvidence::RequestedAutomatic,
+            "explicit_cache_hint controls ExplicitBoundary vs RequestedAutomatic on System One state markers");
     }
 
     // Non-blocking BranchFanoutLimiter & ordered run_branch_wave: deadlock-freedom under 24
@@ -1804,6 +1825,131 @@ int main() {
                     static_cast<std::uint32_t>(no_primary_multi.prompt_tokens) &&
                 no_primary_multi.stats.prefix_reuse_path == ninfer::PrefixReusePath::Checkpoint,
             "multiple non-primary branches before primary still satisfy reused + computed == prompt");
+
+        // 4b) Wall-clock merged prefill/decode/vision intervals: 4 overlapping concurrent Wave-1
+        //     branches must not sum overlapping prefill durations (which previously under-reported
+        //     System One prefill tok/s by ~4x), while disjoint multi-wave spans sum cleanly.
+        {
+            const auto make_timed_branch = [&](int prompt, std::uint32_t reused,
+                                               std::uint32_t computed, double prefill_s,
+                                               double queue_s, std::uint64_t units,
+                                               double boundary_s, std::uint64_t d2h_bytes) {
+                GenerationOutcome o = make_branch_outcome(prompt, reused, computed,
+                                                          ninfer::FinishReason::OutputLimit, 500);
+                o.stats.timings.prefill_seconds                      = prefill_s;
+                o.stats.engine_timing.queue_wait_seconds             = queue_s;
+                o.stats.engine_timing.prefill_units                  = units;
+                o.stats.engine_timing.engine_boundary_exposed_seconds = boundary_s;
+                o.stats.scheduling.device_to_host_bytes              = d2h_bytes;
+                return o;
+            };
+
+            SystemOneOutcomeAccumulator concurrent_wave;
+            for (int k = 0; k < 4; ++k) {
+                const auto o = make_timed_branch(2000, 1500, 500, 0.040, 0.005, 1, 0.003 + k * 0.001,
+                                                 1024);
+                concurrent_wave.record(
+                    o, k == 0, SystemOneOutcomeAccumulator::BranchWindow{0.010, 0.055}, false);
+            }
+            const GenerationOutcome cw_final = concurrent_wave.finalize(0.060);
+            failures += check(
+                near(cw_final.stats.timings.prefill_seconds, 0.040, 1e-6) &&
+                    near(cw_final.stats.engine_timing.queue_wait_seconds, 0.005, 1e-6) &&
+                    near(cw_final.stats.engine_timing.engine_boundary_exposed_seconds, 0.006, 1e-6) &&
+                    cw_final.stats.engine_timing.prefill_units == 4 &&
+                    cw_final.stats.scheduling.device_to_host_bytes == 4096 &&
+                    concurrent_wave.intra_request_reused_tokens() == 4500 &&
+                    concurrent_wave.raw_prompt_tokens() == 8000,
+                "concurrent overlapping System One branches merge prefill wall-clock interval and aggregate engine timing");
+
+            // Multi-wave (Wave 0 [0.000, 0.050] p=0.045 + Wave 1 [0.052, 0.070] x4 p=0.015):
+            // merged prefill wall-clock must be 0.045 + 0.015 = 0.060, independent of record order.
+            const auto w0 = make_timed_branch(1200, 0, 1200, 0.045, 0.002, 1, 0.004, 0);
+            const auto w1 = make_timed_branch(1220, 1180, 40, 0.015, 0.001, 1, 0.002, 0);
+            SystemOneOutcomeAccumulator mw_a, mw_b;
+            mw_a.record(w0, true, SystemOneOutcomeAccumulator::BranchWindow{0.000, 0.050}, false);
+            for (int k = 0; k < 4; ++k) {
+                mw_a.record(w1, false, SystemOneOutcomeAccumulator::BranchWindow{0.052, 0.070},
+                            false);
+            }
+            for (int k = 0; k < 4; ++k) {
+                mw_b.record(w1, false, SystemOneOutcomeAccumulator::BranchWindow{0.052, 0.070},
+                            false);
+            }
+            mw_b.record(w0, true, SystemOneOutcomeAccumulator::BranchWindow{0.000, 0.050}, false);
+            const GenerationOutcome mwa_f = mw_a.finalize(0.075);
+            const GenerationOutcome mwb_f = mw_b.finalize(0.075);
+            failures += check(
+                near(mwa_f.stats.timings.prefill_seconds, 0.060, 1e-6) &&
+                    near(mwb_f.stats.timings.prefill_seconds, 0.060, 1e-6) &&
+                    mw_a.intra_request_reused_tokens() == 4720 &&
+                    mw_b.intra_request_reused_tokens() == 4720,
+                "multi-wave System One sums disjoint wave intervals and merges within-wave overlap deterministically");
+
+            // Disjoint Wave-0 prompt family (is_independent_root = true): Native primary misses cold
+            // (0 reused), Framed independent root hits inter-request cache (1000 reused), and a
+            // Wave-1 Native follower hits Wave-0's intra-request state (1000 reused).
+            const auto nat_cold = make_timed_branch(1050, 0, 1050, 0.030, 0.0, 1, 0.0, 0);
+            const auto frm_warm = make_timed_branch(1060, 1000, 60, 0.005, 0.0, 1, 0.0, 0);
+            const auto nat_w1   = make_timed_branch(1020, 1000, 20, 0.004, 0.0, 1, 0.0, 0);
+            SystemOneOutcomeAccumulator ind_a, ind_b;
+            ind_a.record(nat_cold, true, SystemOneOutcomeAccumulator::BranchWindow{0.000, 0.032}, false);
+            ind_a.record(frm_warm, false, SystemOneOutcomeAccumulator::BranchWindow{0.000, 0.010}, true);
+            ind_a.record(nat_w1, false, SystemOneOutcomeAccumulator::BranchWindow{0.035, 0.042}, false);
+            ind_b.record(frm_warm, false, SystemOneOutcomeAccumulator::BranchWindow{0.000, 0.010}, true);
+            ind_b.record(nat_w1, false, SystemOneOutcomeAccumulator::BranchWindow{0.035, 0.042}, false);
+            ind_b.record(nat_cold, true, SystemOneOutcomeAccumulator::BranchWindow{0.000, 0.032}, false);
+            const GenerationOutcome ia = ind_a.finalize(0.045);
+            const GenerationOutcome ib = ind_b.finalize(0.045);
+            failures += check(
+                ia.prompt_tokens == 2130 && ia.stats.reused_prompt_tokens == 1000 &&
+                    ia.stats.computed_prefill_tokens == 1130 &&
+                    ia.stats.reused_prompt_tokens + ia.stats.computed_prefill_tokens ==
+                        static_cast<std::uint32_t>(ia.prompt_tokens) &&
+                    ia.stats.prefix_reuse_path == ninfer::PrefixReusePath::Checkpoint &&
+                    ind_a.intra_request_reused_tokens() == 1000 &&
+                    ib.prompt_tokens == ia.prompt_tokens &&
+                    ib.stats.reused_prompt_tokens == ia.stats.reused_prompt_tokens &&
+                    ib.stats.computed_prefill_tokens == ia.stats.computed_prefill_tokens &&
+                    near(ia.stats.timings.prefill_seconds, 0.034, 1e-6) &&
+                    near(ib.stats.timings.prefill_seconds, 0.034, 1e-6),
+                "disjoint Wave-0 independent root preserves inter-request cache hits and reused + computed == prompt");
+
+            // Unkeyed 1Q Averaged (3 disjoint family roots running concurrently in primary_wave
+            // with warm inter-request cache hits, plus unkeyed escalation root): each family
+            // root's inter-request hit is preserved in reused_prompt_tokens (NOT misclassified
+            // as intra-request reuse), keeping reused + computed == prompt_tokens.
+            SystemOneOutcomeAccumulator averaged_1q;
+            // Native root (primary): 1200 prompt, 1000 warm inter-request hit, 200 computed
+            averaged_1q.record(make_timed_branch(1200, 1000, 200, 0.012, 0.0, 1, 0.0, 0), true,
+                               SystemOneOutcomeAccumulator::BranchWindow{0.000, 0.015}, false);
+            // Letter family root (independent): 1220 prompt, 1000 warm hit, 220 computed
+            averaged_1q.record(make_timed_branch(1220, 1000, 220, 0.013, 0.0, 1, 0.0, 0), false,
+                               SystemOneOutcomeAccumulator::BranchWindow{0.001, 0.016}, true);
+            // Framed family root (independent): 1240 prompt, 1000 warm hit, 240 computed
+            averaged_1q.record(make_timed_branch(1240, 1000, 240, 0.014, 0.0, 1, 0.0, 0), false,
+                               SystemOneOutcomeAccumulator::BranchWindow{0.002, 0.018}, true);
+            const GenerationOutcome avg_final = averaged_1q.finalize(0.020);
+            failures += check(
+                avg_final.prompt_tokens == 3660 &&
+                    avg_final.stats.reused_prompt_tokens == 3000 &&
+                    avg_final.stats.computed_prefill_tokens == 660 &&
+                    averaged_1q.intra_request_reused_tokens() == 0 &&
+                    avg_final.stats.reused_prompt_tokens +
+                            avg_final.stats.computed_prefill_tokens ==
+                        static_cast<std::uint32_t>(avg_final.prompt_tokens) &&
+                    near(avg_final.stats.timings.prefill_seconds, 0.016, 1e-6),
+                "unkeyed 1Q Averaged family roots preserve warm inter-request hits and merged prefill wall time");
+
+            // Fallback without explicit windows still clamps summed prefill_seconds to wall time.
+            SystemOneOutcomeAccumulator unwindowed;
+            for (int k = 0; k < 4; ++k) {
+                unwindowed.record(make_timed_branch(1000, 800, 200, 0.040, 0.0, 1, 0.0, 0), k == 0);
+            }
+            const GenerationOutcome uw_final = unwindowed.finalize(0.050);
+            failures += check(uw_final.stats.timings.prefill_seconds <= 0.050 + 1e-9,
+                              "unwindowed fallback clamps prefill_seconds to request wall time");
+        }
 
         // 5) Candidate logprob extraction: cancelled branch settles cleanly (nullopt), while a
         //    non-cancelled branch missing its distribution still throws the genuine error.

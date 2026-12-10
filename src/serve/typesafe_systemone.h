@@ -32,8 +32,7 @@ using SystemOneJson = nlohmann::ordered_json;
 // the model sees the image there. A request with assets needs this header set to `true`.
 inline constexpr const char* kSystemOneImagesHeader         = "TypeSafe-Danger-Zone-Images";
 inline constexpr const char* kSystemOnePromptCacheKeyHeader = "X-Prompt-Cache-Key";
-constexpr std::size_t kSystemOnePublishStateMinTokens       = 1024;
-constexpr std::size_t kMaximumAssetReferenceBytes   = 1024;
+constexpr std::size_t kMaximumAssetReferenceBytes           = 1024;
 constexpr std::size_t kMaximumAssetReferencesBytes  = 65536; // all references together
 constexpr std::size_t kMaximumAssetImageBytes       = 16ULL << 20; // per image, after base64
 constexpr std::size_t kMaximumImagesBytes           = 32ULL << 20; // all distinct images
@@ -194,10 +193,9 @@ struct SystemOneRequest {
 };
 
 // Whether the first branch should publish the shared `state` prefix checkpoint. Always false for
-// read-only callers (e.g. `/v1/rerank`). Single-question requests publish when they carry images,
-// an explicit cache hint, or a state long enough to amortise checkpoint storage.
+// read-only callers (e.g. `/v1/rerank`) and unkeyed single-question text-only requests (which have
+// no sibling questions, images, or `X-Prompt-Cache-Key` to amortize checkpoint storage).
 [[nodiscard]] bool should_publish_systemone_state(const SystemOneRequest& request,
-                                                  std::size_t state_tokens,
                                                   bool read_only) noexcept;
 // Whether to place a mid-prompt cache breakpoint right after `state` (splitting prefill into
 // state + question passes). Only warranted when sibling questions, images, or an explicit cache
@@ -249,6 +247,7 @@ struct SystemOneBranchOptions {
     bool logprobs            = true;
     std::vector<ninfer::TokenId> candidates;
     bool publish              = false;
+    bool explicit_cache_hint  = true;
     bool allow_packed_prefill = true;
     bool enable_thinking      = false;
     std::optional<std::uint32_t> thinking_budget;
@@ -468,35 +467,61 @@ struct SystemOneExecution {
 //
 // Accounting invariant:
 //   - `prompt_tokens` equals the deduplicated billed input tokens of the request
-//     (`systemone_billed_input_tokens`: full prompt for the primary branch, fresh uncached tokens
-//     for every subsequent branch).
+//     (`systemone_billed_input_tokens`: full prompt for the primary branch and any independent
+//     prompt-family roots, fresh uncached tokens for every shared-state follower branch).
 //   - `stats.computed_prefill_tokens` sums actual GPU prefill tokens computed across all branches.
-//   - `stats.reused_prompt_tokens` records only the primary branch's inter-request prefix cache
-//     hit (clamped to `prompt_tokens`), never summing intra-request fan-out reuse across branches.
-//     For completed branches where `prompt == reused + computed`, this guarantees
-//     `reused_prompt_tokens + computed_prefill_tokens == prompt_tokens` and unconditionally
-//     `0 <= reused_prompt_tokens <= prompt_tokens`.
+//   - `stats.reused_prompt_tokens` records inter-request prefix cache hits from the primary branch
+//     plus any independent prompt-family roots (clamped to `prompt_tokens`), never inflating
+//     inter-request hits with intra-request fan-out reuse (which is tracked separately in
+//     `intra_request_reused_tokens()`). For completed branches where `prompt == reused + computed`,
+//     this guarantees `reused_prompt_tokens + computed_prefill_tokens == prompt_tokens` and
+//     unconditionally `0 <= reused_prompt_tokens <= prompt_tokens`.
 //   - `stats.prefix_reuse_path` is `Checkpoint` iff `reused_prompt_tokens > 0`, else `Root`.
+//   - `stats.timings.{prefill,decode,vision}_seconds` use the merged wall-clock union of active
+//     branch windows when provided (preventing concurrent fan-out branches from inflating prefill
+//     time and under-reporting tok/s), clamped to the request wall clock otherwise.
 class SystemOneOutcomeAccumulator {
 public:
-    void record(const GenerationOutcome& outcome, bool is_primary);
+    struct BranchWindow {
+        double start_seconds = 0.0;
+        double end_seconds   = 0.0;
+    };
+
+    void record(const GenerationOutcome& outcome, bool is_primary,
+                std::optional<BranchWindow> window = std::nullopt,
+                bool is_independent_root           = false);
 
     [[nodiscard]] std::size_t branch_count() const noexcept { return branch_count_; }
     [[nodiscard]] bool any_cancelled() const noexcept { return any_cancelled_; }
+    [[nodiscard]] std::uint64_t intra_request_reused_tokens() const noexcept {
+        return intra_request_reused_tokens_;
+    }
+    [[nodiscard]] std::uint64_t raw_prompt_tokens() const noexcept { return raw_prompt_tokens_; }
     [[nodiscard]] GenerationOutcome finalize(double wall_seconds,
                                              bool force_cancelled = false) const;
 
 private:
     GenerationOutcome outcome_;
-    std::size_t branch_count_                 = 0;
-    bool have_primary_                        = false;
-    bool any_cancelled_                       = false;
-    std::int64_t deduplicated_prompt_tokens_  = 0;
-    std::int64_t total_completion_tokens_     = 0;
-    std::int64_t total_reasoning_tokens_      = 0;
-    std::uint64_t total_computed_prefill_     = 0;
-    std::uint32_t first_reused_tokens_        = 0;
-    std::uint32_t primary_reused_tokens_      = 0;
+    std::size_t branch_count_                             = 0;
+    bool have_primary_                                    = false;
+    bool first_was_independent_root_                      = false;
+    bool any_cancelled_                                   = false;
+    bool all_have_windows_                                = true;
+    std::int64_t deduplicated_prompt_tokens_              = 0;
+    std::int64_t total_completion_tokens_                 = 0;
+    std::int64_t total_reasoning_tokens_                  = 0;
+    std::uint64_t total_computed_prefill_                 = 0;
+    std::uint64_t raw_prompt_tokens_                      = 0;
+    std::uint32_t first_reused_tokens_                    = 0;
+    std::uint32_t primary_reused_tokens_                  = 0;
+    std::uint64_t independent_nonprimary_reused_tokens_   = 0;
+    std::uint64_t intra_request_reused_tokens_            = 0;
+    double sum_prefill_seconds_                           = 0.0;
+    double sum_decode_seconds_                            = 0.0;
+    double sum_vision_seconds_                            = 0.0;
+    std::vector<std::pair<double, double>> prefill_intervals_;
+    std::vector<std::pair<double, double>> decode_intervals_;
+    std::vector<std::pair<double, double>> vision_intervals_;
 };
 
 // Extracts vocabulary-wide candidate log-probabilities from a branch outcome. Returns nullopt when
