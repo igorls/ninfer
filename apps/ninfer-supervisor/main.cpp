@@ -3,16 +3,27 @@
 #include "engine_child.hpp"
 #include "frontend_server.hpp"
 #include "logic.hpp"
-#include "run_at_login.hpp"
+
 #include "server.hpp"
 #include "sidecar_manager.hpp"
-#include "tray.hpp"
+
 #include "tray_prefs.hpp"
 #include "reserve_budget.hpp"
+#ifdef _WIN32
+#include "run_at_login.hpp"
+#include "tray.hpp"
 #include "desktop_launch.hpp"
 
 #include <windows.h>
 #include <shellapi.h>
+#else
+#include <csignal>
+#include <cerrno>
+#include <cstring>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 
 #include <cstdio>
 #include <filesystem>
@@ -37,12 +48,48 @@ std::string state_label(ninfer::supervisor::EngineState s) {
     return "Stopped";
 }
 
+#ifndef _WIN32
+volatile std::sig_atomic_t shutdown_requested = 0;
+
+void note_shutdown(int) { shutdown_requested = 1; }
+
+// An abstract Unix socket is released on exit and works with read-only configs in /etc.
+class ConfigLock {
+public:
+    explicit ConfigLock(const std::string& path) {
+        const std::string name = "ninfer-supervisor." + std::to_string(getuid()) + "." +
+                                 ninfer::supervisor::single_instance_name(path);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        name.copy(addr.sun_path + 1, sizeof(addr.sun_path) - 2);
+        fd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd_ < 0) throw std::runtime_error(std::strerror(errno));
+        if (bind(fd_, reinterpret_cast<sockaddr*>(&addr),
+                 offsetof(sockaddr_un, sun_path) + 1 + name.size()) != 0) {
+            const int err = errno;
+            close(fd_);
+            if (err == EADDRINUSE) throw std::runtime_error("already running for " + path);
+            throw std::runtime_error(std::strerror(err));
+        }
+    }
+    ~ConfigLock() { close(fd_); }
+    ConfigLock(const ConfigLock&) = delete;
+    ConfigLock& operator=(const ConfigLock&) = delete;
+private:
+    int fd_;
+};
+#endif
+
 void usage() {
     std::cout
         << "usage: ninfer-supervisor --config FILE [--host 127.0.0.1] [--port 8099] [--bind-any]\n"
+#ifdef _WIN32
            "                         [--monitor-only] [--install-login] [--uninstall-login]\n"
            "                         [--background]\n"
            "  --background asks Windows Explorer to launch independently of this terminal.\n"
+#else
+           "                         [--monitor-only]\n"
+#endif
            "  Dashboard binds loopback by default. --bind-any is required for 0.0.0.0 and prints\n"
            "  a warning. Control POST /api/start|stop|restart is loopback-peer only, requires\n"
            "  header X-NInfer-Supervisor: 1, and returns 409 in --monitor-only / unmanaged mode.\n"
@@ -57,6 +104,7 @@ void usage() {
 // --install-login, --uninstall-login and usage all print -- so when it IS run
 // from a terminal, adopt that terminal and send stdout/stderr back to it.
 // Without this the Windows-subsystem build would silently swallow those.
+#ifdef _WIN32
 void attach_parent_console_if_any() {
     // Leave an already-connected stdout alone. A Windows-subsystem process gets
     // null standard handles when launched from Explorer or the Run key, but real
@@ -73,17 +121,26 @@ void attach_parent_console_if_any() {
     std::ios::sync_with_stdio(true);
 }
 
+#endif
+
 int main(int argc, char** argv) {
+#ifdef _WIN32
     attach_parent_console_if_any();
+#else
+    std::signal(SIGINT, note_shutdown);
+    std::signal(SIGTERM, note_shutdown);
+#endif
     try {
         std::string config_path;
         std::string host_override;
         int port_override = -1;
         bool bind_any     = false;
         bool monitor_only = false;
+#ifdef _WIN32
         bool install      = false;
         bool uninstall    = false;
         bool background   = false;
+#endif
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             auto need           = [&](const char* name) -> const char* {
@@ -103,21 +160,25 @@ int main(int argc, char** argv) {
                 bind_any = true;
             } else if (a == "--monitor-only") {
                 monitor_only = true;
+#ifdef _WIN32
             } else if (a == "--install-login") {
                 install = true;
             } else if (a == "--uninstall-login") {
                 uninstall = true;
             } else if (a == "--background") {
                 background = true;
+#endif
             } else {
                 throw std::invalid_argument("unknown argument: " + a);
             }
         }
+#ifdef _WIN32
         if (uninstall) {
             ninfer::supervisor::uninstall_run_at_login();
             std::cout << "removed HKCU Run\\NInferSupervisor\n";
             return 0;
         }
+#endif
         if (config_path.empty()) {
             usage();
             return 2;
@@ -171,6 +232,7 @@ int main(int argc, char** argv) {
         } else if (!ninfer::supervisor::is_loopback_host(cfg.host)) {
             throw std::invalid_argument("--host must be loopback without --bind-any");
         }
+#ifdef _WIN32
         if (background) {
             std::string args = "--config \"" + config_abs + "\"";
             if (!host_override.empty()) { args += " --host " + host_override; }
@@ -209,6 +271,7 @@ int main(int argc, char** argv) {
                          "Remove it with --uninstall-login or the tray's \"Start at login\".\n";
         }
 
+#endif
         const std::string url =
             "http://" + (cfg.bind_any ? std::string("127.0.0.1") : cfg.host) + ":" +
             std::to_string(cfg.port) + "/";
@@ -216,6 +279,7 @@ int main(int argc, char** argv) {
         // One supervisor per config. Two of them race for the same engine port:
         // the loser's engine cannot bind, crash-loops, and trips the breaker,
         // which looks exactly like an engine bug. Held for the process lifetime.
+#ifdef _WIN32
         const std::wstring mutex_name =
             ninfer::supervisor::widen_utf8(ninfer::supervisor::single_instance_name(config_abs));
         HANDLE instance_mutex = CreateMutexW(nullptr, TRUE, mutex_name.c_str());
@@ -230,6 +294,9 @@ int main(int argc, char** argv) {
             return 3;
         }
 
+#else
+        ConfigLock instance_lock(config_abs);
+#endif
         ninfer::supervisor::EngineChild child(cfg);
         // Before run_loop's first spawn, not in the TrayIcon constructor: the
         // engine thread starts below and would otherwise launch once with the
@@ -258,8 +325,13 @@ int main(int argc, char** argv) {
             return std::pair<std::string, std::string>(state_label(st.state), st.last_event);
         });
         collector.set_auto_ple_policy(cfg.vram_policy);
-        collector.start_series();
         ninfer::supervisor::DashboardServer server(cfg, child, collector);
+#ifdef _WIN32
+        server.bind(); // the Windows tray also works without its dashboard
+#else
+        if (!server.bind()) return 1;
+#endif
+        collector.start_series();
         ninfer::supervisor::SidecarManager sidecars(cfg);
         server.set_sidecar_manager(&sidecars);
         // The live engine connection, so a key file or port saved through the dashboard reaches
@@ -271,6 +343,7 @@ int main(int argc, char** argv) {
         std::thread http_thread([&] { server.run(); });
         frontends.apply(cfg.frontends);
         std::cout << "ninfer-supervisor dashboard " << url << "\n";
+#ifdef _WIN32
         ninfer::supervisor::TrayIcon tray(child, collector, url,
                                           ninfer::supervisor::manages_engine_process(cfg),
                                           prefs_path, config_abs);
@@ -279,6 +352,11 @@ int main(int argc, char** argv) {
         tray.set_sidecars(&sidecars);
         if (announced_login_install) { tray.note_login_installed(); }
         tray.run();
+#else
+        while (!shutdown_requested && !server.listen_failed()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+#endif
         frontends.stop();
         server.stop();
         collector.stop_series();
@@ -287,11 +365,13 @@ int main(int argc, char** argv) {
         child.stop();
         if (http_thread.joinable()) { http_thread.join(); }
         if (engine_thread.joinable()) { engine_thread.join(); }
+#ifdef _WIN32
         if (instance_mutex != nullptr) {
             ReleaseMutex(instance_mutex);
             CloseHandle(instance_mutex);
         }
-        return 0;
+#endif
+        return server.listen_failed() ? 1 : 0;
     } catch (const std::exception& ex) {
         std::cerr << "ninfer-supervisor: " << ex.what() << "\n";
         return 1;

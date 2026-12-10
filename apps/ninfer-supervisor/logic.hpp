@@ -118,6 +118,7 @@ struct NvidiaMemory {
     std::uint64_t used_mib  = 0;
     std::uint64_t total_mib = 0;
     std::string error;
+    std::string name;
 };
 
 // Parses `nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits`.
@@ -174,8 +175,8 @@ inline bool jsonl_event_is(std::string_view line, std::string_view event) {
 
 struct VramSample {
     std::int64_t t_ms                = 0;
-    std::uint64_t budget_bytes       = 0;
-    std::uint64_t nvidia_used_bytes  = 0;
+    std::optional<std::uint64_t> budget_bytes;
+    std::optional<std::uint64_t> nvidia_used_bytes;
 };
 
 struct VramSeriesEvent {
@@ -373,18 +374,17 @@ inline bool parse_series_sample_line(std::string_view line, VramSample& s) {
     if (line.find("\"kind\"") != std::string_view::npos) { return false; }
     std::int64_t t = 0, b = 0, n = 0;
     if (!extract_json_i64(line, "t_ms", t)) { return false; }
-    extract_json_i64(line, "budget_bytes", b);
-    extract_json_i64(line, "nvidia_used_bytes", n);
-    s.t_ms               = t;
-    s.budget_bytes       = static_cast<std::uint64_t>(b);
-    s.nvidia_used_bytes  = static_cast<std::uint64_t>(n);
+    s = {};
+    s.t_ms = t;
+    if (extract_json_i64(line, "budget_bytes", b) && b >= 0) s.budget_bytes = b;
+    if (extract_json_i64(line, "nvidia_used_bytes", n) && n >= 0) s.nvidia_used_bytes = n;
     return true;
 }
 
 inline std::string format_series_sample_line(const VramSample& s) {
     return std::string("{\"t_ms\":") + std::to_string(s.t_ms) +
-           ",\"budget_bytes\":" + std::to_string(s.budget_bytes) +
-           ",\"nvidia_used_bytes\":" + std::to_string(s.nvidia_used_bytes) + "}";
+           ",\"budget_bytes\":" + (s.budget_bytes ? std::to_string(*s.budget_bytes) : "null") +
+           ",\"nvidia_used_bytes\":" + (s.nvidia_used_bytes ? std::to_string(*s.nvidia_used_bytes) : "null") + "}";
 }
 
 inline std::string format_series_event_line(const VramSeriesEvent& e) {
@@ -1393,8 +1393,10 @@ inline std::string single_instance_name(std::string_view canonical_config_path) 
     std::uint64_t h = 1469598103934665603ull; // FNV-1a 64 offset basis
     for (const char c : canonical_config_path) {
         auto u = static_cast<unsigned char>(c);
+#ifdef _WIN32
         if (u == '\\') { u = '/'; }
         if (u >= 'A' && u <= 'Z') { u = static_cast<unsigned char>(u - 'A' + 'a'); }
+#endif
         h ^= u;
         h *= 1099511628211ull;
     }

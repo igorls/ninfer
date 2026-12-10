@@ -5,7 +5,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #endif
-#include <httplib.h>
+#include "listen_socket.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -55,15 +55,7 @@ bool FrontendServer::bind() {
     }
     auto* svr = new httplib::Server;
     server_   = svr;
-#ifdef _WIN32
-    // httplib's default SO_REUSEADDR lets a Windows socket bind a port another process already
-    // listens on, so a taken port would look free and the two listeners would split requests.
-    svr->set_socket_options([](socket_t sock) {
-        const BOOL exclusive = TRUE;
-        setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive),
-                   sizeof(exclusive));
-    });
-#endif
+    configure_listen_socket(*svr);
     svr->set_payload_max_length(kMaxRequestBytes);
     svr->set_file_extension_and_mimetype_mapping("mjs", "text/javascript");
     svr->set_file_extension_and_mimetype_mapping("webmanifest", "application/manifest+json");

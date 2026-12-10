@@ -1119,7 +1119,7 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
   </nav>
   <div class="glare-end">
     <button type="button" id="master-caution" class="master" aria-label="No new alerts. Opens Diagnose." title="Counts new findings to review. Press to acknowledge them and open Diagnose."><span id="master-plain">No alerts</span></button>
-    <button type="button" id="display-mode" class="fkey fkey-small" title="Display mode: Auto follows Windows; Day and Night stay as chosen"><svg class="icon"><use href="#i-display"/></svg><span id="display-mode-label">Auto</span></button>
+    <button type="button" id="display-mode" class="fkey fkey-small" title="Display mode: Auto follows your system theme; Day and Night stay as chosen"><svg class="icon"><use href="#i-display"/></svg><span id="display-mode-label">Auto</span></button>
     <button type="button" id="explain-toggle" class="fkey fkey-small" aria-pressed="false" title="Show plain-language explanations on every page"><svg class="icon"><use href="#i-explain"/></svg>Explain</button>
     <span class="link-state" role="status"><span id="live-dot" class="lamp paused" aria-hidden="true"></span><span id="live-label">Connecting…</span></span>
   </div>
@@ -1180,6 +1180,7 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
       <header class="display-head">
         <h2 id="memory-title">GPU memory</h2>
         <span id="dt-gpu-name" class="display-source">Graphics card</span>
+        <span id="dt-host-memory" class="display-source" hidden></span>
         <span id="chart-range" class="display-range">Live history</span>
       </header>
       <div class="display-body">
@@ -1204,7 +1205,7 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
         <label class="ple-auto"><input type="checkbox" id="ple-auto-toggle"><span>Auto-evict under VRAM pressure</span></label>
         <span id="ple-auto-status" class="ple-auto-status"></span>
       </div>
-      <p class="note">A loaded model holds GPU memory even while idle, so high usage alone is not a problem. The hatched band above the dashed line is the desktop reserve: memory NInfer leaves free for your other apps when it starts. Windows reports each app's dedicated memory; shared allocations appear in several apps, so the list does not add up to the card total.</p>
+      <p class="note">A loaded model holds GPU memory even while idle, so high usage alone is not a problem. The hatched band above the dashed line is the desktop reserve: memory NInfer leaves free for your other apps when it starts. Per-process figures can include shared allocations. Their sum can differ from the card total.</p>
       <p id="memory-guidance" class="pad-line amber" hidden></p>
     </section>
 
@@ -1716,7 +1717,7 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
               <div class="s-label"><label for="reserve-amount">Desktop reserve</label><code class="s-flag">--desktop-reserve</code><span id="reserve-now" class="s-now s-label-end"></span></div>
               <div class="s-value-line"><span class="s-unit-input"><input id="reserve-amount" class="s-input s-input-num" type="number" min="1" max="64" step="1" value="8" aria-describedby="reserve-help reserve-status"><span>GiB</span></span><span class="s-range-wrap"><input id="reserve-slider" class="s-range" type="range" min="1" max="64" step="1" value="8" aria-label="Desktop reserve in GiB" aria-describedby="reserve-help"></span><button class="s-btn s-btn-small" id="reserve-default" type="button">Engine default</button></div>
               <div class="s-ends" aria-hidden="true"><span id="reserve-scale-min">1 GiB</span><span id="reserve-scale-max"></span></div>
-              <p class="s-help" id="reserve-help">Kept free at startup for Windows and your apps; a startup target, not memory locked away.</p>
+              <p class="s-help" id="reserve-help">Kept free at startup for the system and your apps; a startup target, not memory locked away.</p>
               <p class="s-help" id="reserve-status" role="status"></p>
             </div>
             <aside class="s-proof" aria-label="What stays free"><p class="s-claim" id="claim-reserve"></p><div class="s-chart" id="chart-reserve"></div><div class="s-chart-cap"><span id="cap-reserve-a"></span><span id="cap-reserve-b"></span></div></aside>
@@ -3583,7 +3584,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
   try { setExplain(localStorage.getItem('ninfer:explain') === '1'); } catch (_) { setExplain(false); }
 
   // ---------------------------------------------------------------------
-  // Display mode: Auto follows the Windows app theme; Day and Night stay put.
+  // Display mode: Auto follows the system theme; Day and Night stay put.
   // ---------------------------------------------------------------------
   const displayKey = $('display-mode');
   const lightQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
@@ -3593,7 +3594,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     r.dataset.display = mode;
     r.dataset.theme = mode === 'auto' ? (lightQuery && lightQuery.matches ? 'day' : 'night') : mode;
     $('display-mode-label').textContent = mode === 'auto' ? 'Auto · ' + displayNames[r.dataset.theme] : displayNames[mode];
-    displayKey.setAttribute('aria-label', `Display mode: ${displayNames[mode]}${mode === 'auto' ? ', following Windows (' + displayNames[r.dataset.theme] + ')' : ''}. Press to change.`);
+    displayKey.setAttribute('aria-label', `Display mode: ${displayNames[mode]}${mode === 'auto' ? ', following system theme (' + displayNames[r.dataset.theme] + ')' : ''}. Press to change.`);
     readPalette();
     requestAnimationFrame(() => { drawAll(); if (ex.frame) { exDrawKey(exKind(ex.frame)); exDraw(); } });
   }
@@ -4163,10 +4164,10 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     const used = Number.isFinite(nv.used_bytes) ? nv.used_bytes : u[u.length - 1];
     if (!Number.isFinite(used)) return;
     const y = Math.max(PAD_TOP + 9, Math.min(PAD_TOP + plotH - 9, yOf(slew('mem.used', used))));
-    if (u.length > 20 && t.length === u.length) {
+    if (u.length > 20 && t.length === u.length && Number.isFinite(u[u.length - 1])) {
       const i0 = nearest(t, t[t.length - 1] - 10000);
       const dt = (t[t.length - 1] - t[i0]) / 1000;
-      if (dt > 2) {
+      if (dt > 2 && Number.isFinite(u[i0])) {
         const proj = used + (u[u.length - 1] - u[i0]) / dt * 10;
         if (Math.abs(proj - used) > 0.25 * GiB) {
           const yp = Math.max(PAD_TOP, Math.min(PAD_TOP + plotH, yOf(proj)));
@@ -4183,8 +4184,9 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     const ser = s.series || {};
     const u = ser.nvidia_used_bytes || [], t = ser.t_ms || [];
     const n = Math.min(t.length, u.length);
-    $('chart-empty').hidden = n >= 2;
-    if (n < 2 || !win || W <= 0) { memTip.style.display = 'none'; return; }
+    const hasReadings = n >= 2 && u.some(Number.isFinite);
+    $('chart-empty').hidden = hasReadings;
+    if (!hasReadings || !win || W <= 0) { memTip.style.display = 'none'; return; }
     const max = memoryScale(s);
     const plotH = H - PAD_TOP - PAD_BOTTOM;
     const PW = W - GUTTER;
@@ -4208,15 +4210,22 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     // One column per pixel: the 10 Hz series is denser than the canvas.
     const cols = Math.max(2, Math.floor(W));
     const hiY = new Array(cols).fill(null), loY = new Array(cols).fill(null);
+    const gaps = new Set();
     for (let i = 0; i < n; i++) {
       const x = Math.min(cols - 1, Math.max(0, Math.floor(xOf(t[i]))));
+      if (!Number.isFinite(u[i])) { gaps.add(x); continue; }
       const y = yOf(u[i]);
       if (hiY[x] == null || y < hiY[x]) hiY[x] = y;
       if (loY[x] == null || y > loY[x]) loY[x] = y;
     }
-    const pts = [];
-    for (let x = 0; x < cols; x++) if (hiY[x] != null) pts.push([x + .5, (hiY[x] + loY[x]) / 2, hiY[x], loY[x]]);
-    if (pts.length > 1) {
+    const segments = [];
+    let points = [];
+    for (let x = 0; x < cols; x++) {
+      if (gaps.has(x) && points.length) { segments.push(points); points = []; }
+      if (hiY[x] != null) points.push([x + .5, (hiY[x] + loY[x]) / 2, hiY[x], loY[x]]);
+    }
+    if (points.length) segments.push(points);
+    for (const pts of segments) {
       c.beginPath(); c.moveTo(pts[0][0], PAD_TOP + plotH);
       pts.forEach(p => c.lineTo(p[0], p[1]));
       c.lineTo(pts[pts.length - 1][0], PAD_TOP + plotH); c.closePath();
@@ -4246,7 +4255,9 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
       const x = Math.round(xOf(t[i])) + .5;
       c.strokeStyle = C.gray; c.lineWidth = 1;
       c.beginPath(); c.moveTo(x, PAD_TOP); c.lineTo(x, H - PAD_BOTTOM); c.stroke();
-      c.fillStyle = C.ink; c.beginPath(); c.arc(x, yOf(u[i]), 3.5, 0, Math.PI * 2); c.fill();
+      if (Number.isFinite(u[i])) {
+        c.fillStyle = C.ink; c.beginPath(); c.arc(x, yOf(u[i]), 3.5, 0, Math.PI * 2); c.fill();
+      }
       const ev = eventNear(ser, cursorT, win.t1 - win.t0);
       memTip.innerHTML = `<span class="t">${esc(relTime(win.t1 - t[i]))}</span> · ${esc(gib(u[i]))}${ev ? ` · <span class="${/up/.test(ev.kind) ? 'green' : 'amber'}">${esc(ev.label || ev.kind)}</span>` : ''}`;
       memTip.style.display = 'block';
@@ -4859,21 +4870,24 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     gpuAppsKey = key;
     const list = $('gpu-app-list');
     list.replaceChildren();
-    if (!processes.ok) { list.textContent = processes.error || 'Waiting for Windows GPU readings…'; return; }
+    if (!processes.ok) { list.textContent = processes.error || 'Waiting for GPU readings…'; return; }
     const groups = new Map();
     for (const app of processes.apps || []) {
       const own = app.pid === (s.engine || {}).pid;
       const name = own ? 'NInfer engine' : app.name.replace(/\.exe$/i, '');
       const group = groups.get(name) || {bytes: 0, count: 0, own};
-      group.bytes += app.dedicated_bytes; group.count++; groups.set(name, group);
+      if (Number.isFinite(app.dedicated_bytes)) group.bytes += app.dedicated_bytes;
+      else group.incomplete = true;
+      group.count++;
+      groups.set(name, group);
     }
     const ordered = [...groups].sort((a, b) => b[1].bytes - a[1].bytes);
-    if (!ordered.length) { list.textContent = 'Windows reports no dedicated GPU allocations on this card.'; return; }
+    if (!ordered.length) { list.textContent = 'No per-process GPU allocations were reported on this card.'; return; }
     const shown = gpuAppsExpanded ? ordered : ordered.slice(0, 5);
     for (const [name, group] of shown) {
       const item = document.createElement('span'); item.className = 'gpu-app' + (group.own ? ' own' : '');
       item.textContent = name + (group.count > 1 ? ` ×${group.count}` : '');
-      const v = document.createElement('b'); v.textContent = appBytes(group.bytes);
+      const v = document.createElement('b'); v.textContent = group.incomplete ? 'usage unavailable' : appBytes(group.bytes);
       item.append(v); list.append(item);
     }
     if (ordered.length > 5) {
@@ -5031,7 +5045,12 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     $('kpi-vram-free').textContent = gib(freeBytes);
     $('kpi-vram-free').className = breached ? 'red' : 'green';
     $('kpi-vram-total').textContent = gib(totalBytes);
-    $('dt-gpu-name').textContent = dxgi.adapter_name || 'NVIDIA GPU';
+    $('dt-gpu-name').textContent = nv.name || dxgi.adapter_name || 'NVIDIA GPU';
+    const hostMemory = s.host_memory;
+    $('dt-host-memory').hidden = !hostMemory;
+    if (hostMemory) {
+      $('dt-host-memory').textContent = 'Host RAM: ' + gib(hostMemory.available_bytes) + ' available of ' + gib(hostMemory.total_bytes);
+    }
     $('band-mem').textContent = usedBytes == null ? '—' : `${(usedBytes / GiB).toFixed(1)} / ${(totalBytes / GiB).toFixed(1)} GiB`;
     $('band-mem-bar').style.width = (frac * 100) + '%';
     $('band-free').textContent = freeBytes == null ? '' : `${(freeBytes / GiB).toFixed(1)} free`;

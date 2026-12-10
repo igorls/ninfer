@@ -1,9 +1,10 @@
 #include "collector.hpp"
 #include "engine_proxy.hpp"
+#ifdef _WIN32
 #include "gpu_processes.hpp"
+#endif
 #include "insights.hpp"
 #include "reserve_budget.hpp"
-#include "run_at_login.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -13,7 +14,12 @@
 
 #include <httplib.h>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/resource.h>
+#include <sstream>
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -152,6 +158,7 @@ std::string capacity_line_from_server_start(const std::string& line) {
 
 // Runs a console command with no visible window and captures its stdout. The supervisor is a
 // windowless process, so `_popen` (which goes through cmd.exe) flashed a console on every poll.
+#ifdef _WIN32
 bool run_hidden_capture(const std::string& command_line, std::string& output, int& exit_code) {
     SECURITY_ATTRIBUTES sa{};
     sa.nLength        = sizeof(sa);
@@ -200,6 +207,25 @@ bool run_hidden_capture(const std::string& command_line, std::string& output, in
     return true;
 }
 
+#else
+nlohmann::json linux_host_memory() {
+    std::ifstream input("/proc/meminfo");
+    std::uint64_t total = 0, available = 0;
+    bool have_available = false;
+    for (std::string line; std::getline(input, line);) {
+        std::istringstream fields(line);
+        std::string key, unit;
+        std::uint64_t kib;
+        if (!(fields >> key >> kib >> unit) || unit != "kB") continue;
+        if (key == "MemTotal:") total = kib * 1024;
+        if (key == "MemAvailable:") { available = kib * 1024; have_available = true; }
+        if (total && have_available)
+            return {{"total_bytes", total}, {"available_bytes", available}};
+    }
+    return nullptr;
+}
+#endif
+
 std::string load_key(const std::string& path) {
     try {
         return read_api_key(path);
@@ -219,7 +245,7 @@ httplib::Client engine_client(const EngineSpec& spec) {
 
 Collector::Collector(EngineSpec spec, std::string logs_dir)
     : spec_(std::move(spec)), logs_dir_(std::move(logs_dir)), series_(6000),
-      request_log_path_w_(widen_utf8(spec_.request_log)) {}
+      request_log_path_(std::u8string(spec_.request_log.begin(), spec_.request_log.end())) {}
 
 void Collector::poll_health(Collected& out) {
     auto cli = engine_client(spec_);
@@ -257,6 +283,7 @@ void Collector::poll_admin(Collected& out) {
 // nvidia-smi only when NVML cannot load.
 void Collector::poll_device_memory(Collected& out) {
     out.nvidia = nvml_.query(spec_.device);
+#ifdef _WIN32
     if (out.nvidia.ok || nvml_.available()) { return; }
     std::string csv;
     int rc = 0;
@@ -271,6 +298,7 @@ void Collector::poll_device_memory(Collected& out) {
         return;
     }
     out.nvidia = parse_nvidia_smi_memory_csv(csv, spec_.device);
+#endif
 }
 
 void Collector::poll_request_log(Collected& out) {
@@ -291,7 +319,7 @@ void Collector::poll_request_log(Collected& out) {
         case RequestLogStatus::Missing: out.requests.log_error = "request log not present"; return;
         case RequestLogStatus::Unreadable:
             out.requests.log_error =
-                "request log unreadable (Windows error " + std::to_string(log_poll_.error) + ")";
+                "request log unreadable (OS error " + std::to_string(log_poll_.error) + ")";
             return;
         }
         if (recent_cache_version_ != recent_version_) {
@@ -607,7 +635,7 @@ bool Collector::poll_request_log_file() {
         std::lock_guard lock(log_mu_);
         before = log_poll_.history_offset;
     }
-    const RequestLogPoll p = tail_.poll(request_log_path_w_, kRequestLogHistoryBytesPerPoll, sink);
+    const RequestLogPoll p = tail_.poll(request_log_path_, kRequestLogHistoryBytesPerPoll, sink);
     {
         std::lock_guard lock(log_mu_);
         log_poll_ = p;
@@ -628,7 +656,11 @@ bool Collector::poll_request_log_file() {
 void Collector::request_log_loop() {
     // Catching up on a large log is a few seconds of one core. It is background work and must
     // not take that core from the engine's host threads.
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#else
+    setpriority(PRIO_PROCESS, 0, 5);
+#endif
     while (series_run_.load()) {
         bool more = false;
         try {
@@ -680,28 +712,41 @@ void Collector::series_loop() {
     constexpr int kNvidiaEvery = 10;
     int nvidia_tick            = 0;
     NvidiaMemory nvidia_last;
+#ifdef _WIN32
     GpuProcessSource process_source;
+#endif
+    nlohmann::json host_memory;
     nlohmann::json process_last;
     while (series_run_.load()) {
         const auto t0 = std::chrono::steady_clock::now();
         try {
             VramSample sample;
             sample.t_ms = now_ms();
+#ifdef _WIN32
             DxgiSnapshot dxgi = query_dxgi_local(spec_.device);
-            if (nvidia_tick == 0 && dxgi.ok) {
+            if (dxgi.ok) sample.budget_bytes = dxgi.budget_bytes;
+#endif
+            if (nvidia_tick == 0) {
                 Collected nv;
                 poll_device_memory(nv);
                 nvidia_last = nv.nvidia;
-                process_last = process_source.sample(dxgi);
+#ifdef _WIN32
+                process_last = dxgi.ok ? process_source.sample(dxgi) : nlohmann::json{{"ok", false}, {"error", "Graphics card unavailable."}};
+#else
+                process_last = nvml_.processes(spec_.device);
+                host_memory = linux_host_memory();
+#endif
             }
             nvidia_tick = (nvidia_tick + 1) % kNvidiaEvery;
-            sample.budget_bytes      = dxgi.budget_bytes;
-            sample.nvidia_used_bytes = mib_to_bytes(nvidia_last.used_mib);
+            if (nvidia_last.ok) sample.nvidia_used_bytes = mib_to_bytes(nvidia_last.used_mib);
             {
                 std::lock_guard lock(mu_);
+#ifdef _WIN32
                 last_dxgi_   = dxgi;
+#endif
                 last_nvidia_ = nvidia_last;
-                last_gpu_processes_ = dxgi.ok ? process_last : nlohmann::json{{"ok", false}, {"error", "Graphics card unavailable."}};
+                last_gpu_processes_ = process_last;
+                last_host_memory_ = host_memory;
                 series_.push(sample);
                 persist_sample(sample);
             }
@@ -872,8 +917,8 @@ nlohmann::json Collector::series_json() {
     nlohmann::json nvidia_used     = nlohmann::json::array();
     for (const auto& s : samples) {
         t_ms.push_back(s.t_ms);
-        budget.push_back(s.budget_bytes);
-        nvidia_used.push_back(s.nvidia_used_bytes);
+        budget.push_back(s.budget_bytes ? nlohmann::json(*s.budget_bytes) : nlohmann::json(nullptr));
+        nvidia_used.push_back(s.nvidia_used_bytes ? nlohmann::json(*s.nvidia_used_bytes) : nlohmann::json(nullptr));
     }
     nlohmann::json events = nlohmann::json::array();
     for (const auto& e : series_.events()) {
@@ -963,7 +1008,7 @@ nlohmann::json Collector::request_log_report() {
                                 {"error", log_poll_.error}};
             report["insights"] = nlohmann::json::array({insight_unavailable(
                 "source.request_log", "Request log cannot be read",
-                "the request log exists but could not be opened (Windows error " +
+                "the request log exists but could not be opened (OS error " +
                     std::to_string(log_poll_.error) + "); no request_done records in window",
                 {{"path", spec_.request_log}, {"error", log_poll_.error}})});
             return report;
@@ -1006,14 +1051,21 @@ Collected Collector::snapshot() {
         out.health_body      = last_health_body_;
         out.admin_vram       = last_admin_vram_;
         out.admin_vram_note  = last_admin_note_;
+#ifdef _WIN32
         out.dxgi             = last_dxgi_;
+#endif
+        out.host_memory = last_host_memory_;
         out.nvidia           = last_nvidia_;
         out.gpu_processes    = last_gpu_processes_;
         return out;
     }
     poll_health(out);
     poll_admin(out);
+#ifdef _WIN32
     out.dxgi = query_dxgi_local(spec_.device);
+#else
+    out.host_memory = linux_host_memory();
+#endif
     poll_device_memory(out);
     record_transitions(out);
     return out;

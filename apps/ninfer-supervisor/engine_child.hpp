@@ -101,6 +101,7 @@ public:
 private:
     void spawn();
     void capture_wait();
+    void terminate_locked();
     void append_log(const char* data, std::size_t n);
     // Records a restart's cause where it outlives st_.last_event, which is
     // overwritten within seconds of the restart it describes. Caller holds mu_.
@@ -126,11 +127,13 @@ private:
     EngineSpec launched_spec_;
     std::function<nlohmann::json(std::optional<PlannedContext>)> reserve_budget_provider_;
     std::string line_buf_;                    // under mu_; partial stderr line
-    // Under mu_. The last reservation failure the engine reported, consumed by the next
-    // spawn; and the shrunken KV plan that spawn chose, kept across automatic restarts and
-    // retired when the configuration changes or the engine is started by hand.
-    void* process_handle_ = nullptr;          // HANDLE
-    void* job_handle_     = nullptr;
+#ifdef _WIN32
+    void* process_handle_ = nullptr;
+    void* job_handle_ = nullptr;
+#else
+    std::optional<std::chrono::steady_clock::time_point> stop_deadline_;
+    int child_pid_ = -1; // process-group leader, retained until reaped under mu_
+#endif
     std::string log_path_;
     // Joinable, not detached: see join_reader(). Only the engine thread creates
     // it, and every join happens after the process handle is gone.

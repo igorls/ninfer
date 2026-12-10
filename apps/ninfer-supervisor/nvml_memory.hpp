@@ -2,7 +2,15 @@
 
 #include "logic.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#include <fstream>
+#include <map>
+#include <vector>
+#include <nlohmann/json.hpp>
+#endif
 #include <nvml.h>
 
 #include <chrono>
@@ -46,12 +54,65 @@ public:
             out.error = "nvmlDeviceGetMemoryInfo: " + error_text(rc);
             return out;
         }
+        if (get_name_) {
+            char name[NVML_DEVICE_NAME_V2_BUFFER_SIZE]{};
+            if (get_name_(handle, name, sizeof(name)) == NVML_SUCCESS) out.name = name;
+        }
         out.ok        = true;
         out.index     = device;
         out.used_mib  = memory.used / (1024ull * 1024ull);
         out.total_mib = memory.total / (1024ull * 1024ull);
         return out;
     }
+
+#ifndef _WIN32
+    nlohmann::json processes(int device) {
+        nlohmann::json result = {{"ok", false}, {"apps", nlohmann::json::array()}};
+        std::lock_guard lock(mu_);
+        // query() resolved this device during this sample.
+        const auto it = handles_.find(device);
+        if (it == handles_.end()) {
+            result["error"] = "NVML device unavailable";
+            return result;
+        }
+        using Query = nvmlReturn_t (*)(nvmlDevice_t, unsigned*, nvmlProcessInfo_t*);
+        std::map<unsigned, std::optional<unsigned long long>> usage;
+        bool supported = false;
+        for (auto symbol : {"nvmlDeviceGetComputeRunningProcesses_v3", "nvmlDeviceGetGraphicsRunningProcesses_v3"}) {
+            auto query = reinterpret_cast<Query>(lookup(symbol));
+            if (!query) continue;
+            std::vector<nvmlProcessInfo_t> rows(16);
+            unsigned count;
+            nvmlReturn_t rc;
+            do {
+                count = static_cast<unsigned>(rows.size());
+                rc = query(it->second, &count, rows.data());
+                if (rc == NVML_ERROR_INSUFFICIENT_SIZE) rows.resize(count + 8);
+            } while (rc == NVML_ERROR_INSUFFICIENT_SIZE);
+            if (rc == NVML_ERROR_NOT_SUPPORTED) continue;
+            if (rc != NVML_SUCCESS) {
+                result["error"] = error_text(rc);
+                return result;
+            }
+            supported = true;
+            for (unsigned i = 0; i < count; ++i) {
+                const auto& row = rows[i];
+                auto& bytes = usage[row.pid];
+                if (row.usedGpuMemory != static_cast<unsigned long long>(NVML_VALUE_NOT_AVAILABLE))
+                    bytes = std::max(bytes.value_or(0), row.usedGpuMemory);
+            }
+        }
+        for (const auto& [pid, bytes] : usage) {
+            std::string name;
+            std::ifstream comm("/proc/" + std::to_string(pid) + "/comm");
+            if (!std::getline(comm, name)) name = "Process " + std::to_string(pid);
+            result["apps"].push_back({{"pid", pid}, {"name", name}, {"dedicated_bytes", bytes ? nlohmann::json(*bytes) : nlohmann::json(nullptr)}});
+        }
+        result["ok"] = supported;
+        if (!supported) result["error"] = "NVML per-process memory unavailable";
+        return result;
+    }
+#endif
 
     [[nodiscard]] bool available() {
         std::lock_guard lock(mu_);
@@ -65,6 +126,14 @@ private:
     using FnMemory    = nvmlReturn_t (*)(nvmlDevice_t, nvmlMemory_t*);
     using FnErrorText = const char* (*)(nvmlReturn_t);
 
+#ifdef _WIN32
+    HMODULE library_ = nullptr;
+    auto lookup(const char* name) const { return GetProcAddress(library_, name); }
+#else
+    void* library_ = nullptr;
+    void* lookup(const char* name) const { return dlsym(library_, name); }
+#endif
+    decltype(&nvmlDeviceGetName) get_name_ = nullptr;
     static constexpr auto kRetry = std::chrono::minutes(10); // every attempt opens a session
 
     bool ensure_session(std::string& error) {
@@ -77,19 +146,24 @@ private:
         attempted_ = true;
         failed_at_ = now;
         if (library_ == nullptr) {
+#ifdef _WIN32
             library_ = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+#else
+            library_ = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+#endif
         }
         if (library_ == nullptr) {
-            failure_ = "nvml.dll not found";
+            failure_ = "NVML driver library not found";
             error    = failure_;
             return false;
         }
-        const auto init = reinterpret_cast<FnInit>(GetProcAddress(library_, "nvmlInit_v2"));
-        get_handle_ = reinterpret_cast<FnHandle>(GetProcAddress(library_, "nvmlDeviceGetHandleByIndex_v2"));
-        get_memory_ = reinterpret_cast<FnMemory>(GetProcAddress(library_, "nvmlDeviceGetMemoryInfo"));
-        error_text_ = reinterpret_cast<FnErrorText>(GetProcAddress(library_, "nvmlErrorString"));
+        get_name_ = reinterpret_cast<decltype(get_name_)>(lookup("nvmlDeviceGetName"));
+        const auto init = reinterpret_cast<FnInit>(lookup("nvmlInit_v2"));
+        get_handle_ = reinterpret_cast<FnHandle>(lookup("nvmlDeviceGetHandleByIndex_v2"));
+        get_memory_ = reinterpret_cast<FnMemory>(lookup("nvmlDeviceGetMemoryInfo"));
+        error_text_ = reinterpret_cast<FnErrorText>(lookup("nvmlErrorString"));
         if (init == nullptr || get_handle_ == nullptr || get_memory_ == nullptr) {
-            failure_ = "nvml.dll lacks the required entry points";
+            failure_ = "NVML lacks the required entry points";
             error    = failure_;
             return false;
         }
@@ -111,7 +185,6 @@ private:
     }
 
     std::mutex mu_;
-    HMODULE library_ = nullptr;
     FnHandle get_handle_     = nullptr;
     FnMemory get_memory_     = nullptr;
     FnErrorText error_text_  = nullptr;

@@ -9,7 +9,7 @@
 #endif
 #endif
 
-#include <httplib.h>
+#include "listen_socket.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -39,7 +39,7 @@ std::int64_t now_unix_s() {
 } // namespace
 
 DashboardServer::DashboardServer(SupervisorConfig cfg, EngineChild& child, Collector& collector)
-    : cfg_(std::move(cfg)), child_(child), collector_(collector) {}
+    : cfg_(std::move(cfg)), child_(child), collector_(collector), server_(std::make_unique<httplib::Server>()) {}
 
 DashboardServer::~DashboardServer() { stop(); }
 
@@ -575,6 +575,7 @@ nlohmann::json DashboardServer::state_json() {
                          ? 0
                          : now_unix_s() - st.started_unix_ms / 1000},
     };
+#ifdef _WIN32
     nlohmann::json dxgi = {
         {"ok", snap.dxgi.ok},
         {"error", snap.dxgi.error},
@@ -583,10 +584,14 @@ nlohmann::json DashboardServer::state_json() {
         {"supervisor_usage_bytes", snap.dxgi.current_usage_bytes},
         {"supervisor_usage_note", "DXGI CurrentUsage of the supervisor process, not the engine"},
     };
+#else
+    nlohmann::json dxgi = nullptr;
+#endif
     nlohmann::json nvidia = {{"ok", snap.nvidia.ok},
                              {"error", snap.nvidia.error},
                              {"index", snap.nvidia.index},
-                             {"used_bytes", mib_to_bytes(snap.nvidia.used_mib)},
+                             {"name", snap.nvidia.name},
+                             {"used_bytes", snap.nvidia.ok ? nlohmann::json(mib_to_bytes(snap.nvidia.used_mib)) : nlohmann::json(nullptr)},
                              {"total_bytes", mib_to_bytes(snap.nvidia.total_mib)}};
     nlohmann::json req  = {{"done", snap.requests.done},
                            {"ttft_ms_mean", snap.requests.ttft_ms_mean},
@@ -630,6 +635,7 @@ nlohmann::json DashboardServer::state_json() {
     return {{"monitor_only", !manages_engine_process(cfg_)},
             {"engine", std::move(engine)},
             {"dxgi", std::move(dxgi)},
+            {"host_memory", snap.host_memory},
             {"device_memory", std::move(nvidia)},
             {"gpu_processes", snap.gpu_processes},
             {"reserve_budget", child_.reserve_budget()},
@@ -1004,12 +1010,21 @@ DashboardServer::ConfigResult DashboardServer::vram_update_policy(const std::str
 
 void DashboardServer::stop() {
     stop_ = true;
-    if (server_ != nullptr) { static_cast<httplib::Server*>(server_)->stop(); }
+    server_->stop();
+}
+
+bool DashboardServer::bind() {
+    const std::string host = cfg_.bind_any ? "0.0.0.0" : cfg_.host;
+    configure_listen_socket(*server_);
+    if (server_->bind_to_port(host, cfg_.port)) return true;
+    std::cerr << "ninfer-supervisor: cannot bind dashboard at " << host << ":" << cfg_.port << "\n";
+    listen_failed_ = true;
+    return false;
 }
 
 void DashboardServer::run() {
-    httplib::Server svr;
-    server_ = &svr;
+    if (listen_failed_ || stop_) return;
+    auto& svr = *server_;
     // No Access-Control-Allow-Origin. The custom mutating header is a CSRF
     // brake only because cross-origin preflight then fails closed.
     svr.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
@@ -1027,7 +1042,7 @@ void DashboardServer::run() {
         res.status = 204;
     });
     svr.Get("/api/state", [this](const httplib::Request&, httplib::Response& res) {
-        res.set_content(state_json().dump(), "application/json; charset=utf-8");
+        res.set_content(state_json().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json; charset=utf-8");
     });
     svr.Get("/api/insights", [this](const httplib::Request&, httplib::Response& res) {
         (void)collector_.snapshot();
@@ -1041,7 +1056,7 @@ void DashboardServer::run() {
                 sink.done();
                 return false;
             }
-            const std::string payload = "data: " + state_json().dump() + "\n\n";
+            const std::string payload = "data: " + state_json().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n\n";
             sink.write(payload.data(), payload.size());
             for (int i = 0; i < 10 && !stop_.load(); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1069,7 +1084,7 @@ void DashboardServer::run() {
             return;
         }
         fn();
-        res.set_content(state_json().dump(), "application/json; charset=utf-8");
+        res.set_content(state_json().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json; charset=utf-8");
     };
     svr.Post("/api/start", [this, control](const httplib::Request& req, httplib::Response& res) {
         control(req, res, [this] { child_.start(); });
@@ -1112,7 +1127,7 @@ void DashboardServer::run() {
                                      "application/json; charset=utf-8");
                      return;
                  }
-                 res.set_content(state_json().dump(), "application/json; charset=utf-8");
+                 res.set_content(state_json().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json; charset=utf-8");
              });
 
     svr.Post("/api/desktop-reserve", [this](const httplib::Request& req, httplib::Response& res) {
@@ -1148,7 +1163,7 @@ void DashboardServer::run() {
         const int gib = body["gib"].get<int>();
         if ((gib == 0 ? 8 : gib) > budget.value("max_gib", 0)) { error(409, "That reserve would leave too little memory for this model and its configured capacity. Choose a value within the current slider limit."); return; }
         if (!child_.save_desktop_reserve_gib(gib, planned)) { error(409, "Could not save: the available model budget changed or the preferences folder is not writable. Refresh and try again."); return; }
-        res.set_content(state_json().dump(), "application/json; charset=utf-8");
+        res.set_content(state_json().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json; charset=utf-8");
     });
 
     // Reading the configuration is gated exactly like changing it. The payload
@@ -1304,16 +1319,7 @@ void DashboardServer::run() {
     add_engine_bench_routes(svr, [this] { return child_.config().engine; }, stop_,
                             [this](const std::string& remote) { return control_allowed(remote); });
 
-    const std::string host = cfg_.bind_any ? "0.0.0.0" : cfg_.host;
-    if (cfg_.bind_any || !is_loopback_host(host)) {
-        std::cerr << "WARNING: ninfer-supervisor is binding " << host
-                  << " — control endpoints start/stop the engine. Loopback is the default.\n";
-    }
-    // listen() returns false immediately when the bind fails, and true only after
-    // stop(). Ignoring it is how a second supervisor ended up with a silently
-    // dead dashboard while still fighting for the engine port.
-    if (!svr.listen(host, cfg_.port) && !stop_.load()) { listen_failed_ = true; }
-    server_ = nullptr;
+    if (!svr.listen_after_bind() && !stop_) listen_failed_ = true;
 }
 
 } // namespace ninfer::supervisor

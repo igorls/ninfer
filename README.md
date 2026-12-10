@@ -155,9 +155,12 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 For one-shot generation, use `ninfer` instead of `ninfer-serve`; the [CLI guide](docs/cli.md)
 covers prompts, chat histories, image/video input, and output streams.
 
-### Windows app and Docker
+### Supervisor and Docker
 
-To install the Supervisor, edit a copy of the
+On Linux, build the `ninfer-supervisor` target and run its headless dashboard against a
+systemd-managed engine or let it launch a child. See [Linux supervisor operation](docs/serving.md#linux-supervisor).
+
+On Windows, edit a copy of the
 [example configuration](apps/ninfer-supervisor/supervisor.example.json) with your executable,
 v3 artifact, working directory, and API-key paths, then run:
 

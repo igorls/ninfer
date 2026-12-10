@@ -2,7 +2,9 @@
 
 #include "config.hpp"
 #include "client_activity.hpp"
+#ifdef _WIN32
 #include "dxgi_query.hpp"
+#endif
 #include "insights.hpp"
 #include "nvml_memory.hpp"
 #include "request_log_tail.hpp"
@@ -62,7 +64,10 @@ struct RequestMix {
 };
 
 struct Collected {
+#ifdef _WIN32
     DxgiSnapshot dxgi;
+#endif
+    nlohmann::json host_memory;
     NvidiaMemory nvidia;
     nlohmann::json gpu_processes = {{"ok", false}, {"apps", nlohmann::json::array()}};
     nlohmann::json admin_vram = nullptr;
@@ -160,7 +165,7 @@ private:
 
     // Request log. The file reaches gigabytes, so it is read once, incrementally, by
     // request_log_thread_; nothing on a request path touches it.
-    std::wstring request_log_path_w_;
+    std::filesystem::path request_log_path_;
     std::thread request_log_thread_;
     // Set once the thread has been started; snapshot() reads the log itself only before that.
     std::atomic<bool> request_log_threaded_{false};
@@ -196,7 +201,10 @@ private:
     std::string last_engine_state_;
     nlohmann::json last_admin_vram_  = nullptr;
     std::string last_admin_note_;
+#ifdef _WIN32
     DxgiSnapshot last_dxgi_;
+#endif
+    nlohmann::json last_host_memory_;
     NvidiaMemory last_nvidia_;
     NvmlMemory nvml_;
     nlohmann::json last_gpu_processes_ = {{"ok", false}, {"apps", nlohmann::json::array()}};

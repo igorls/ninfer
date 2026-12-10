@@ -103,14 +103,20 @@ ninfer_add_test(ninfer_http_overlays_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_overlays.cpp"
   LIBRARIES ninfer_serve ninfer_model_loading)
 
+find_program(NINFER_TEST_NODE_EXECUTABLE NAMES node)
+if(NINFER_TEST_NODE_EXECUTABLE)
+  add_test(NAME ninfer_supervisor_dashboard_test
+    COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_supervisor_dashboard.py"
+      --node "${NINFER_TEST_NODE_EXECUTABLE}"
+      --html "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/dashboard.html")
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET ninfer-supervisor)
+  add_test(NAME ninfer_supervisor_linux_test
+    COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_supervisor_linux.py"
+      "$<TARGET_FILE:ninfer-supervisor>" "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/dashboard.html")
+  set_tests_properties(ninfer_supervisor_linux_test PROPERTIES TIMEOUT 90)
+endif()
 if(WIN32)
-  find_program(NINFER_TEST_NODE_EXECUTABLE NAMES node)
-  if(NINFER_TEST_NODE_EXECUTABLE)
-    add_test(NAME ninfer_supervisor_dashboard_test
-      COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_supervisor_dashboard.py"
-        --node "${NINFER_TEST_NODE_EXECUTABLE}"
-        --html "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/dashboard.html")
-  endif()
   ninfer_add_test(ninfer_supervisor_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_ninfer_supervisor.cpp"
             "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/engine_child.cpp"

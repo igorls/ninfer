@@ -3,6 +3,7 @@
 // Follows the engine's request log as it grows, reading only what was appended since the last
 // poll. A prune replaces the file with its retained tail, which is read as a new generation.
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -10,6 +11,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+#include <filesystem>
 
 #include <algorithm>
 #include <cstdint>
@@ -66,6 +74,12 @@ struct RequestLogPoll {
 //   void gone()                              the file no longer exists
 // Lines arrive without their "\n" or "\r\n".
 class RequestLogTail {
+#ifdef _WIN32
+    using FileHandle = HANDLE;
+#else
+    using FileHandle = int;
+#endif
+
 public:
     static constexpr std::uint64_t kDefaultSeedWindow = 8ull << 20;
     // A line longer than this is not a request-log record; it is skipped, not buffered.
@@ -80,14 +94,22 @@ public:
     // Opens the file once, checks that it is still the same one, hands over newly appended lines
     // to the live reader and up to about `history_budget` bytes of lines to the history reader.
     template <class Sink>
-    RequestLogPoll poll(const std::wstring& path, std::uint64_t history_budget, Sink& sink) {
+    RequestLogPoll poll(const std::filesystem::path& path, std::uint64_t history_budget, Sink& sink) {
         RequestLogPoll out;
+#ifdef _WIN32
         const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             const DWORD err = GetLastError();
-            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            const bool missing = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+#else
+        const int h = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (h < 0) {
+            const int err = errno;
+            const bool missing = err == ENOENT || err == ENOTDIR;
+#endif
+            if (missing) {
                 if (generation_.number != 0 && open_) {
                     open_ = false;
                     sink.gone();
@@ -101,6 +123,7 @@ public:
             out.history_offset = history_.offset;
             return out;
         }
+#ifdef _WIN32
         struct Closer {
             HANDLE h;
             ~Closer() { CloseHandle(h); }
@@ -115,6 +138,22 @@ public:
             return out;
         }
         const auto size = static_cast<std::uint64_t>(size_li.QuadPart);
+#else
+        struct Closer {
+            int fd;
+            ~Closer() { close(fd); }
+        } closer{h};
+        struct stat info{};
+        const int stat_result = fstat(h, &info);
+        if (stat_result != 0 || !S_ISREG(info.st_mode)) {
+            out.status = RequestLogStatus::Unreadable;
+            out.error = stat_result != 0 ? errno : EINVAL;
+            out.history_offset = history_.offset;
+            return out;
+        }
+        FileIdentity id{info.st_dev, info.st_ino, 0};
+        const auto size = static_cast<std::uint64_t>(info.st_size);
+#endif
         // Replaced (new identity) or truncated (shorter than what was read): a new generation.
         // Reading on from a stale offset would splice records in half.
         if (open_ && (!(id == identity_) || size < std::max(history_.offset, live_.offset))) {
@@ -147,6 +186,7 @@ private:
         bool discarding      = false;  // inside an oversized line: skip to its newline
     };
 
+#ifdef _WIN32
     static bool identity_of(HANDLE h, FileIdentity& id) {
         FILE_ID_INFO info{};
         if (GetFileInformationByHandleEx(h, FileIdInfo, &info, sizeof(info))) {
@@ -179,13 +219,21 @@ private:
         return got;
     }
 
+#else
+    static std::size_t read_at(int fd, std::uint64_t offset, char* buf, std::size_t want) {
+        ssize_t n;
+        do { n = pread(fd, buf, want, static_cast<off_t>(offset)); } while (n < 0 && errno == EINTR);
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+#endif
+
     static std::string_view strip_cr(std::string_view line) {
         if (!line.empty() && line.back() == '\r') { line.remove_suffix(1); }
         return line;
     }
 
     template <class Sink>
-    void begin_generation(HANDLE h, std::uint64_t size, Sink& sink) {
+    void begin_generation(FileHandle h, std::uint64_t size, Sink& sink) {
         RequestLogGeneration g;
         g.number = generation_.number + 1;
         const std::uint64_t window_begin = size > seed_window_ ? size - seed_window_ : 0;
@@ -224,7 +272,7 @@ private:
     // about `budget` bytes were consumed. An unfinished last line is left for a later poll.
     // Returns true when everything up to `size` was consumed except such a line.
     template <class OnLine>
-    bool read_lines(HANDLE h, Reader& r, std::uint64_t size, std::uint64_t budget, OnLine&& on_line) {
+    bool read_lines(FileHandle h, Reader& r, std::uint64_t size, std::uint64_t budget, OnLine&& on_line) {
         const std::uint64_t start = r.offset;
         std::uint64_t pos         = r.offset;  // next byte to read
         std::string carry;                     // the unfinished line read so far, from r.offset

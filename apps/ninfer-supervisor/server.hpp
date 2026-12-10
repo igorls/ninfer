@@ -13,6 +13,8 @@
 #include <string>
 #include <thread>
 
+namespace httplib { class Server; }
+
 namespace ninfer::supervisor {
 
 class DashboardServer {
@@ -20,6 +22,7 @@ public:
     DashboardServer(SupervisorConfig cfg, EngineChild& child, Collector& collector);
     ~DashboardServer();
 
+    bool bind();
     void run();
     void stop();
 
@@ -42,7 +45,7 @@ private:
     // Validates, writes the config file, and reports what still has to happen for
     // the change to take effect. Never applies a partially valid edit. Returns the
     // HTTP status and body rather than taking a response, so this header stays free
-    // of httplib -- the same reason server_ is a void*.
+    // of httplib throughout.
     struct ConfigResult {
         int status = 200;
         nlohmann::json body;
@@ -81,7 +84,7 @@ private:
     std::atomic<bool> listen_failed_{false};
     FrontendHost* frontends_    = nullptr;
     SidecarManager* sidecars_   = nullptr;
-    void* server_ = nullptr; // httplib::Server*
+    std::unique_ptr<httplib::Server> server_;
 };
 
 } // namespace ninfer::supervisor

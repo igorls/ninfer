@@ -2324,6 +2324,37 @@ and correlate terminal records by response/request identity. Shared Context pool
 occupancy and request versus retained ownership are reported from actual backing;
 estimated token capacity is diagnostic and is not a fixed scheduling quota.
 
+## Linux supervisor
+
+Build the dashboard with `cmake --build build --target ninfer-supervisor -j`. Run it in
+the foreground with `build/apps/ninfer-supervisor/ninfer-supervisor --config supervisor.json`
+and open `http://127.0.0.1:8099/`. The HTML is embedded in the executable.
+
+For an engine already managed by systemd, use this configuration. Run the supervisor as
+a user that can write the log directory. Add `engine.api_key_file` for authenticated engine
+endpoints and `engine.request_log` to read the engine's request JSONL.
+
+```json
+{
+  "engine": {"unmanaged": true, "engine_host": "127.0.0.1", "engine_port": 8010, "device": 0},
+  "supervisor": {"host": "127.0.0.1", "port": 8099, "monitor_only": true, "logs_dir": "./supervisor-logs"}
+}
+```
+
+The monitor reconnects when the engine returns. Process controls return HTTP 409 in this
+mode. For a supervisor-owned engine, remove `unmanaged` and `monitor_only`, then set
+`engine.executable` to the path of `ninfer-serve`, `engine.workdir` to its working
+directory, and `engine.args` to its argument array, for example
+`["/models/model.ninfer", "--port", "8010"]`. The supervisor captures stdout and stderr
+in `engine.log`, applies the configured restart policy, and stops its child process group
+with SIGTERM at shutdown. A group that still runs after five seconds receives SIGKILL. For systemd, use the foreground command as `ExecStart` and set
+`WorkingDirectory` for any relative paths. SIGINT and SIGTERM shut down the dashboard.
+
+GPU memory and per-process allocations come from the NVIDIA driver's NVML library when
+available. Process names and available host RAM come from `/proc`. The dashboard reports
+unavailable readings when the driver or container cannot expose them. Windows keeps its
+tray, login settings, and DXGI and PDH readings.
+
 ## Embeddings
 
 When `ninfer-serve` loads an encoder-only embedding v3 artifact (such as `GemmaEmbedding2`), the
