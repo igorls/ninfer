@@ -120,16 +120,19 @@ void launch_small_shared_down_only(const Tensor& x, const ScaledSwiGLUTerm& shar
     });
 }
 
-template <int Columns, int Rows, int BK, int Stages, class SharedMatrix>
+template <int Columns, int Rows, int BK, int Stages, int RowWarps = 0, int ColWarps = 0,
+          int MinBlocks = 0, class SharedMatrix>
 void dispatch_wide_shared_gate(const __nv_bfloat16* input, SharedMatrix matrix, const Storage& s,
                                int tokens, const __nv_bfloat16* ctrl_data, float* scores,
                                float* shared_gate, bool routed, TokenValidity validity,
                                cudaStream_t stream) {
     constexpr bool IsBf16   = std::is_same_v<SharedMatrix, decode::Bf16SharedMatrix>;
     constexpr int RouteRows = IsBf16 ? (2 * Rows) : Rows;
+    constexpr int kThreads  = (RowWarps > 0 ? RowWarps * ColWarps : 4) * 32;
     const int route_blocks  = ctrl_data ? (routed ? (E + RouteRows) / RouteRows : 1) : 0;
-    wide::wide_shared_mma<true, Columns, Rows, BK, Stages, SharedMatrix, FloatContribution>
-        <<<dim3(I / Rows + route_blocks, (tokens + Columns - 1) / Columns), 128, 0, stream>>>(
+    wide::wide_shared_mma<true, Columns, Rows, BK, Stages, SharedMatrix, FloatContribution, false,
+                          RowWarps, ColWarps, MinBlocks>
+        <<<dim3(I / Rows + route_blocks, (tokens + Columns - 1) / Columns), kThreads, 0, stream>>>(
             input, matrix, s, nullptr, nullptr, FloatContribution{}, tokens, ctrl_data, scores,
             shared_gate, validity);
     CUDA_CHECK(cudaGetLastError());
@@ -152,6 +155,20 @@ void launch_wide_shared_gate(const Tensor& x, const ScaledSwiGLUTerm& shared, co
             dispatch_wide_shared_gate<32, 16, 128, Stages>(input, matrix, s, tokens, ctrl_data,
                                                            scores, shared_gate, routed, validity,
                                                            stream);
+        } else if (tokens >= 1024) {
+            if constexpr (IsBf16) {
+                // Wide prefill BF16 (M>=1024): 128x32 (8 warps, 48 KiB -> 2 CTAs/SM);
+                // 336 CTAs @ M=2048 fits in 1 wave on PRO 6000 (376) and RTX 5090 (340).
+                dispatch_wide_shared_gate<128, 32, 64, 2, 2, 4, 2>(
+                    input, matrix, s, tokens, ctrl_data, scores, shared_gate, routed, validity,
+                    stream);
+            } else {
+                // Wide prefill FP8 (M>=1024): 64x64 (8 warps, 32 KiB -> 3 CTAs/SM, 50% higher AI);
+                // 416 CTAs @ M=2048 fits in 1 wave on PRO 6000 (564) and RTX 5090 (510).
+                dispatch_wide_shared_gate<64, 64, 64, 2, 4, 2, 3>(
+                    input, matrix, s, tokens, ctrl_data, scores, shared_gate, routed, validity,
+                    stream);
+            }
         } else {
             dispatch_wide_shared_gate<64, 32, 64, 3>(input, matrix, s, tokens, ctrl_data, scores,
                                                      shared_gate, routed, validity, stream);
@@ -159,21 +176,25 @@ void launch_wide_shared_gate(const Tensor& x, const ScaledSwiGLUTerm& shared, co
     });
 }
 
-template <int Columns, int Rows, int BK, int Stages, class SharedMatrix, class Output>
+template <int Columns, int Rows, int BK, int Stages, bool Bf16Contributions, int RowWarps = 0,
+          int ColWarps = 0, class SharedMatrix, class Output>
 void dispatch_wide_shared_down(const __nv_bfloat16* input, SharedMatrix matrix, const Storage& s,
                                const float* alpha, const float* beta, Output output, int tokens,
                                bool pdl_dependent, cudaStream_t stream) {
+    constexpr int kThreads = (RowWarps > 0 ? RowWarps * ColWarps : 4) * 32;
     const dim3 grid(H / Rows, (tokens + Columns - 1) / Columns);
     if (pdl_dependent) {
         CUDA_CHECK(pdl::launch_dependent(
-            {grid, dim3(128), 0, stream},
-            wide::wide_shared_mma<false, Columns, Rows, BK, Stages, SharedMatrix, Output>, input,
-            matrix, s, alpha, beta, output, tokens,
+            {grid, dim3(kThreads), 0, stream},
+            wide::wide_shared_mma<false, Columns, Rows, BK, Stages, SharedMatrix, Output,
+                                  Bf16Contributions, RowWarps, ColWarps>,
+            input, matrix, s, alpha, beta, output, tokens,
             static_cast<const __nv_bfloat16*>(nullptr), static_cast<float*>(nullptr),
             static_cast<float*>(nullptr), TokenValidity{}));
     } else {
-        wide::wide_shared_mma<false, Columns, Rows, BK, Stages, SharedMatrix, Output>
-            <<<grid, 128, 0, stream>>>(input, matrix, s, alpha, beta, output, tokens);
+        wide::wide_shared_mma<false, Columns, Rows, BK, Stages, SharedMatrix, Output,
+                              Bf16Contributions, RowWarps, ColWarps>
+            <<<grid, kThreads, 0, stream>>>(input, matrix, s, alpha, beta, output, tokens);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -181,7 +202,7 @@ void dispatch_wide_shared_down(const __nv_bfloat16* input, SharedMatrix matrix, 
 void launch_wide_shared_down(const Tensor& x, const ScaledSwiGLUTerm& shared,
                              const ExpertRoutes& routes, MoeEpilogue mode, Tensor& destination,
                              const Storage& s, TokenValidity validity, bool pdl_dependent,
-                             CudaExecutionView execution) {
+                             bool bf16_contributions, CudaExecutionView execution) {
     const auto stream = execution.stream();
     const int tokens  = x.ne[1];
     const auto* input = static_cast<const __nv_bfloat16*>(x.data);
@@ -192,14 +213,21 @@ void launch_wide_shared_down(const Tensor& x, const ScaledSwiGLUTerm& shared,
         with_output(
             destination, mode,
             [&](auto output) {
-                if (tokens <= kSingleBlock) {
-                    // Small-M high-occupancy tile (M=17..64): Rows=16 -> 128 CTAs at M=24 (4x more
-                    // SMs and 4x higher routed-reduction parallelism than Rows=64), 3-stage async.
-                    dispatch_wide_shared_down<32, 16, 64, 3>(input, matrix, s, alpha, beta, output,
-                                                             tokens, pdl_dependent, stream);
+                const auto dispatch = [&]<bool Bf16>() {
+                    if (tokens <= kSingleBlock) {
+                        // Small-M high-occupancy tile (M=17..64): Rows=16 -> 128 CTAs at M=24 (4x more
+                        // SMs and 4x higher routed-reduction parallelism than Rows=64), 3-stage async.
+                        dispatch_wide_shared_down<32, 16, 64, 3, Bf16>(
+                            input, matrix, s, alpha, beta, output, tokens, pdl_dependent, stream);
+                    } else {
+                        dispatch_wide_shared_down<64, 64, 64, 2, Bf16>(
+                            input, matrix, s, alpha, beta, output, tokens, pdl_dependent, stream);
+                    }
+                };
+                if (bf16_contributions) {
+                    dispatch.template operator()<true>();
                 } else {
-                    dispatch_wide_shared_down<64, 64, 64, 2>(input, matrix, s, alpha, beta, output,
-                                                             tokens, pdl_dependent, stream);
+                    dispatch.template operator()<false>();
                 }
             },
             validity);
@@ -543,7 +571,7 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
                                         execution);
             }
             launch_wide_shared_down(x, *shared, routes, mode, destination, s, validity, false,
-                                    execution);
+                                    false, execution);
         }
         return;
     }
@@ -688,7 +716,7 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
                                     execution);
         }
         launch_wide_shared_down(x, *shared, routes, mode, destination, s, validity,
-                                shared_prepared && use_tma, execution);
+                                shared_prepared && use_tma, use_tma, execution);
     } else {
         with_output(
             destination, mode,
@@ -696,12 +724,13 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
                 const int elements = tokens * H;
                 const dim3 grid((elements + 255) / 256);
                 if (use_tma) {
-                    CUDA_CHECK(pdl::launch_dependent({grid, dim3(256), 0, stream},
-                                                     wide::reduce_contributions<decltype(output)>,
-                                                     s, alpha, output, elements));
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {grid, dim3(256), 0, stream},
+                        wide::reduce_contributions<decltype(output), true>, s, alpha, output,
+                        elements));
                 } else {
-                    wide::reduce_contributions<<<grid, 256, 0, stream>>>(s, alpha, output,
-                                                                         elements);
+                    wide::reduce_contributions<decltype(output), false>
+                        <<<grid, 256, 0, stream>>>(s, alpha, output, elements);
                     CUDA_CHECK(cudaGetLastError());
                 }
             },
@@ -853,12 +882,19 @@ void launch_split3(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiG
     const auto* beta  = static_cast<const float*>(shared.coefficients.data);
     const bool pdl_dep = shared_prepared && use_tma;
     with_shared_matrix(shared.weights.down.weight, [&](auto matrix) {
-        if (tokens <= kSingleBlock) {
-            dispatch_wide_shared_down<32, 16, 64, 3>(input, matrix, s, alpha, beta, split_out,
-                                                     tokens, pdl_dep, stream);
+        const auto dispatch = [&]<bool Bf16>() {
+            if (tokens <= kSingleBlock) {
+                dispatch_wide_shared_down<32, 16, 64, 3, Bf16>(input, matrix, s, alpha, beta,
+                                                               split_out, tokens, pdl_dep, stream);
+            } else {
+                dispatch_wide_shared_down<64, 64, 64, 2, Bf16>(input, matrix, s, alpha, beta,
+                                                               split_out, tokens, pdl_dep, stream);
+            }
+        };
+        if (use_tma) {
+            dispatch.template operator()<true>();
         } else {
-            dispatch_wide_shared_down<64, 64, 64, 2>(input, matrix, s, alpha, beta, split_out,
-                                                     tokens, pdl_dep, stream);
+            dispatch.template operator()<false>();
         }
     });
 }

@@ -423,12 +423,13 @@ __device__ void emit_gate(const Job& job, const ExpertMatrixDeviceView& bank, fl
 }
 
 // Deterministic Down epilogue: writes each packed assignment's contribution directly to
-// contributions[packed * H + row] with 100% coalesced 32-byte L2 sector writes (4 lanes x float2).
+// contributions_bf16[packed * H + row] as packed __nv_bfloat162 (16-byte L2 half-sector per 4 lanes,
+// halving L2/DRAM traffic to 64 MiB at M=2048 so the entire buffer stays inside PRO 6000's 128 MiB L2).
 // ZERO atomics -> preserves fixed expert-rank accumulation order and prefill chunk invariance!
 template <class S>
 __device__ void emit_down_deterministic(
     const Job& job, const ExpertMatrixDeviceView& bank, float product_divisor,
-    float* contributions, int lane, int warp,
+    __nv_bfloat16* contributions, int lane, int warp,
     float (&acc)[S::mmas_tokens][S::branches][S::mmas_rows][4]) {
     const int warp_m       = warp / S::row_warps;
     const int warp_n       = warp % S::row_warps;
@@ -448,15 +449,15 @@ __device__ void emit_down_deterministic(
             const int feat =
                 job.row_begin + warp_n * S::warp_features + n * 8 + ((lane & 3) << 1);
             const auto& d = acc[m][0][n];
-            common::store_vec(
-                contributions + base0 + feat,
-                make_float2(rescale_tma(d[0], factor, product_divisor, w_div),
-                            rescale_tma(d[1], factor, product_divisor, w_div)));
+            const __nv_bfloat162 p0 = __floats2bfloat162_rn(
+                rescale_tma(d[0], factor, product_divisor, w_div),
+                rescale_tma(d[1], factor, product_divisor, w_div));
+            common::store_vec(contributions + base0 + feat, p0);
             if (col1 < job.columns) {
-                common::store_vec(
-                    contributions + base1 + feat,
-                    make_float2(rescale_tma(d[2], factor, product_divisor, w_div),
-                                rescale_tma(d[3], factor, product_divisor, w_div)));
+                const __nv_bfloat162 p1 = __floats2bfloat162_rn(
+                    rescale_tma(d[2], factor, product_divisor, w_div),
+                    rescale_tma(d[3], factor, product_divisor, w_div));
+                common::store_vec(contributions + base1 + feat, p1);
             }
         }
     }
@@ -466,7 +467,7 @@ template <class S, bool StreamWeights = false, int MinBlocks = 1>
 __global__ __launch_bounds__(S::threads, MinBlocks) void persistent_tma_kernel(
     const __grid_constant__ Maps maps, ExpertMatrixDeviceView bank, block_scaled::Groups groups,
     int* work_cursor, float input_divisor, float product_divisor, std::uint8_t* product_codes,
-    std::uint8_t* product_scales, float* contributions, int tokens, bool allow_broadcast) {
+    std::uint8_t* product_scales, __nv_bfloat16* contributions, int tokens, bool allow_broadcast) {
     extern __shared__ __align__(128) std::uint8_t smem_raw[];
     auto& tile = *reinterpret_cast<Tile<S>*>(smem_raw);
 
@@ -641,12 +642,12 @@ void launch_tma_schedule(const ExpertMatrixDeviceView& bank, float input_divisor
             {dim3(blocks), dim3(S::threads), static_cast<std::size_t>(shared), stream},
             persistent_tma_kernel<S, StreamWeights, BlocksPerSm>, maps, bank, storage.groups,
             work_cursor, input_divisor, product_divisor, storage.product_codes,
-            storage.product_scales, storage.contributions, tokens, allow_broadcast));
+            storage.product_scales, storage.contributions_bf16, tokens, allow_broadcast));
     } else {
         persistent_tma_kernel<S, StreamWeights, BlocksPerSm>
             <<<blocks, S::threads, shared, stream>>>(
                 maps, bank, storage.groups, work_cursor, input_divisor, product_divisor,
-                storage.product_codes, storage.product_scales, storage.contributions, tokens,
+                storage.product_codes, storage.product_scales, storage.contributions_bf16, tokens,
                 allow_broadcast);
         CUDA_CHECK(cudaGetLastError());
     }
