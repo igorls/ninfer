@@ -452,12 +452,7 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
                          std::span<const CheckpointHandle> selected) const {
     const auto& p = *impl_;
     std::vector<RecoveryPoint> result;
-    for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
-        const auto handle = p.checkpoints.handle(i);
-        if (!p.checkpoints.valid(handle)) continue;
-        if (!selected.empty() &&
-            std::find(selected.begin(), selected.end(), handle) == selected.end())
-            continue;
+    const auto emit = [&](CheckpointHandle handle) {
         const auto& record = p.checkpoints.at(handle);
         runtime::RecoveryDescription value;
         value.restores.reserve(1);
@@ -470,12 +465,16 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
             record.recovery_work_cache = value.work;
         }
         auto transfers = record.snapshot.restore_requirements(p.directory, removed_device);
-        const auto state_records = p.state_store->allocations(record.continuation().image);
-        const bool device = std::any_of(state_records.begin(), state_records.end(), [&](auto r) {
-            return r.domain.memory == context::ContextMemory::Device &&
-                   std::find(removed_device.records.begin(), removed_device.records.end(), r) ==
-                       removed_device.records.end();
-        });
+        bool device    = false;
+        for (const auto& part : p.state_store->layout(p.state_store->variant(record.continuation().image)).parts) {
+            const auto probe = p.state_store->probe_restore(record.continuation().image, part.rank);
+            if (probe.has_device &&
+                std::find(removed_device.records.begin(), removed_device.records.end(),
+                          probe.device_record) == removed_device.records.end()) {
+                device = true;
+                break;
+            }
+        }
         if (device && is_masked_draft_backend(p.speculative_backend))
             transfers.push_back(context::state_transfer_requirement(
                 p.plan.dflash_local_transfer.value(),
@@ -484,6 +483,23 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
             {{}, std::move(transfers), record.snapshot.replay_requirements(p.directory)});
         result.push_back(
             {handle, context::recovery_description(recovery_budget(), std::move(value))});
+    };
+    if (!selected.empty()) {
+        std::vector<CheckpointHandle> handles;
+        handles.reserve(selected.size());
+        for (const auto handle : selected)
+            if (p.checkpoints.valid(handle)) handles.push_back(handle);
+        std::sort(handles.begin(), handles.end(),
+                  [](auto a, auto b) { return a.index < b.index; });
+        handles.erase(std::unique(handles.begin(), handles.end()), handles.end());
+        result.reserve(handles.size());
+        for (const auto handle : handles) emit(handle);
+        return result;
+    }
+    result.reserve(p.checkpoints.size());
+    for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
+        const auto handle = p.checkpoints.handle(i);
+        if (p.checkpoints.valid(handle)) emit(handle);
     }
     return result;
 }

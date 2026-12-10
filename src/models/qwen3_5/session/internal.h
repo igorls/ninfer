@@ -142,6 +142,7 @@ struct RequestControl {
     Lifecycle resume_lifecycle  = Lifecycle::Empty;
     bool publish_continuation   = true;
     std::vector<CaptureGroup> capture_groups;
+    std::optional<std::uint32_t> discovered_shared_frontier;
     std::size_t next_capture = 0;
     std::uint32_t last_saved = 0, last_intermediate_attempt = 0;
     std::optional<std::uint32_t> retry_frontier;

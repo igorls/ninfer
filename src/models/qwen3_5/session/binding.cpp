@@ -11,6 +11,7 @@ namespace ninfer::models::qwen3_5::detail {
 void SessionImpl::initialize_captures(RequestControl& request, std::uint32_t from,
                                       std::uint32_t through) {
     request.capture_groups.clear();
+    request.discovered_shared_frontier.reset();
     request.last_saved                = from;
     request.last_intermediate_attempt = from;
     request.next_capture              = 0;
@@ -18,6 +19,39 @@ void SessionImpl::initialize_captures(RequestControl& request, std::uint32_t fro
     for (const auto& group : request.base->capture_groups) {
         if (group.frontier > from && group.frontier <= through) {
             request.capture_groups.push_back(group);
+        }
+    }
+    // Auto-discover intra-message shared prefix via PrefixStore divergence frontier.
+    if (request.base->allow_prefix_reuse && request.base->summary.publish_continuation &&
+        request.base->context_cache.automatic_checkpoints && through > 1) {
+        std::uint32_t limit = through - 1U;
+        if (!request.base->logprobs.prompt_positions.empty())
+            limit = std::min(limit, request.base->logprobs.prompt_positions.front());
+        if (request.base->reasoning_feature_position)
+            limit = std::min(limit, *request.base->reasoning_feature_position);
+        auto matched = std::min(request.base->query.matched_frontier(), limit);
+        matched      = context::align_media_boundary(request.base->identity_view(), matched);
+        if (matched >= from + context::kMinDiscoveredSharedPrefixTokens &&
+            request.base->accepts_capture(matched)) {
+            auto it = std::find_if(
+                request.capture_groups.begin(), request.capture_groups.end(),
+                [matched](const CaptureGroup& g) { return g.frontier == matched; });
+            if (it == request.capture_groups.end()) {
+                request.capture_groups.push_back(
+                    {.frontier = matched,
+                     .roles    = {runtime::CheckpointRole::SharedPrefix},
+                     .origin   = runtime::CheckpointOrigin::Semantic,
+                     .evidence = SharedCandidateEvidence::DefaultAutomatic});
+                std::sort(request.capture_groups.begin(), request.capture_groups.end(),
+                          [](const auto& a, const auto& b) { return a.frontier < b.frontier; });
+            } else {
+                it->evidence |= SharedCandidateEvidence::DefaultAutomatic;
+                if (std::find(it->roles.begin(), it->roles.end(),
+                              runtime::CheckpointRole::SharedPrefix) == it->roles.end()) {
+                    it->roles.push_back(runtime::CheckpointRole::SharedPrefix);
+                }
+            }
+            request.discovered_shared_frontier = matched;
         }
     }
 }

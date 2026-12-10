@@ -250,6 +250,7 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
         if (decisions[row].terminal) {
             request->model_state     = EngineRequestState::ModelFinished;
             request->terminal_reason = preview[row].reason;
+            if (!decode_round) request_admission_check();
         } else if (committed.rows[row].capture_ready) {
             if (!request->is_prefilling()) {
                 throw std::logic_error("prompt-frontier capture lost its prefill owner");
@@ -265,12 +266,14 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
                     preview[row].continuation == ContinuationAction::ApplyTargetControl
                         ? EngineRequestState::ControlReady
                         : EngineRequestState::DecodeReady;
+                request_admission_check();
             }
         } else {
             request->model_state =
                 preview[row].continuation == ContinuationAction::ApplyTargetControl
                     ? EngineRequestState::ControlReady
                     : EngineRequestState::DecodeReady;
+            if (!decode_round) request_admission_check();
         }
     }
     phase.finish();

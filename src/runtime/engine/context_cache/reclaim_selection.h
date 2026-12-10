@@ -163,7 +163,8 @@ public:
                                   ? admission->target
                                   : session.recovery_target(*admission->base, admission->frontier,
                                                             admission->placement);
-                gain.prepared = index_.prepare_target(*gain.target);
+                gain.prepared =
+                    index_.prepare_target(*gain.target, admission->excluded_fallbacks);
             } else if (admission->checkpoint && index_.contains(*admission->checkpoint)) {
                 gain.sources = admission->sources;
                 if (gain.sources.empty()) gain.sources.push_back(*admission->checkpoint);

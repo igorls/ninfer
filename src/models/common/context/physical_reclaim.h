@@ -191,17 +191,41 @@ struct PhysicalReclaim {
                     }
                 }
             }
+            // Resolve each unique holder set into cohorts at most once instead of per KV page.
+            std::vector<Group*> set_groups(holder_sets.size(), nullptr);
+            std::vector<std::uint8_t> set_state(holder_sets.size(), 0); // 0=unvisited, 1=ok, 2=denied
             for (std::uint32_t i = 0; i < owners.size(); ++i) {
                 const auto& entry = owners[i];
-                if (entry.holders == none || !permitted(holder_sets[entry.holders])) continue;
-                auto& group = cohorts[holder_sets[entry.holders]];
-                if (group.pages.size() < pools.size()) group.pages.resize(pools.size());
+                if (entry.holders == none) continue;
+                auto& state = set_state[entry.holders];
+                if (state == 0) {
+                    if (permitted(holder_sets[entry.holders])) {
+                        state                    = 1;
+                        auto& group              = cohorts[holder_sets[entry.holders]];
+                        if (group.pages.size() < pools.size()) group.pages.resize(pools.size());
+                        set_groups[entry.holders] = &group;
+                    } else {
+                        state = 2;
+                    }
+                }
+                if (state != 1) continue;
+                auto& group         = *set_groups[entry.holders];
                 const bool released = i < releasable.size() && releasable[i];
                 group.pages[pool].push_back({entry.handle, entry.position, released});
                 if (released) {
-                    const auto facts = directory.page_release(entry.handle);
-                    group.released.records.insert(group.released.records.end(),
-                                                  facts.records.begin(), facts.records.end());
+                    if (pages.device_resident(entry.handle)) {
+                        for (const auto& part : pages.layout().parts) {
+                            const auto probe = pages.probe_restore(entry.handle, part.rank, 0);
+                            if (probe.has_rank && probe.device_covers)
+                                group.released.records.push_back(probe.device_record);
+                        }
+                    }
+                    if (pages.host_resident(entry.handle)) {
+                        const auto host_records =
+                            pages.records(entry.handle, ContextMemory::Host);
+                        group.released.records.insert(group.released.records.end(),
+                                                      host_records.begin(), host_records.end());
+                    }
                     group.released.pages.push_back(entry.handle);
                 }
             }

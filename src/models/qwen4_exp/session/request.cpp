@@ -49,6 +49,15 @@ std::optional<PrefixKey> RequestBasePlan::prefix_key(std::uint32_t f) const {
     return plan_->query.key(f);
 }
 
+std::uint32_t RequestBasePlan::common_prefix_frontier(const RequestBasePlan& other) const {
+    if (!plan_ || !other.plan_ || !plan_->reuse || !other.plan_->reuse) return 0;
+    const auto limit = std::min({plan_->summary.prompt_tokens, other.plan_->summary.prompt_tokens,
+                                 plan_->maximum_reuse, other.plan_->maximum_reuse});
+    const auto matched = plan_->query.common_prefix_frontier(other.plan_->query, limit);
+    const auto aligned = context::align_media_boundary(plan_->identity_view(), matched);
+    return plan_->can_checkpoint(aligned) ? aligned : 0;
+}
+
 RequestBasePlan Session::plan_request(qwen::PreparedPrompt&& prompt,
                                       const runtime::ResolvedExecutionOptions& options) {
     auto& p           = *impl_;

@@ -217,9 +217,19 @@ public:
     void publish_transfer_destination(PageId) noexcept;
     void abort_transfer_destination(PageId, RecordReservation&) noexcept;
 
+    struct RestoreProbe {
+        bool has_rank               = false;
+        bool device_covers          = false;
+        RecordRelease device_record{};
+        std::size_t bytes           = 0;
+    };
+
     [[nodiscard]] bool valid(PageId) const noexcept;
     [[nodiscard]] std::uint32_t descriptor_index(PageId) const;
     [[nodiscard]] std::vector<std::uint32_t> ranks(PageId) const;
+    [[nodiscard]] RestoreProbe probe_restore(PageId, std::uint32_t rank,
+                                             std::uint32_t columns) const;
+    [[nodiscard]] std::size_t drop_redundant_host_replicas(std::span<const PageId> excluded = {});
     [[nodiscard]] ContextRecordBinding physical(PageId, std::uint32_t rank) const;
     [[nodiscard]] ContextRecordBinding prepared_physical(PageId, std::uint32_t rank) const;
     [[nodiscard]] std::optional<PageId> page_for_allocation(AllocationId) const noexcept;

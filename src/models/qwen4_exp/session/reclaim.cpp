@@ -90,17 +90,18 @@ bool valid_demotion(const SessionImpl& session, const Demotion& plan) {
     return true;
 }
 
-std::shared_ptr<Demotion> demotion_for_group(const SessionImpl& session,
-                                             const context::PhysicalReclaim::Group& group,
-                                             const ContextDemand& demand) {
+std::optional<ContextDemotion>
+demotion_for_group(const SessionImpl& session, const context::PhysicalReclaim::Group& group,
+                   const ContextDemand& demand) {
     struct Candidate {
         Image image;
         context::PageId page;
-        ContextReleaseSet released;
+        std::uint32_t rec_begin = 0, rec_end = 0;
         std::size_t copy_bytes = 0;
     };
 
     std::vector<Candidate> candidates;
+    std::vector<context::RecordRelease> candidate_records;
     const auto& states = session.directory.states();
     for (const auto image : group.states) {
         if (states.role(image) != context::StateRole::CheckpointImmutable ||
@@ -108,25 +109,38 @@ std::shared_ptr<Demotion> demotion_for_group(const SessionImpl& session,
                                                             states.checkpoint_references(image))) {
             continue;
         }
-        auto released =
-            session.directory.state_release(image).replicas(context::ContextMemory::Device);
-        const auto bytes =
-            states.host_resident(image) ? 0 : session.directory.released_bytes(released);
-        candidates.push_back({image, {}, std::move(released), bytes});
+        const auto rec_begin = static_cast<std::uint32_t>(candidate_records.size());
+        std::size_t bytes    = 0;
+        const bool on_host   = states.host_resident(image);
+        for (const auto& part : states.layout(states.variant(image)).parts) {
+            const auto probe = states.probe_restore(image, part.rank);
+            if (!probe.has_device) continue;
+            candidate_records.push_back(probe.device_record);
+            if (!on_host) bytes += probe.bytes;
+        }
+        const auto rec_end = static_cast<std::uint32_t>(candidate_records.size());
+        candidates.push_back({image, {}, rec_begin, rec_end, bytes});
     }
     for (std::uint16_t pool = 0; pool < session.directory.pool_count(); ++pool) {
-        const auto& pages = session.directory.pool(pool).pages();
+        const auto& pages  = session.directory.pool(pool).pages();
+        const auto& layout = pages.layout();
         for (const auto& item : group.pages[pool]) {
             const auto page = item.handle;
             if (!pages.device_resident(page) || pages.source_pins(page) ||
                 pages.active_history_references(page) || !pages.can_pin_source(page)) {
                 continue;
             }
-            auto released =
-                session.directory.page_release(page).replicas(context::ContextMemory::Device);
-            const auto bytes =
-                pages.host_replica_current(page) ? 0 : session.directory.released_bytes(released);
-            candidates.push_back({{}, page, std::move(released), bytes});
+            const auto rec_begin = static_cast<std::uint32_t>(candidate_records.size());
+            std::size_t bytes    = 0;
+            const bool on_host   = pages.host_replica_current(page);
+            for (const auto& part : layout.parts) {
+                const auto probe = pages.probe_restore(page, part.rank, 0);
+                if (!probe.has_rank || !probe.device_covers) continue;
+                candidate_records.push_back(probe.device_record);
+                if (!on_host) bytes += probe.bytes;
+            }
+            const auto rec_end = static_cast<std::uint32_t>(candidate_records.size());
+            candidates.push_back({{}, page, rec_begin, rec_end, bytes});
         }
     }
     if (candidates.empty()) return {};
@@ -134,18 +148,23 @@ std::shared_ptr<Demotion> demotion_for_group(const SessionImpl& session,
         return left.copy_bytes < right.copy_bytes;
     });
     ContextReleaseSet released;
-    std::vector<std::size_t> ends{0};
+    released.records.reserve(candidate_records.size());
+    std::vector<std::size_t> ends;
+    ends.reserve(candidates.size() + 1);
+    ends.push_back(0);
     for (const auto& candidate : candidates) {
-        released.records.insert(released.records.end(), candidate.released.records.begin(),
-                                candidate.released.records.end());
+        released.records.insert(released.records.end(),
+                                candidate_records.begin() + candidate.rec_begin,
+                                candidate_records.begin() + candidate.rec_end);
         ends.push_back(released.records.size());
     }
     std::size_t count = candidates.size();
     if (session.directory.assess(demand, released).feasible()) {
         std::size_t low = 1, high = count;
+        ContextReleaseSet prefix;
+        prefix.records.reserve(released.records.size());
         while (low < high) {
             const auto middle = low + (high - low) / 2;
-            ContextReleaseSet prefix;
             prefix.records.assign(released.records.begin(),
                                   released.records.begin() + ends[middle]);
             if (session.directory.assess(demand, prefix).feasible())
@@ -158,15 +177,24 @@ std::shared_ptr<Demotion> demotion_for_group(const SessionImpl& session,
     auto plan     = std::make_shared<Demotion>();
     plan->owner   = &session;
     plan->records = group.sources;
+    std::size_t host_bytes = 0;
     for (std::size_t i = 0; i < count; ++i) {
         const auto& candidate = candidates[i];
+        host_bytes += candidate.copy_bytes;
         if (candidate.image.valid())
             plan->images.push_back(candidate.image);
         else
             plan->pages[candidate.page.pool_id].push_back(candidate.page);
     }
     seal(*plan);
-    return plan;
+    released.records.resize(ends[count]);
+    released.normalize();
+    ContextDemotion result;
+    result.sources    = plan->records;
+    result.released   = std::move(released);
+    result.host_bytes = host_bytes;
+    result.impl       = std::move(plan);
+    return result;
 }
 
 } // namespace
@@ -404,6 +432,10 @@ SessionImpl::plan_releases(std::span<const CheckpointHandle> allowed,
     if (operation) return result;
     auto selected = facts.inventory->select();
     for (const auto& group : facts.groups) {
+        if (group.sources.size() == 1) {
+            if (!group.released.empty()) result.releases.push_back({group.sources, group.released});
+            continue;
+        }
         auto probe = selected.probe(group.sources);
         if (!selected.released().empty())
             result.releases.push_back({group.sources, selected.released()});
@@ -421,12 +453,16 @@ ContextReclaimPlan SessionImpl::plan_reclaim(std::span<const CheckpointHandle> a
     const bool needs_device = demand.empty() || demand.uses_memory(context::ContextMemory::Device);
     auto selected           = facts.inventory->select();
     for (const auto& group : facts.groups) {
-        auto probe = selected.probe(group.sources);
-        if (!selected.released().empty())
-            result.releases.push_back({group.sources, selected.released()});
+        if (group.sources.size() == 1) {
+            if (!group.released.empty()) result.releases.push_back({group.sources, group.released});
+        } else {
+            auto probe = selected.probe(group.sources);
+            if (!selected.released().empty())
+                result.releases.push_back({group.sources, selected.released()});
+        }
         if (!needs_device || !has_host(*this)) continue;
-        if (auto plan = demotion_for_group(*this, group, demand)) {
-            result.demotions.push_back(describe_demotion(std::move(plan)));
+        if (auto demotion = demotion_for_group(*this, group, demand)) {
+            result.demotions.push_back(std::move(*demotion));
         }
     }
     return result;
@@ -632,39 +668,36 @@ std::size_t Session::release_redundant_host(std::span<const CheckpointHandle> ex
                                             std::optional<SequenceHandle> keep) {
     auto& session = *impl_;
     if (!detail::has_host(session)) return 0;
-    const auto protected_images = session.checkpoint_images(excluded);
-    std::vector<CheckpointHandle> all;
-    for (std::uint32_t i = 0; i < session.checkpoints.size(); ++i) {
-        const auto handle = session.checkpoints.handle(i);
-        if (session.checkpoints.valid(handle)) all.push_back(handle);
-    }
     std::size_t released_bytes = 0;
-    for (const auto image : session.checkpoint_images(all)) {
-        if (std::find(protected_images.begin(), protected_images.end(), image) !=
-                protected_images.end() ||
-            (keep && session.valid(*keep) && session.sequence(*keep).continuation.image == image))
-            continue;
-        const auto records =
-            session.directory.state_release(image).replicas(context::ContextMemory::Host);
-        const auto bytes = session.directory.released_bytes(records);
-        if (session.directory.states().drop_host_replica(image)) released_bytes += bytes;
+    if (session.directory.states().host_occupied() && session.directory.states().device_occupied()) {
+        const auto protected_images = session.checkpoint_images(excluded);
+        std::vector<CheckpointHandle> all;
+        all.reserve(session.checkpoints.size());
+        for (std::uint32_t i = 0; i < session.checkpoints.size(); ++i) {
+            const auto handle = session.checkpoints.handle(i);
+            if (session.checkpoints.valid(handle)) all.push_back(handle);
+        }
+        for (const auto image : session.checkpoint_images(all)) {
+            if (!session.directory.states().host_resident(image) ||
+                !session.directory.states().device_resident(image))
+                continue;
+            if (std::find(protected_images.begin(), protected_images.end(), image) !=
+                    protected_images.end() ||
+                (keep && session.valid(*keep) &&
+                 session.sequence(*keep).continuation.image == image))
+                continue;
+            const auto records =
+                session.directory.state_release(image).replicas(context::ContextMemory::Host);
+            const auto bytes = session.directory.released_bytes(records);
+            if (session.directory.states().drop_host_replica(image)) released_bytes += bytes;
+        }
     }
     for (std::uint16_t pool = 0; pool < session.directory.pool_count(); ++pool) {
-        const auto protected_pages = session.checkpoint_pages(excluded, pool);
-        auto& pages                = session.directory.pool(pool).pages();
-        for (const auto page : session.checkpoint_pages(all, pool)) {
-            if (std::find(protected_pages.begin(), protected_pages.end(), page) !=
-                protected_pages.end())
-                continue;
-            const auto records = pages.records(page, context::ContextMemory::Host);
-            for (const auto& record : records) {
-                const auto size = session.directory.records()
-                                      .pool(record.domain)
-                                      .resolve(record.allocation)
-                                      .bytes;
-                if (pages.drop_host_replica(page, record.domain.rank)) released_bytes += size;
-            }
-        }
+        const auto protected_pages =
+            excluded.empty() ? std::vector<context::PageId>{}
+                             : session.checkpoint_pages(excluded, pool);
+        released_bytes +=
+            session.directory.pool(pool).pages().drop_redundant_host_replicas(protected_pages);
     }
     return released_bytes;
 }
@@ -682,12 +715,7 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
                          std::span<const CheckpointHandle> selected) const {
     const auto& p = *impl_;
     std::vector<RecoveryPoint> result;
-    for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
-        const auto handle = p.checkpoints.handle(i);
-        if (!p.checkpoints.valid(handle)) continue;
-        if (!selected.empty() &&
-            std::find(selected.begin(), selected.end(), handle) == selected.end())
-            continue;
+    const auto emit = [&](CheckpointHandle handle) {
         const auto& record = p.checkpoints.at(handle);
         runtime::RecoveryDescription value;
         value.restores.reserve(1);
@@ -705,6 +733,23 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
                                   record.snapshot.replay_requirements(p.directory)});
         result.push_back(
             {handle, context::recovery_description(recovery_budget(), std::move(value))});
+    };
+    if (!selected.empty()) {
+        std::vector<CheckpointHandle> handles;
+        handles.reserve(selected.size());
+        for (const auto handle : selected)
+            if (p.checkpoints.valid(handle)) handles.push_back(handle);
+        std::sort(handles.begin(), handles.end(),
+                  [](auto a, auto b) { return a.index < b.index; });
+        handles.erase(std::unique(handles.begin(), handles.end()), handles.end());
+        result.reserve(handles.size());
+        for (const auto handle : handles) emit(handle);
+        return result;
+    }
+    result.reserve(p.checkpoints.size());
+    for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
+        const auto handle = p.checkpoints.handle(i);
+        if (p.checkpoints.valid(handle)) emit(handle);
     }
     return result;
 }

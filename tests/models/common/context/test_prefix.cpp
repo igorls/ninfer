@@ -300,6 +300,40 @@ void generated_coordinates_match_prepared_input() {
     require(store.match(0, rebuilt, rebuilt.size()).frontier == 5,
             "generated coordinate mismatch reused a full endpoint");
 }
+
+void divergence_and_common_prefix_frontiers() {
+    c::MetadataBudget budget(1ULL << 20);
+    c::PrefixStore store(budget);
+    std::vector<TokenId> a(300, 7), b(300, 7);
+    for (std::uint32_t i = 0; i < 300; ++i) {
+        a[i] = static_cast<TokenId>(100 + i);
+        b[i] = static_cast<TokenId>(i < 220 ? 100 + i : 900 + i);
+    }
+    const auto held = store.prepare(0, view(a), static_cast<std::uint32_t>(a.size()));
+    const c::PrefixQuery qa(store, 0, view(a));
+    const c::PrefixQuery qb(store, 0, view(b));
+    require(qb.matched_frontier() == 220, "PrefixQuery::matched_frontier missed mid-edge divergence");
+    require(qa.common_prefix_frontier(qb) == 220,
+            "PrefixQuery::common_prefix_frontier missed divergence point");
+    require(qa.common_prefix_frontier(qb, 180) == 180,
+            "PrefixQuery::common_prefix_frontier did not respect limit");
+
+    const c::PrefixQuery other_domain(store, 1, view(b));
+    require(qa.common_prefix_frontier(other_domain) == 0,
+            "common_prefix_frontier matched across distinct domains");
+
+    ninfer::models::frontend::VisionItem media_item;
+    media_item.token_spans.push_back({100, 80});
+    const std::array<c::MediaIdentityView, 1> media_span{{{&media_item}}};
+    auto with_media = view(a);
+    with_media.media = media_span;
+    require(c::align_media_boundary(with_media, 140) == 100,
+            "align_media_boundary did not back out of interior media span");
+    require(c::align_media_boundary(with_media, 180) == 180,
+            "align_media_boundary altered exact media end boundary");
+    require(c::align_media_boundary(with_media, 100) == 100,
+            "align_media_boundary altered exact media start boundary");
+}
 } // namespace
 
 int main() {
@@ -313,5 +347,6 @@ int main() {
     recovery_geometry_does_not_pin_tokens();
     media_fragment_compaction();
     generated_coordinates_match_prepared_input();
+    divergence_and_common_prefix_frontiers();
     std::cout << "shared prefix and request ledger checks passed\n";
 }

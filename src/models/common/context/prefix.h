@@ -38,6 +38,16 @@ struct InputIdentityView {
     [[nodiscard]] const MediaIdentityView* media_at(std::uint32_t) const;
 };
 
+inline constexpr std::uint32_t kMinDiscoveredSharedPrefixTokens = 64;
+
+[[nodiscard]] std::uint32_t common_prefix_frontier(const InputIdentityView& a,
+                                                   const InputIdentityView& b,
+                                                   std::uint32_t limit = UINT32_MAX);
+
+// Backs a candidate frontier out of any media span so checkpoints never split a media item.
+[[nodiscard]] std::uint32_t align_media_boundary(const InputIdentityView& input,
+                                                 std::uint32_t frontier) noexcept;
+
 // Sparse, request-owned demand evidence. Computing a later key resumes at the nearest
 // already requested frontier; no digest array grows with every token.
 class PrefixFingerprints {
@@ -169,6 +179,9 @@ public:
     [[nodiscard]] bool matches(PrefixId) const;
     [[nodiscard]] std::vector<PrefixId> ancestors() const;
     [[nodiscard]] PrefixId endpoint(std::uint32_t frontier) const;
+    [[nodiscard]] std::uint32_t matched_frontier() const;
+    [[nodiscard]] std::uint32_t common_prefix_frontier(const PrefixQuery& other,
+                                                       std::uint32_t limit = UINT32_MAX) const;
 
     [[nodiscard]] PrefixKey key(std::uint32_t f) const {
         return fingerprints_.key(domain_, input_, f);

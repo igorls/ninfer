@@ -52,6 +52,7 @@ public:
     [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept;
     [[nodiscard]] const models::frontend::PreparedContextCache& context_cache() const noexcept;
     [[nodiscard]] std::optional<PrefixKey> prefix_key(std::uint32_t) const;
+    [[nodiscard]] std::uint32_t common_prefix_frontier(const RequestBasePlan& other) const;
 
 private:
     std::shared_ptr<const detail::RequestPlan> plan_;
@@ -402,6 +403,9 @@ public:
     [[nodiscard]] bool capture_is_shared(SequenceHandle) const;
     // Fork: the next capture is a prefix the engine discovered structurally.
     [[nodiscard]] bool capture_is_discovered_prefix(SequenceHandle) const;
+    [[nodiscard]] std::optional<std::uint32_t> discovered_shared_frontier(SequenceHandle) const;
+    [[nodiscard]] std::vector<std::uint32_t> upcoming_shared_captures(SequenceHandle) const;
+    bool add_shared_capture(SequenceHandle, std::uint32_t frontier);
     // Fork: distribution readouts of the lane's last committed round and of its prompt.
     [[nodiscard]] std::span<const TokenLogprobs> round_token_logprobs(std::uint32_t lane) const;
     [[nodiscard]] std::span<const TokenLogprobs> prompt_token_logprobs(std::uint32_t lane) const;

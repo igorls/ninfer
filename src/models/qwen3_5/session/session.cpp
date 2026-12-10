@@ -30,6 +30,23 @@ std::optional<PrefixKey> RequestBasePlan::prefix_key(std::uint32_t frontier) con
     return impl_->query.key(frontier);
 }
 
+std::uint32_t RequestBasePlan::common_prefix_frontier(const RequestBasePlan& other) const {
+    if (!impl_ || !other.impl_ || !impl_->allow_prefix_reuse || !other.impl_->allow_prefix_reuse)
+        return 0;
+    std::uint32_t limit = std::min(impl_->summary.prompt_tokens, other.impl_->summary.prompt_tokens);
+    if (!impl_->logprobs.prompt_positions.empty())
+        limit = std::min(limit, impl_->logprobs.prompt_positions.front());
+    if (!other.impl_->logprobs.prompt_positions.empty())
+        limit = std::min(limit, other.impl_->logprobs.prompt_positions.front());
+    if (impl_->reasoning_feature_position)
+        limit = std::min(limit, *impl_->reasoning_feature_position);
+    if (other.impl_->reasoning_feature_position)
+        limit = std::min(limit, *other.impl_->reasoning_feature_position);
+    const auto matched = impl_->query.common_prefix_frontier(other.impl_->query, limit);
+    const auto aligned = context::align_media_boundary(impl_->identity_view(), matched);
+    return impl_->accepts_capture(aligned) ? aligned : 0;
+}
+
 ResumeState::ResumeState(std::unique_ptr<detail::ResumeStateImpl> impl) noexcept
     : impl_(std::move(impl)) {}
 
@@ -254,6 +271,64 @@ bool Session::capture_is_shared(SequenceHandle h) const {
     if (request.next_capture >= request.capture_groups.size()) return false;
     const auto& roles = request.capture_groups[request.next_capture].roles;
     return roles.size() == 1 && roles.front() == runtime::CheckpointRole::SharedPrefix;
+}
+
+std::optional<std::uint32_t> Session::discovered_shared_frontier(SequenceHandle h) const {
+    return impl_->requests[impl_->lane(h)].discovered_shared_frontier;
+}
+
+std::vector<std::uint32_t> Session::upcoming_shared_captures(SequenceHandle h) const {
+    const auto lane    = impl_->lane(h);
+    const auto& req    = impl_->requests[lane];
+    std::vector<std::uint32_t> out;
+    if (!req.base || !req.publish_continuation) return out;
+    const auto current = impl_->sequences[lane].continuation.metadata.execution_frontier;
+    for (std::size_t i = req.next_capture; i < req.capture_groups.size(); ++i) {
+        const auto& group = req.capture_groups[i];
+        if (group.frontier < current || (group.frontier == current && !req.capture_pending))
+            continue;
+        if (std::find(group.roles.begin(), group.roles.end(),
+                      runtime::CheckpointRole::SharedPrefix) != group.roles.end()) {
+            out.push_back(group.frontier);
+        }
+    }
+    return out;
+}
+
+bool Session::add_shared_capture(SequenceHandle h, std::uint32_t frontier) {
+    const auto lane = impl_->lane(h);
+    auto& req       = impl_->requests[lane];
+    if (!req.base || !req.base->allow_prefix_reuse || !req.publish_continuation ||
+        !req.base->context_cache.automatic_checkpoints)
+        return false;
+    const auto current = impl_->sequences[lane].continuation.metadata.execution_frontier;
+    if (frontier <= current || frontier > req.base->summary.prompt_tokens ||
+        !req.base->accepts_capture(frontier))
+        return false;
+    if (req.capture_reservation && req.next_capture < req.capture_groups.size() &&
+        frontier < req.capture_groups[req.next_capture].frontier)
+        return false;
+    auto begin = req.capture_groups.begin() + static_cast<std::ptrdiff_t>(req.next_capture);
+    if (std::any_of(req.capture_groups.begin(), begin,
+                    [frontier](const detail::CaptureGroup& g) { return g.frontier == frontier; }))
+        return false;
+    auto it    = std::lower_bound(
+        begin, req.capture_groups.end(), frontier,
+        [](const detail::CaptureGroup& g, std::uint32_t f) { return g.frontier < f; });
+    if (it != req.capture_groups.end() && it->frontier == frontier) {
+        const bool has_shared =
+            std::find(it->roles.begin(), it->roles.end(), runtime::CheckpointRole::SharedPrefix) !=
+            it->roles.end();
+        if (req.capture_reservation && it == begin) return has_shared;
+        it->evidence |= SharedCandidateEvidence::DefaultAutomatic;
+        if (!has_shared) it->roles.push_back(runtime::CheckpointRole::SharedPrefix);
+        return true;
+    }
+    req.capture_groups.insert(it, {.frontier = frontier,
+                                   .roles    = {runtime::CheckpointRole::SharedPrefix},
+                                   .origin   = runtime::CheckpointOrigin::Semantic,
+                                   .evidence = SharedCandidateEvidence::DefaultAutomatic});
+    return true;
 }
 
 bool Session::capture_is_input(SequenceHandle h) const { return impl_->capture_is_input(h); }

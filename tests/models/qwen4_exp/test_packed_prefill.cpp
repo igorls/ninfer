@@ -1,17 +1,23 @@
 #include "artifact/fixture.h"
 #include "models/common/qwen/frontend/test_access.h"
 #include "models/qwen4_exp/definition.h"
+#include "models/qwen4_exp/runtime_types.h"
 #include "models/qwen4_exp/session/planning.h"
 #include "models/qwen4_exp/session/session.h"
 #include "models/qwen4_exp/work.h"
+#include "runtime/engine/context_cache/resource_manager.h"
+#include "runtime/engine/engine_core.h"
+#include "runtime/engine/instance.h"
 #include "runtime/executor/execution_pool.h"
 #if NINFER_ENABLE_DISTRIBUTED
 #    include "models/qwen4_exp/wire.h"
 #endif
 
+#include <chrono>
 #include <deque>
 #include <iostream>
 #include <numeric>
+#include <thread>
 
 namespace {
 using namespace ninfer;
@@ -163,8 +169,9 @@ void work_contract() {
 // Drive the production Session through result, commit and retirement without device weights.
 class Executor final : public rt::Executor<q4::ExecutionTypes> {
 public:
-    explicit Executor(q4::WorkContract contract)
-        : rt::Executor<q4::ExecutionTypes>(batch), contract_(std::move(contract)) {}
+    explicit Executor(q4::WorkContract contract, std::chrono::milliseconds prefill_delay = {})
+        : rt::Executor<q4::ExecutionTypes>(batch), contract_(std::move(contract)),
+          prefill_delay_(prefill_delay) {}
 
     void bind_to_current_thread() override {}
 
@@ -185,6 +192,10 @@ public:
             events_.emplace_back(rt::ResultReady<q4::ExecutionTypes>{ticket, q4::ContextResult{}});
             retire(ticket);
         } else {
+            const auto* fwd = std::get_if<q4::ForwardWork>(&work.operation);
+            if (prefill_delay_.count() > 0 && fwd && fwd->kind == q4::ForwardKind::Prefill) {
+                std::this_thread::sleep_for(prefill_delay_);
+            }
             work_ = std::move(work);
             result_.rows.clear();
             const auto* forward = std::get_if<q4::ForwardWork>(&work_.operation);
@@ -193,7 +204,7 @@ public:
             for (const auto& row : q4::work_rows(work_)) {
                 auto& output     = result_.rows.emplace_back();
                 output.processed = row.ids.size();
-                if (row.sample) {
+                if (row.sample || (forward && forward->sample == q4::SampleKind::NextToken)) {
                     const auto sampled = static_cast<TokenId>(10 + result_.rows.size());
                     output.tokens      = {sampled};
                     if (row.logprobs.enabled) {
@@ -278,6 +289,7 @@ private:
     std::deque<rt::ExecutionEvent<q4::ExecutionTypes>> events_;
     std::uint64_t command_ = 0;
     bool failed_           = false;
+    std::chrono::milliseconds prefill_delay_{};
 };
 
 template <class Event>
@@ -715,18 +727,378 @@ void dflash2_kv_copied_on_fork_and_device_capture(
     run_case(dflash2_region, true);
     run_case(std::nullopt, false);
 }
+
+struct StubOutputSession {
+    [[nodiscard]] rt::OutputDecision preview_model(std::span<const TokenId> tokens,
+                                                   std::uint32_t total_budget_remaining,
+                                                   FinishReason limit_reason) const {
+        const auto accepted =
+            static_cast<std::uint32_t>(std::min<std::size_t>(tokens.size(), total_budget_remaining));
+        const bool done = accepted >= total_budget_remaining;
+        return {.accepted_tokens = accepted,
+                .finish_reason   = done ? limit_reason : FinishReason::None};
+    }
+    [[nodiscard]] std::uint32_t model_token_budget_remaining(std::uint32_t rem) const noexcept {
+        return rem;
+    }
+    [[nodiscard]] std::span<const TokenId> pending_control_tokens() const noexcept { return {}; }
+    [[nodiscard]] rt::OutputDecision preview_control(std::span<const TokenId>,
+                                                     std::uint32_t) const {
+        return {};
+    }
+    void validate_generation_capacity(std::uint32_t) const {}
+    [[nodiscard]] rt::OutputDecision preview_terminal(FinishReason reason) const {
+        return {.finish_reason = reason};
+    }
+    [[nodiscard]] models::frontend::PublishedOutput commit_preview() { return {}; }
+    void discard_preview() {}
+    [[nodiscard]] bool constrained() const noexcept { return false; }
+    void observe_constraint(bool, double) noexcept {}
+    void constraint_uploaded(std::size_t) noexcept {}
+    [[nodiscard]] std::optional<ConstraintObservation> constraint_observation() const { return {}; }
+    void grammar_masks(std::span<const TokenId>, rt::DecisionInput::Row&) {}
+    [[nodiscard]] std::vector<GeneratedToolCall> take_tool_calls() noexcept { return {}; }
+    [[nodiscard]] std::optional<models::frontend::ToolOutputError> output_error() const {
+        return {};
+    }
+    [[nodiscard]] ToolCallParseDiagnostics tool_call_parse_diagnostics() const noexcept {
+        return {};
+    }
+    [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept { return 0; }
+    [[nodiscard]] ThinkingBudgetStats thinking_stats() const noexcept { return {}; }
+    [[nodiscard]] std::optional<std::string> matched_stop_string() const { return {}; }
+};
+
+struct StubFrontend {
+    [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view) const { return {1}; }
+    [[nodiscard]] models::qwen::PreparedPrompt prepare_tokens(std::vector<TokenId> ids,
+                                                              bool = true) const {
+        models::qwen::PreparedPromptData data;
+        data.token_ids = std::move(ids);
+        data.token_types.assign(data.token_ids.size(), 0);
+        data.positions.resize(3 * data.token_ids.size());
+        return models::qwen::FrontendTestAccess::from_data(std::move(data));
+    }
+    [[nodiscard]] StubOutputSession
+    make_output_session(const models::qwen::PreparedPrompt&, const StopPolicy&,
+                        const OutputOptions&, const ThinkingControlOptions&,
+                        const std::optional<OutputConstraint>&, const ToolChoice&) const {
+        return {};
+    }
+};
+
+struct StubContract : q4::RuntimeTypes {
+    using Frontend      = StubFrontend;
+    using OutputSession = StubOutputSession;
+};
+
+struct StubInstance {
+    using ModelContract = StubContract;
+    std::shared_ptr<const q4::ModelDefinition> definition;
+    StubFrontend frontend;
+    std::unique_ptr<rt::Executor<q4::ExecutionTypes>> executor;
+    std::unique_ptr<q4::Session> session;
+
+    ~StubInstance() {
+        try {
+            if (executor) {
+                executor->bind_to_current_thread();
+                executor->drain();
+            }
+        } catch (...) {}
+        session.reset();
+        executor.reset();
+    }
+};
+
+struct CoreFixture {
+    using Instance = StubInstance;
+    using Core     = rt::EngineCore<Instance>;
+
+    std::unique_ptr<Instance> instance;
+    std::unique_ptr<Core> core;
+
+    CoreFixture(const std::shared_ptr<const q4::ModelDefinition>& definition,
+                std::uint32_t max_ctx, std::uint32_t prefill_chunk, std::size_t device_bytes,
+                std::size_t host_bytes, std::chrono::milliseconds prefill_delay = {}) {
+        q4::WorkContract spec{
+            {.max_context     = max_ctx,
+             .max_concurrency = batch,
+             .prefill_chunk   = prefill_chunk,
+             .draft_tokens    = 0,
+             .kv_storage      = KvCacheStorage::BFloat16,
+             .purpose         = EnginePurpose::Generation,
+             .context_cache   = true},
+            257,
+            257,
+            false,
+            false,
+            max_ctx,
+            std::make_shared<const models::BatchExecutionPlan>(
+                models::make_batch_execution_spec(batch, 1, false))};
+        q4::SessionPlan plan{spec.shape, spec.batches};
+        plan.checkpoint_interval = 8192;
+        plan.context             = {.ranks                 = {{0, device_bytes, host_bytes}},
+                                    .state                 = {256, {{0, {{0, 65536, 256}}}}},
+                                    .pools                 = {{.pool_id       = 0,
+                                                               .logical_pages = 8192,
+                                                               .histories     = 256,
+                                                               .page_capacity = max_ctx / 16,
+                                                               .table_rows    = batch,
+                                                               .parts         = {{0, {512, 64}}}}},
+                                    .metadata_budget_bytes = 128ULL << 20};
+        auto exec = std::make_unique<Executor>(spec, prefill_delay);
+        auto prep = q4::prepare_session(definition, std::move(plan));
+        instance  = std::make_unique<Instance>();
+        instance->definition = definition;
+        instance->executor   = std::move(exec);
+        instance->session    = std::make_unique<q4::Session>(std::move(prep), *instance->executor);
+        EngineOptions opts;
+        opts.max_context          = max_ctx;
+        opts.max_concurrency      = batch;
+        opts.max_pending_requests = 32;
+        opts.pending_timeout_ms   = 30000;
+        opts.context_cache.enabled = true;
+        core = std::make_unique<Core>(*instance, opts, rt::generic_context_machine_cost_model());
+    }
+
+    ~CoreFixture() {
+        core.reset();
+        instance.reset();
+    }
+
+    using Opportunity = decltype(models::frontend::PreparedContextCache::opportunities)::value_type;
+
+    static models::qwen::PreparedPrompt
+    make_prompt(const std::vector<TokenId>& ids, std::vector<Opportunity> opps = {},
+                bool automatic_checkpoints = true) {
+        models::qwen::PreparedPromptData data;
+        data.token_ids = ids;
+        data.token_types.assign(ids.size(), 0);
+        data.positions.resize(3 * ids.size());
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            std::iota(data.positions.begin() + static_cast<std::ptrdiff_t>(axis * ids.size()),
+                      data.positions.begin() + static_cast<std::ptrdiff_t>((axis + 1) * ids.size()),
+                      0);
+        data.context_cache.automatic_checkpoints = automatic_checkpoints;
+        data.context_cache.opportunities         = std::move(opps);
+        return models::qwen::FrontendTestAccess::from_data(std::move(data));
+    }
+
+    Core::Submission submit_tokens(const std::vector<TokenId>& ids,
+                                   std::vector<Opportunity> opps = {},
+                                   bool automatic_checkpoints    = true,
+                                   std::uint32_t max_tokens      = 2) {
+        auto prompt  = make_prompt(ids, std::move(opps), automatic_checkpoints);
+        auto summary = prompt.summary();
+        rt::ResolvedRequestOptions opts;
+        opts.execution.requested_output_tokens  = max_tokens;
+        opts.execution.allow_prefix_reuse       = true;
+        opts.execution.allow_prefix_publication = true;
+        return core->submit(std::move(prompt), summary, 0.0, std::move(opts),
+                            OutputConsumerMode::Aggregate, {});
+    }
+
+    GenerationResult run_tokens(const std::vector<TokenId>& ids,
+                                std::vector<Opportunity> opps = {},
+                                bool automatic_checkpoints    = true,
+                                std::uint32_t max_tokens      = 2) {
+        auto sub = submit_tokens(ids, std::move(opps), automatic_checkpoints, max_tokens);
+        return sub.wait(nullptr, {});
+    }
+};
+
+std::vector<TokenId> make_seq(std::uint32_t len, std::uint32_t seed) {
+    std::vector<TokenId> out(len);
+    for (std::uint32_t i = 0; i < len; ++i)
+        out[i] = static_cast<TokenId>(1 + ((i * 13 + seed * 37) % 240));
+    return out;
+}
+
+void intra_message_shared_prefix_discovery(const std::shared_ptr<const q4::ModelDefinition>& def) {
+    CoreFixture fx(def, 1024, 128, 32ULL * 65536, 32ULL * 65536);
+    const auto sys    = make_seq(16, 1);
+    const auto shared = make_seq(256, 2);
+    const auto build  = [&](std::uint32_t q_seed) {
+        auto ids = sys;
+        ids.insert(ids.end(), shared.begin(), shared.end());
+        auto q = make_seq(32, q_seed);
+        ids.insert(ids.end(), q.begin(), q.end());
+        return ids;
+    };
+    const std::vector<CoreFixture::Opportunity> sys_only{
+        {.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+         .evidence = SharedCandidateEvidence::EngineStructural,
+         .frontier = 16}};
+
+    // k=1 warms [sys(16) + shared(256) + Q1(32)].
+    const auto r1 = fx.run_tokens(build(10), sys_only);
+    require(r1.stats.reused_prompt_tokens == 0, "issue78: k=1 should miss cold");
+
+    // k=2 with automatic_checkpoints=false must NOT inject the mid-user divergence frontier.
+    const auto r2_explicit = fx.run_tokens(build(20), sys_only, /*automatic_checkpoints=*/false);
+    require(r2_explicit.stats.reused_prompt_tokens == 16,
+            "issue78: explicit-mode k=2 should reuse only sys(16)");
+    const auto r3_explicit = fx.run_tokens(build(30), sys_only, /*automatic_checkpoints=*/false);
+    require(r3_explicit.stats.reused_prompt_tokens == 16,
+            "issue78: explicit-mode k=2 unexpectedly published divergence frontier");
+
+    // k=2 with automatic_checkpoints=true discovers divergence frontier 272 and captures it.
+    const auto r2 = fx.run_tokens(build(40), sys_only, /*automatic_checkpoints=*/true);
+    require(r2.stats.reused_prompt_tokens == 16, "issue78: k=2 should bind from sys(16)");
+
+    // k=3 now hits the auto-discovered intra-message shared prefix at 272!
+    const auto r3 = fx.run_tokens(build(50), sys_only, /*automatic_checkpoints=*/true);
+    require(r3.stats.reused_prompt_tokens == 272,
+            "issue78: k=3 did not reuse the auto-discovered intra-message shared prefix (272)");
+}
+
+void one_hit_structural_admission_preserves_turn_chain(
+    const std::shared_ptr<const q4::ModelDefinition>& def) {
+    // Saturated pool: enough for ~10 checkpoints across Device+Host so fillers fill the cache.
+    CoreFixture fx(def, 1024, 128, 8ULL * 65536, 8ULL * 65536);
+    for (std::uint32_t i = 0; i < 16; ++i) {
+        (void)fx.run_tokens(make_seq(112, 100 + i));
+    }
+
+    const auto sys = make_seq(320, 77);
+    auto turn1     = sys;
+    auto u1        = make_seq(16, 78);
+    turn1.insert(turn1.end(), u1.begin(), u1.end());
+    const std::vector<CoreFixture::Opportunity> turn1_opps{
+        {.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+         .evidence = SharedCandidateEvidence::EngineStructural,
+         .frontier = 320},
+        {.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+         .evidence = SharedCandidateEvidence::DefaultAutomatic,
+         .frontier = 334}};
+
+    // Turn 1 captures BOTH sys(320) AND turn1 closure(334/336) despite full cache.
+    const auto r1 = fx.run_tokens(turn1, turn1_opps);
+    require(r1.stats.reused_prompt_tokens == 0, "issue79a: turn 1 should start cold");
+
+    // Turn 2 extends Turn 1: must resume from Turn 1's closure (>= 334), not collapse to 320!
+    auto turn2 = turn1;
+    turn2.insert(turn2.end(), r1.generated_token_ids.begin(), r1.generated_token_ids.end());
+    auto u2 = make_seq(16, 79);
+    turn2.insert(turn2.end(), u2.begin(), u2.end());
+    const auto r2 = fx.run_tokens(turn2, turn1_opps);
+    require(r2.stats.reused_prompt_tokens >= 334,
+            "issue79a: turn 2 collapsed to system prefix instead of resuming from turn 1 closure");
+
+    // Independent client with SAME system prompt and DIFFERENT user message hits 320 on its
+    // very first request (1-hit structural prefix admission, no 2nd cold miss).
+    auto client_b = sys;
+    auto ub       = make_seq(20, 80);
+    client_b.insert(client_b.end(), ub.begin(), ub.end());
+    const auto rb = fx.run_tokens(client_b,
+                                  {{.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+                                    .evidence = SharedCandidateEvidence::EngineStructural,
+                                    .frontier = 320}});
+    require(rb.stats.reused_prompt_tokens == 320,
+            "issue79a: independent client did not hit leading structural prefix after 1st request");
+}
+
+void single_flight_prefix_warming(const std::shared_ptr<const q4::ModelDefinition>& def) {
+    // Case A: 4 concurrent cold requests sharing structural system(256) + 1 unrelated request.
+    {
+        CoreFixture fx(def, 1024, 64, 32ULL * 65536, 32ULL * 65536, std::chrono::milliseconds(15));
+        const auto sys = make_seq(256, 300);
+        const std::vector<CoreFixture::Opportunity> sys_opp{
+            {.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+             .evidence = SharedCandidateEvidence::EngineStructural,
+             .frontier = 256}};
+        std::vector<CoreFixture::Core::Submission> subs;
+        for (std::uint32_t k = 0; k < 4; ++k) {
+            auto ids = sys;
+            auto q   = make_seq(24, 310 + k);
+            ids.insert(ids.end(), q.begin(), q.end());
+            subs.push_back(fx.submit_tokens(ids, sys_opp));
+        }
+        auto unrelated_sub = fx.submit_tokens(make_seq(160, 400));
+
+        std::uint32_t cold_count = 0, hit_count = 0;
+        for (auto& sub : subs) {
+            const auto res = sub.wait(nullptr, {});
+            if (res.stats.reused_prompt_tokens == 0) ++cold_count;
+            else if (res.stats.reused_prompt_tokens == 256) ++hit_count;
+        }
+        const auto unrelated = unrelated_sub.wait(nullptr, {});
+        require(unrelated.stats.reused_prompt_tokens == 0, "issue79b: unrelated request failed");
+        require(cold_count == 1 && hit_count == 3,
+                "issue79b: concurrent system-prefix batch did not single-flight (expected 1 cold + 3 hits)");
+    }
+
+    // Case B: 4 concurrent cold requests sharing an unmarked intra-user prefix(256).
+    {
+        CoreFixture fx(def, 1024, 64, 32ULL * 65536, 32ULL * 65536, std::chrono::milliseconds(15));
+        const auto shared = make_seq(256, 500);
+        std::vector<CoreFixture::Core::Submission> subs;
+        for (std::uint32_t k = 0; k < 4; ++k) {
+            auto ids = shared;
+            auto q   = make_seq(24, 510 + k);
+            ids.insert(ids.end(), q.begin(), q.end());
+            subs.push_back(fx.submit_tokens(ids));
+        }
+        std::uint32_t cold_count = 0, hit_count = 0;
+        for (auto& sub : subs) {
+            const auto res = sub.wait(nullptr, {});
+            if (res.stats.reused_prompt_tokens == 0) ++cold_count;
+            else if (res.stats.reused_prompt_tokens == 256) ++hit_count;
+        }
+        require(cold_count == 1 && hit_count == 3,
+                "issue79b+78: concurrent unmarked shared-prefix batch did not warm on wave 1");
+    }
+
+    // Case C: Leader cancelled mid-prefill wakes follower cleanly with no deadlock.
+    {
+        CoreFixture fx(def, 1024, 64, 32ULL * 65536, 32ULL * 65536, std::chrono::milliseconds(25));
+        const auto sys = make_seq(256, 600);
+        const std::vector<CoreFixture::Opportunity> sys_opp{
+            {.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+             .evidence = SharedCandidateEvidence::EngineStructural,
+             .frontier = 256}};
+        auto ids1 = sys;
+        auto q1   = make_seq(24, 610);
+        ids1.insert(ids1.end(), q1.begin(), q1.end());
+        auto ids2 = sys;
+        auto q2   = make_seq(24, 620);
+        ids2.insert(ids2.end(), q2.begin(), q2.end());
+
+        auto leader   = fx.submit_tokens(ids1, sys_opp);
+        auto follower = fx.submit_tokens(ids2, sys_opp);
+        std::atomic<bool> cancel_flag{false};
+        CancellationView cancel([&] { return cancel_flag.load(std::memory_order_acquire); });
+        std::thread canceller([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            cancel_flag.store(true, std::memory_order_release);
+        });
+        try {
+            (void)leader.wait(nullptr, cancel);
+        } catch (const RequestError&) {
+            // Expected cancellation.
+        }
+        canceller.join();
+        const auto follower_res = follower.wait(nullptr, {});
+        require(!follower_res.generated_token_ids.empty(),
+                "issue79b: follower did not complete after leader cancellation");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         require(argc == 2, "expected a synthetic definition path");
-        work_contract();
         const artifact::Reader reader(argv[1]);
         const auto definition = q4::read_definition(reader);
+        work_contract();
         mixed_session(definition);
         discovered_prefix_gate_follows_inserted_points(definition);
         hidden_capture_accumulates_windows(definition);
         dflash2_kv_copied_on_fork_and_device_capture(definition);
+        intra_message_shared_prefix_discovery(definition);
+        one_hit_structural_admission_preserves_turn_chain(definition);
+        single_flight_prefix_warming(definition);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
