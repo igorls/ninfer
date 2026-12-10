@@ -203,6 +203,13 @@ Engine 在跨过语义 frontier 前调用 Native 准备目的 state 与检查点
 新增恢复收益与被替换内容的准入检查，不抢占 active 请求。没有合适空间就跳过保存，继续必要执行。
 已有兼容输入点直接携带；完整恢复许可生效期间跳过可选捕获，必要数学分界仍执行。
 
+启动 prefill 前准备语义捕获采用 `EssentialOnly` 回收策略：仅 mid-prompt 的必要前沿（显式/请求
+marker、结构发现、边内分叉发现或已有 follower 等待的共享前沿）允许触发同步回收；prompt 末端捕获与
+piggyback lane 仅使用立即可用空间，不足则推迟到 prefill 提交后（首 token 之后）重试。对于未缓存后缀
+短于 100 token 的普通 mid-suffix 边界，若不具备上述必要语义，不再为捕获切分 prefill。仅含 mid-prompt
+共享 marker 的单 token packed 候选 logprob 打分分支不再额外落盘末端 `InputReplay`/`Continuation`
+叶节点。
+
 ### 5.2 历史、Move 与 Fork
 
 ```mermaid
@@ -352,9 +359,11 @@ Device→Host 降级在排序前固定所需 Host 受害者，完整动作的净
 删除完整恢复内容时才是零损失，不能仅因 Device 来源得到保全就优先。提交前复核同一受害集合，
 变化后重新报价。
 
-只缺几页时，降级选取满足缺口的有限页组，State 和另一 typed pool 不因同属一条历史而全部搬走。
-有完整 Host 副本时直接释放 Device 副本；否则报价并申请 Host 目的。启动动作前重新验证内容和
-引用，完成后重新查询真实缺口。
+只缺几页时，降级按缺口类别分别规划有限页组，State、Main KV 与 MTP 等 typed pool 不因同属一条历史而
+混入同一降级动作；仅当目标类别不足时，才允许从兼容的冷供体按类转换补齐。必要执行触发单步 Device→Host
+降级且 Host 目标具备空闲余量（不引入额外 Host 驱逐）时，可在同一次事务内把同源冷页组扩展到有界 headroom
+上限（最多 32 页），以摊薄满缓存下的重复规划与传输开销；可选捕获仍只按实际缺口降级。有完整 Host 副本时
+直接释放 Device 副本；否则报价并申请 Host 目的。启动动作前重新验证内容和引用，完成后重新查询真实缺口。
 
 迁移可以选择满足本次需求的有限记录。动作按真实身份去重；Host 目标同样进行完整预检，
 不会因为 Device 侧可释放而忽略 Host 空间。物理碎片需要维护时关闭新地址借用，待消费者退休
@@ -405,6 +414,11 @@ Host 先释放安全的重复副本，再对有限物理动作作完整预检：
 恢复优先、原票号优先逐行申请 resident 单元许可，保留可运行子集，再用余量尝试 fresh admission。
 执行已许可的紧凑 Control/Decode 集合和一个 Prefill/Replay chunk；Control 提交的行下一周期
 重新取得 Decode 许可。Graph 使用实际成员数与执行 profile。
+
+存在活跃 resident 请求时，单周期至多执行一次需要回收空间的 fresh admission，并为 fresh admission 的
+同步回收循环设置每周期墙钟预算（有活跃 resident 时默认 12 ms，空闲时默认 50 ms）；预算用尽即保留进度
+交回调度周期先推进驻留 decode，下一周期继续回收而不空转，并在压力、暂停、活跃捕获、恢复、取消或
+quiescence 时及时清理过期的新准入决策状态。
 
 Fresh 队列保留 FIFO 票号，每个受阻请求最多被 C 个更年轻请求成功越过。每次扫描检查队首及最多
 C 个后续候选，失败检查不消耗额度，未完成扫描按票号继续。没有空 lane 时仍可保留选中的恢复来源。
