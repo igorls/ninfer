@@ -21,6 +21,16 @@ __device__ __forceinline__ int value_index(int row, int col) {
     return row * Width + (col ^ ((row & 3) * 8));
 }
 
+template <int Width>
+__device__ __forceinline__ int snapshot_index(int row, int col) {
+    if constexpr (Width == 8) return row * Width + col;
+    if constexpr (Width == 16) {
+        const int r = (row & ~1) | ((row & 1) ^ ((row >> 2) & 1));
+        return r * Width + (col ^ (((row >> 1) & 1) * 8));
+    }
+    return row * Width + (col ^ (((row >> 1) & 3) * 8));
+}
+
 __device__ __forceinline__ void load_vector_tf32_a(const __nv_bfloat16* p, int r0, int k, int lane,
                                                    unsigned (&a)[4]) {
     unsigned low, high;
@@ -49,23 +59,16 @@ __device__ __forceinline__ void load_transposed_bf16_a(const __nv_bfloat16* p, i
                                            key + ((lane >> 3) & 1) * 8)));
 }
 
-// Overlay layout keeps DV<=16 under 48 KiB (2 CTAs/SM on sm_120a) by sharing one 16 KiB matrix
-// slot sequentially for solve and mqk; DV>=32 holds both side-by-side so mqk streams during Step 2.
-template <bool Dual>
+// Packed 10 KiB lower-triangular solve and mqk (20 KiB total) fit side-by-side inside the
+// Step 1 overlay for every DV (including DV=8/16 under 48 KiB -> 2 CTAs/SM), hiding mqk
+// loads behind Step 2 across all tiles.
 struct ControlOverlay {
-    alignas(256) float matrix[kChunkSize * kChunkSize];
-};
-
-template <>
-struct ControlOverlay<true> {
-    alignas(256) float solve[kChunkSize * kChunkSize];
-    alignas(256) float mqk[kChunkSize * kChunkSize];
+    alignas(256) float solve[kTriElements];
+    alignas(256) float mqk[kTriElements];
 };
 
 template <int DV>
 struct RecurrenceShared {
-    static constexpr bool kDualControl = DV >= 32;
-
     alignas(256) __nv_bfloat16 k[kChunkSize * kStateDim];
     alignas(256) float delta[kChunkSize * DV];
 
@@ -76,7 +79,7 @@ struct RecurrenceShared {
             alignas(256) __nv_bfloat16 value[kChunkSize * DV];
         } step1;
 
-        ControlOverlay<kDualControl> ctrl;
+        ControlOverlay ctrl;
     } overlay;
 
     alignas(16) float prefix[kChunkSize];
@@ -95,25 +98,18 @@ struct SegmentPackets {
 
 template <int DV, bool Packed>
 __device__ __forceinline__ void
-load_step1(RecurrenceShared<DV>& sm, const RecurrenceOperands& args, const QkChunk* qk_workspace,
-           const ControlChunk* control_workspace, int head, int value_start, int chunk, int tid,
-           SegmentPackets packets) {
-    const int qh             = head / (args.value_heads / args.qk_heads);
-    const int chunks         = chunk_count(args.tokens);
-    const QkChunk* qk_src    = Packed ? packets.qk + chunk
-                                      : qk_workspace + static_cast<std::int64_t>(qh) * chunks + chunk;
-    const ControlChunk* ctrl = Packed ? packets.control + chunk
-                                      : control_workspace + static_cast<std::int64_t>(head) * chunks +
-                                            chunk;
-    const auto* q_src = reinterpret_cast<const uint4*>(qk_src->q);
-    auto* q_dst       = reinterpret_cast<uint4*>(sm.overlay.step1.q);
-    const auto* k_src = reinterpret_cast<const uint4*>(qk_src->k);
-    auto* k_dst       = reinterpret_cast<uint4*>(sm.k);
-    constexpr int kVecs = kChunkSize * kStateDim / 8;
+load_step1_qv(RecurrenceShared<DV>& sm, const RecurrenceOperands& args, const QkChunk* qk_workspace,
+              int head, int value_start, int chunk, int tid, SegmentPackets packets) {
+    const int qh          = head / (args.value_heads / args.qk_heads);
+    const int chunks      = chunk_count(args.tokens);
+    const QkChunk* qk_src = Packed ? packets.qk + chunk
+                                   : qk_workspace + static_cast<std::int64_t>(qh) * chunks + chunk;
+    const auto* q_src     = reinterpret_cast<const uint4*>(qk_src->q);
+    auto* q_dst           = reinterpret_cast<uint4*>(sm.overlay.step1.q);
+    constexpr int kVecs   = kChunkSize * kStateDim / 8;
 #pragma unroll
     for (int i = tid; i < kVecs; i += kThreads<DV>) {
         common::cp_async<16, Cache::cg>(q_dst + i, q_src + i);
-        common::cp_async<16, Cache::cg>(k_dst + i, k_src + i);
     }
     constexpr int vVecs = kChunkSize * DV / 8;
 #pragma unroll
@@ -128,6 +124,28 @@ load_step1(RecurrenceShared<DV>& sm, const RecurrenceOperands& args, const QkChu
         common::cp_async_zfill<16, Cache::cg>(sm.overlay.step1.value + row * DV + col, args.v + off,
                                               token < args.tokens ? 16 : 0);
     }
+    common::cp_commit();
+}
+
+template <int DV, bool Packed>
+__device__ __forceinline__ void
+load_step1_k_ctrl(RecurrenceShared<DV>& sm, const RecurrenceOperands& args,
+                  const QkChunk* qk_workspace, const ControlChunk* control_workspace, int head,
+                  int chunk, int tid, SegmentPackets packets) {
+    const int qh             = head / (args.value_heads / args.qk_heads);
+    const int chunks         = chunk_count(args.tokens);
+    const QkChunk* qk_src    = Packed ? packets.qk + chunk
+                                      : qk_workspace + static_cast<std::int64_t>(qh) * chunks + chunk;
+    const ControlChunk* ctrl = Packed ? packets.control + chunk
+                                      : control_workspace + static_cast<std::int64_t>(head) * chunks +
+                                            chunk;
+    const auto* k_src = reinterpret_cast<const uint4*>(qk_src->k);
+    auto* k_dst       = reinterpret_cast<uint4*>(sm.k);
+    constexpr int kVecs = kChunkSize * kStateDim / 8;
+#pragma unroll
+    for (int i = tid; i < kVecs; i += kThreads<DV>) {
+        common::cp_async<16, Cache::cg>(k_dst + i, k_src + i);
+    }
     if (tid < kChunkSize / 4) {
         common::cp_async<16, Cache::cg>(reinterpret_cast<uint4*>(sm.prefix) + tid,
                                         reinterpret_cast<const uint4*>(ctrl->prefix) + tid);
@@ -139,9 +157,9 @@ load_step1(RecurrenceShared<DV>& sm, const RecurrenceOperands& args, const QkChu
 
 template <int DV>
 __device__ __forceinline__ void load_matrix_async(float* dst, const float* src, int tid) {
-    auto* d       = reinterpret_cast<uint4*>(dst);
-    const auto* s = reinterpret_cast<const uint4*>(src);
-    constexpr int vecs = kChunkSize * kChunkSize / 4;
+    auto* d            = reinterpret_cast<uint4*>(dst);
+    const auto* s      = reinterpret_cast<const uint4*>(src);
+    constexpr int vecs = kTriElements / 4;
 #pragma unroll
     for (int i = tid; i < vecs; i += kThreads<DV>) common::cp_async<16, Cache::cg>(d + i, s + i);
     common::cp_commit();
@@ -174,8 +192,8 @@ __device__ __forceinline__ void matrix_delta(float (&acc)[4], const float* matri
         common::ldmatrix_x4(
             af[0], af[1], af[2], af[3],
             common::smem_addr(
-                matrix + square_index(r0 + (lane & 7) + ((lane >> 3) & 1) * 8,
-                                      k + (lane >> 4) * 4)));
+                matrix + tri_index(r0 + (lane & 7) + ((lane >> 3) & 1) * 8,
+                                   k + (lane >> 4) * 4)));
         common::mma_tf32_bits(acc[0], acc[1], acc[2], acc[3], af[0], af[1], af[2], af[3],
                               __float_as_uint(delta[value_index<DV>(k + t, n * 8 + g)]),
                               __float_as_uint(delta[value_index<DV>(k + t + 4, n * 8 + g)]));
@@ -269,6 +287,13 @@ __global__ __launch_bounds__(kThreads<DV>, (DV <= 16 ? 2 : 1)) void chunk_recurr
         const auto* state_in = static_cast<const StateT*>(args.state_in);
         auto* state_out      = static_cast<StateT*>(args.state_out);
 
+        // Pre-issue chunk 0 async loads so Q/K/V/prefix/suffix overlap initial state_in loads.
+        if (chunks > 0) {
+            load_step1_qv<DV, Packed>(sm, args, qk_workspace, head, value_start, 0, tid, packets);
+            load_step1_k_ctrl<DV, Packed>(sm, args, qk_workspace, control_workspace, head, 0, tid,
+                                          packets);
+        }
+
         // MMA accumulators describe S^T[key,value]. External state remains [value,key].
         float state[MPW][4];
 #pragma unroll
@@ -287,15 +312,13 @@ __global__ __launch_bounds__(kThreads<DV>, (DV <= 16 ? 2 : 1)) void chunk_recurr
 
         for (int chunk = 0; chunk < chunks; ++chunk) {
             // Overlap Q/K/V/prefix/suffix async loads with writing state -> snapshot.
-            load_step1<DV, Packed>(sm, args, qk_workspace, control_workspace, head, value_start,
-                                   chunk, tid, packets);
 #pragma unroll
             for (int mi = 0; mi < MPW; ++mi) {
                 const int key = (m_start + mi * MW) * 16 + g;
                 const int col = n_start * 8 + t * 2;
-                common::store_vec(sm.overlay.step1.snapshot + value_index<DV>(key, col),
+                common::store_vec(sm.overlay.step1.snapshot + snapshot_index<DV>(key, col),
                                   make_float2(state[mi][0], state[mi][1]));
-                common::store_vec(sm.overlay.step1.snapshot + value_index<DV>(key + 8, col),
+                common::store_vec(sm.overlay.step1.snapshot + snapshot_index<DV>(key + 8, col),
                                   make_float2(state[mi][2], state[mi][3]));
             }
             common::cp_wait<0>();
@@ -314,13 +337,13 @@ __global__ __launch_bounds__(kThreads<DV>, (DV <= 16 ? 2 : 1)) void chunk_recurr
                 for (int ni = 0; ni < O_NPW; ++ni) {
                     const int n = n_base + ni * n_stride;
                     const float b0 =
-                        sm.overlay.step1.snapshot[value_index<DV>(k + 2 * t, n * 8 + g)];
+                        sm.overlay.step1.snapshot[snapshot_index<DV>(k + 2 * t, n * 8 + g)];
                     const float b1 =
-                        sm.overlay.step1.snapshot[value_index<DV>(k + 2 * t + 1, n * 8 + g)];
+                        sm.overlay.step1.snapshot[snapshot_index<DV>(k + 2 * t + 1, n * 8 + g)];
                     const float b2 =
-                        sm.overlay.step1.snapshot[value_index<DV>(k + 2 * t + 8, n * 8 + g)];
+                        sm.overlay.step1.snapshot[snapshot_index<DV>(k + 2 * t + 8, n * 8 + g)];
                     const float b3 =
-                        sm.overlay.step1.snapshot[value_index<DV>(k + 2 * t + 9, n * 8 + g)];
+                        sm.overlay.step1.snapshot[snapshot_index<DV>(k + 2 * t + 9, n * 8 + g)];
                     common::mma_tf32_bits(prediction[ni][0], prediction[ni][1], prediction[ni][2],
                                           prediction[ni][3], ka0[0], ka0[1], ka0[2], ka0[3],
                                           __float_as_uint(b0), __float_as_uint(b1));
@@ -339,37 +362,24 @@ __global__ __launch_bounds__(kThreads<DV>, (DV <= 16 ? 2 : 1)) void chunk_recurr
             }
             __syncthreads();
 
-            // Step 2: load solve into overlay (disjoint from live k/delta/prefix/suffix),
-            // compute Delta = solve * R in registers, then write Delta back into sm.delta.
+            // Step 2: pipeline packed 10 KiB solve + mqk side-by-side into overlay for every DV,
+            // hiding mqk global latency behind Step 2 (Delta = solve * R).
             const ControlChunk* ctrl =
                 Packed ? packets.control + chunk
                        : control_workspace + static_cast<std::int64_t>(head) * chunks + chunk;
-            const float* solve_ptr = nullptr;
-            const float* mqk_ptr   = nullptr;
-            if constexpr (RecurrenceShared<DV>::kDualControl) {
-                load_matrix_async<DV>(sm.overlay.ctrl.solve, ctrl->solve, tid);
-                load_matrix_async<DV>(sm.overlay.ctrl.mqk, ctrl->mqk, tid);
-                common::cp_wait<1>();
-                solve_ptr = sm.overlay.ctrl.solve;
-                mqk_ptr   = sm.overlay.ctrl.mqk;
-            } else {
-                load_matrix_async<DV>(sm.overlay.ctrl.matrix, ctrl->solve, tid);
-                common::cp_wait<0>();
-                solve_ptr = sm.overlay.ctrl.matrix;
-                mqk_ptr   = sm.overlay.ctrl.matrix;
-            }
+            load_matrix_async<DV>(sm.overlay.ctrl.solve, ctrl->solve, tid);
+            load_matrix_async<DV>(sm.overlay.ctrl.mqk, ctrl->mqk, tid);
+            common::cp_wait<1>();
             __syncthreads();
 
             float d_out[O_NPW][4]{};
 #pragma unroll
             for (int ni = 0; ni < O_NPW; ++ni) {
-                matrix_delta<DV>(d_out[ni], solve_ptr, sm.delta, r0, n_base + ni * n_stride, lane);
+                matrix_delta<DV>(d_out[ni], sm.overlay.ctrl.solve, sm.delta, r0,
+                                 n_base + ni * n_stride, lane);
             }
             __syncthreads();
 
-            if constexpr (!RecurrenceShared<DV>::kDualControl) {
-                load_matrix_async<DV>(sm.overlay.ctrl.matrix, ctrl->mqk, tid);
-            }
 #pragma unroll
             for (int ni = 0; ni < O_NPW; ++ni) {
                 const int col = (n_base + ni * n_stride) * 8 + t * 2;
@@ -389,12 +399,18 @@ __global__ __launch_bounds__(kThreads<DV>, (DV <= 16 ? 2 : 1)) void chunk_recurr
                 history[ni][1] *= sm.prefix[r0 + g];
                 history[ni][2] *= sm.prefix[r0 + g + 8];
                 history[ni][3] *= sm.prefix[r0 + g + 8];
-                matrix_delta<DV>(history[ni], mqk_ptr, sm.delta, r0, n, lane);
+                matrix_delta<DV>(history[ni], sm.overlay.ctrl.mqk, sm.delta, r0, n, lane);
                 store_output(args, history[ni], chunk, head, value_start, r0, n, lane);
             }
 
             // Step 4: S^T = gamma * S^T + K^T * diag(suffix) * Delta (master state stays FP32).
+            // Overlap next chunk's Q and V async loads into overlay.step1 behind Step 4 MMAs.
             const float decay = sm.prefix[kChunkSize - 1];
+            if (chunk + 1 < chunks) {
+                __syncthreads();
+                load_step1_qv<DV, Packed>(sm, args, qk_workspace, head, value_start, chunk + 1, tid,
+                                          packets);
+            }
 #pragma unroll
             for (int mi = 0; mi < MPW; ++mi) {
                 state[mi][0] *= decay;
@@ -424,6 +440,10 @@ __global__ __launch_bounds__(kThreads<DV>, (DV <= 16 ? 2 : 1)) void chunk_recurr
                 }
             }
             __syncthreads();
+            if (chunk + 1 < chunks) {
+                load_step1_k_ctrl<DV, Packed>(sm, args, qk_workspace, control_workspace, head,
+                                              chunk + 1, tid, packets);
+            }
         }
 
 #pragma unroll

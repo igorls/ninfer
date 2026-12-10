@@ -4,14 +4,13 @@
 #include "ops/linear/kernels/fp8/fp8_template_launch.cuh"
 #include "ops/common/host/operands.h"
 #include "small.cuh"
+#include "up_tma.cuh"
 
 #include <stdexcept>
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
-inline constexpr int kRtx5090SmCount    = 170;
-inline constexpr int kRtxPro6000SmCount = 188;
-inline constexpr int kMaxSingleWave     = kRtxPro6000SmCount;
-inline constexpr int kMaxDoubleWave     = 2 * kRtxPro6000SmCount;
+inline constexpr int kMaxSingleWave     = kRtxPro6000Sm;
+inline constexpr int kMaxDoubleWave     = 2 * kRtxPro6000Sm;
 
 template <int WaveCtas>
 using DownThin = Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<32, 32, 128, 1, 2, 3, 2>, WaveCtas, 16, 1>;
@@ -20,25 +19,12 @@ using DownMedium =
     Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<64, 64, 128, 2, 2, 3, 1>, WaveCtas, 8, 2>;
 template <int WaveCtas>
 using DownWide =
-    Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>, WaveCtas, 8, 2>;
+    Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 3, 1>, WaveCtas, 8, 2>;
 
 using UpThin = Fp8A8MmaSchedule<64, 32, 128, 2, 2, 2, 4, Cache::cg, Cache::cg,
                                 Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
-template <int Rank>
-using UpMedium =
-    Fp8ScheduleInstance<Fp8A8MmaSchedule<64, 64, 64, 2, 2, 2, 4, Cache::cg, Cache::cg,
-                                         Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>,
-                        Rank>;
-template <int Rank>
-using UpWide =
-    Fp8ScheduleInstance<Fp8A8MmaSchedule<128, 64, 64, 2, 2, 2, 3, Cache::cg, Cache::cg,
-                                         Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>,
-                        Rank>;
-template <int Rank>
-using UpWideRows =
-    Fp8ScheduleInstance<Fp8A8MmaSchedule<64, 128, 64, 2, 4, 2, 2, Cache::cg, Cache::cg,
-                                         Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>,
-                        Rank>;
+using UpTma64x128 =
+    Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2, Fp8MmaRaster::TokenFast>;
 
 int up_token_tile(UpSchedule up) {
     return up == UpSchedule::WideTokens ? 128 : 64;
@@ -232,7 +218,7 @@ void launch_geometry(Weights w, const Tensor& z, Tensor& out, Tensor* j, Scratch
             launch_fp8_a8_quantize(input, w.down.weight, s.encoded, stream);
         }
         const auto a       = fp8_a8_operands(w.down.weight, s.encoded, m);
-        const bool pro6000 = e.multiprocessor_count() >= kRtxPro6000SmCount;
+        const int wave_sm  = select_wave_sm(e.multiprocessor_count());
         const bool fuse_up = p.up_a8() && !p.grouped_up();
         const int up_cols  = fuse_up ? encoded_columns(m, up_token_tile(p.up)) : 0;
         const auto submit  = [&]<class Schedule>() {
@@ -244,20 +230,26 @@ void launch_geometry(Weights w, const Tensor& z, Tensor& out, Tensor* j, Scratch
             launch_fp8_a8_tma_mma<Schedule>(a, down, DownEpilogue{}, stream, s.encoded.partials);
         };
         if (p.down == DownSchedule::A8Thin) {
-            if (pro6000)
-                submit.template operator()<DownThin<2 * kRtxPro6000SmCount>>();
+            if (wave_sm == kRtxPro4500Sm)
+                submit.template operator()<DownThin<2 * kRtxPro4500Sm>>();
+            else if (wave_sm == kRtx5090Sm)
+                submit.template operator()<DownThin<2 * kRtx5090Sm>>();
             else
-                submit.template operator()<DownThin<2 * kRtx5090SmCount>>();
+                submit.template operator()<DownThin<2 * kRtxPro6000Sm>>();
         } else if (p.down == DownSchedule::A8Medium) {
-            if (pro6000)
-                submit.template operator()<DownMedium<2 * kRtxPro6000SmCount>>();
+            if (wave_sm == kRtxPro4500Sm)
+                submit.template operator()<DownMedium<2 * kRtxPro4500Sm>>();
+            else if (wave_sm == kRtx5090Sm)
+                submit.template operator()<DownMedium<2 * kRtx5090Sm>>();
             else
-                submit.template operator()<DownMedium<2 * kRtx5090SmCount>>();
+                submit.template operator()<DownMedium<2 * kRtxPro6000Sm>>();
         } else {
-            if (pro6000)
-                submit.template operator()<DownWide<kRtxPro6000SmCount>>();
+            if (wave_sm == kRtxPro4500Sm)
+                submit.template operator()<DownWide<kRtxPro4500Sm>>();
+            else if (wave_sm == kRtx5090Sm)
+                submit.template operator()<DownWide<kRtx5090Sm>>();
             else
-                submit.template operator()<DownWide<kRtx5090SmCount>>();
+                submit.template operator()<DownWide<kRtxPro6000Sm>>();
         }
     } else {
         const auto a = fp8_a16_operands(input, w.down.weight);
@@ -297,19 +289,13 @@ void launch_geometry(Weights w, const Tensor& z, Tensor& out, Tensor* j, Scratch
             encode_up<Rank><<<columns, 256, 0, stream>>>(s.u, s.encoded.codes, s.encoded.scales, m);
             CUDA_CHECK(cudaGetLastError());
         }
-        const auto a      = fp8_a8_operands(w.up.weight, s.encoded, columns);
-        const auto submit = [&]<class Schedule>() {
-            launch_fp8_a8_mma<Schedule>(a, output, A8UpEpilogue<Width>{}, stream,
-                                        StreamRows<Width, Schedule::kBlockRows / 4>{});
-        };
-        if (p.up == UpSchedule::Thin)
-            submit.template operator()<UpThin>();
-        else if (p.up == UpSchedule::Medium)
-            submit.template operator()<UpMedium<Rank>>();
-        else if (p.up == UpSchedule::WideRows)
-            submit.template operator()<UpWideRows<Rank>>();
-        else
-            submit.template operator()<UpWide<Rank>>();
+        const auto a = fp8_a8_operands(w.up.weight, s.encoded, columns);
+        if (p.up == UpSchedule::Thin) {
+            launch_fp8_a8_mma<UpThin>(a, output, A8UpEpilogue<Width>{}, stream,
+                                      StreamRows<Width, UpThin::kBlockRows / 4>{});
+        } else {
+            up_tma::launch_stream_up_tma<UpTma64x128, Width, Rank, false>(a, output, stream);
+        }
     } else {
         const auto a = fp8_a16_operands(u, w.up.weight);
         if (m <= kDownVectorColumns) {

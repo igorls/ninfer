@@ -15,18 +15,21 @@ struct alignas(256) QkChunk {
     __nv_bfloat16 k[kChunkSize * kStateDim];
 };
 
+inline constexpr int kTriElements = 2560; // Packed lower-triangular 16-row bands (10 KiB).
+
 struct alignas(256) ControlChunk {
     // With G_i = sum_{t<=i} g_t and L_ij = beta_i exp(G_i-G_j) dot(K_i,K_j), j<i:
     // solve = (I+L)^-1 diag(beta), mqk_ij = exp(G_i-G_j) dot(Q_i,K_j), j<=i.
-    float solve[kChunkSize * kChunkSize];
-    float mqk[kChunkSize * kChunkSize];
+    // Stored in 4 lower-triangular 16-row bands (widths 16, 32, 48, 64) indexed via tri_index.
+    float solve[kTriElements];
+    float mqk[kTriElements];
     float prefix[kChunkSize]; // exp(G_i)
     float suffix[kChunkSize]; // exp(G_last-G_i)
 };
 
 static_assert(kChunkSize == 64);
 static_assert(sizeof(QkChunk) == 32768);
-static_assert(sizeof(ControlChunk) == 33280);
+static_assert(sizeof(ControlChunk) == 20992);
 
 __host__ __device__ inline int chunk_count(int tokens) {
     return common::div_up(tokens, kChunkSize);
@@ -36,8 +39,13 @@ __host__ __device__ constexpr int vector_index(int row, int col) {
     return row * kStateDim + (col ^ ((row & 15) * 8));
 }
 
-__host__ __device__ constexpr int square_index(int row, int col) {
-    return row * kChunkSize + (col ^ ((row & 7) * 4));
+__host__ __device__ constexpr int tri_index(int row, int col) {
+    const int band    = row >> 4;
+    const int local   = row & 15;
+    const int stride  = (band + 1) * 16;
+    const int offset  = band * (band + 1) * 128;
+    const int swizzle = (band & 1) ? ((local & 7) * 4) : (((local >> 1) & 3) * 4);
+    return offset + local * stride + (col ^ swizzle);
 }
 
 inline constexpr int kInlineSeqs = 64;
