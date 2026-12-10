@@ -220,6 +220,43 @@ execution::BatchView RankProgramImpl::prepare_packed_inputs(const PackedInputLay
             .row_overlays        = device_tensor(io.row_overlays)};
 }
 
+PrefillGraphSupport RankProgramImpl::prefill_graph_support() const noexcept {
+    return {.cuda_graph         = shape.cuda_graph && !prefill_graph_env_disabled(),
+            .generation_purpose = shape.purpose == EnginePurpose::Generation &&
+                                  resources.buffers().packed_main.has_value(),
+            .device_ple         = !host_ple && resources.buffers().ple_embedding.has_value(),
+            .resident_experts   = !resources.experts,
+            .single_rank        = !parallel,
+            .prefill_chunk      = shape.prefill_chunk,
+            .max_context        = shape.max_context};
+}
+
+PrefillGraphSuite::Entry* RankProgramImpl::select_prefill_graph() noexcept {
+    if (!compute || !prefill_graphs) return nullptr;
+    const auto& f       = *compute;
+    const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+    const bool any_subspace = std::ranges::any_of(f.rows, [](const WorkRow& r) {
+        return r.overlay.subspace_slot >= 0 && r.overlay.subspace_scale != 0.0F;
+    });
+    const bool any_lora = std::ranges::any_of(f.rows, [](const WorkRow& r) {
+        return r.overlay.lora_slot >= 0 && r.overlay.lora_scale != 0.0F;
+    });
+    const PrefillGraphRequest request{
+        .graphs_ready      = prefill_graphs != nullptr && prefill_graphs->graph_count() > 0,
+        .is_prefill        = forward != nullptr && forward->kind == ForwardKind::Prefill,
+        .packed_mode       = f.packed.has_value(),
+        .host_ple          = host_ple != nullptr,
+        .offloaded_experts = resources.experts != nullptr,
+        .parallel          = parallel.has_value(),
+        .any_subspace      = any_subspace,
+        .any_lora          = any_lora,
+        .segments = f.packed ? static_cast<std::uint32_t>(f.packed->segments.size()) : 0U,
+        .tokens   = f.tokens,
+        .visible  = f.batch.max_visible_tokens};
+    const auto key = select_prefill_graph_key(request, prefill_graphs->widths(), shape.max_context);
+    return key ? prefill_graphs->find(*key) : nullptr;
+}
+
 void RankProgramImpl::prepare_packed_prefill() {
     auto& f      = *compute;
     auto& packed = *f.packed;
@@ -242,7 +279,8 @@ void RankProgramImpl::prepare_packed_prefill() {
     const auto layout = packed_input_view(*resources.buffers().packed_main, dimension(f.tokens),
                                           dimension(packed.segments.size()));
     f.batch = prepare_packed_inputs(layout, packed.segments, f.tokens, false, packed.ragged);
-    if (!host_ple) prepare_packed_device_ple(layout);
+    f.prefill_graph = select_prefill_graph();
+    if (!host_ple && !f.prefill_graph) prepare_packed_device_ple(layout);
     prepare_main();
     request_decision();
 }
@@ -387,6 +425,12 @@ void RankProgramImpl::prepare_main() {
     const auto l2_window = f.sequence ? std::optional<cudaAccessPolicyWindow>{}
                                       : compute_gdn_l2_window(f.rows);
     if (!f.sequence) apply_gdn_l2_persistence(l2_window);
+    if (f.prefill_graph) {
+        prefill_graphs->launch(*f.prefill_graph, cuda);
+        f.graph_main = true;
+        f.phase      = ComputePhase::AfterMain;
+        return;
+    }
     if (f.graph_route && !f.sequence) {
         const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
         const auto& route   = *f.graph_route;
@@ -530,9 +574,11 @@ void RankProgramImpl::after_main() {
     const bool spec_decode = (parameters.mtp || parameters.dflash2_drafter) && source &&
                              source->kind == ForwardKind::Ordinary;
     if (f.packed) {
-        ops::scatter_ragged_last_columns(
-            f.sample.slice(1, 0, f.tokens), f.packed->ragged,
-            resources.states->sample_hidden(f.batch.destination_offsets), cuda);
+        if (!f.prefill_graph) {
+            ops::scatter_ragged_last_columns(
+                f.sample.slice(1, 0, f.tokens), f.packed->ragged,
+                resources.states->sample_hidden(f.batch.destination_offsets), cuda);
+        }
         if (parameters.mtp) align_packed_mtp();
         if (parameters.dflash2_drafter && f.tokens && source && source->need_speculative_context)
             append_dflash2_prefill_context();

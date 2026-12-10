@@ -122,6 +122,7 @@ void launch_geometry(Weights w, const Tensor& z, Tensor& out, Tensor* j, Scratch
     const int m         = z.ne[2];
     const Tensor input(z.data, z.device, DType::BF16, {Total, m});
     const LinearBf16Output down{s.u, Rank};
+    bool up_encoded = false;
     if (j && p.down == DownSchedule::Vector) {
         injection<Total><<<dim3(m, 4), 256, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(z.data),
@@ -232,7 +233,14 @@ void launch_geometry(Weights w, const Tensor& z, Tensor& out, Tensor* j, Scratch
         }
         const auto a       = fp8_a8_operands(w.down.weight, s.encoded, m);
         const bool pro6000 = e.multiprocessor_count() >= kRtxPro6000SmCount;
+        const bool fuse_up = p.up_a8() && !p.grouped_up();
+        const int up_cols  = fuse_up ? encoded_columns(m, up_token_tile(p.up)) : 0;
         const auto submit  = [&]<class Schedule>() {
+            if (fuse_up && try_launch_split_k_down_and_encode_up<Schedule, Rank>(
+                               a, down, s.encoded, up_cols, stream)) {
+                up_encoded = true;
+                return;
+            }
             launch_fp8_a8_tma_mma<Schedule>(a, down, DownEpilogue{}, stream, s.encoded.partials);
         };
         if (p.down == DownSchedule::A8Thin) {
@@ -285,8 +293,10 @@ void launch_geometry(Weights w, const Tensor& z, Tensor& out, Tensor* j, Scratch
                           static_cast<__nv_bfloat16*>(out.data), m};
     if (p.up_a8()) {
         const int columns = encoded_columns(m, up_token_tile(p.up));
-        encode_up<Rank><<<columns, 256, 0, stream>>>(s.u, s.encoded.codes, s.encoded.scales, m);
-        CUDA_CHECK(cudaGetLastError());
+        if (!up_encoded) {
+            encode_up<Rank><<<columns, 256, 0, stream>>>(s.u, s.encoded.codes, s.encoded.scales, m);
+            CUDA_CHECK(cudaGetLastError());
+        }
         const auto a      = fp8_a8_operands(w.up.weight, s.encoded, columns);
         const auto submit = [&]<class Schedule>() {
             launch_fp8_a8_mma<Schedule>(a, output, A8UpEpilogue<Width>{}, stream,

@@ -6,9 +6,21 @@
 #include "models/common/batch.h"
 #include "models/common/speculative/round_plan.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <optional>
 
 namespace ninfer::models::qwen4_exp {
+
+inline constexpr std::uint32_t kAdaptiveConcurrentPrefillChunk = 2048U;
+
+// Cap prefill chunk size to 2048 tokens whenever a resident decode lane is active so large
+// solo prefill chunks (e.g. 4096) accelerate solo prefill without regressing concurrent ITL.
+[[nodiscard]] constexpr std::uint32_t
+adaptive_prefill_chunk(std::uint32_t configured_chunk, bool competing_decode_lane) noexcept {
+    return competing_decode_lane ? std::min(configured_chunk, kAdaptiveConcurrentPrefillChunk)
+                                 : configured_chunk;
+}
 
 struct ExecutionPlan;
 

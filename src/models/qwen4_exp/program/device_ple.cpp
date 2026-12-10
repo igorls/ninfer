@@ -77,21 +77,22 @@ void RankProgramImpl::prepare_device_ple(const execution::BatchView& batch, bool
     ple_ready.record(producer.stream());
 }
 
-void RankProgramImpl::prepare_packed_device_ple(const PackedInputLayout& io) {
-    const auto& f     = *compute;
+void RankProgramImpl::prepare_packed_device_ple(const PackedInputLayout& io,
+                                                const execution::BatchView& batch,
+                                                const ops::RaggedSequenceView& ragged) {
     const auto& table = std::get<DevicePleTable>(parameters.model.ple_table());
     const auto hash   = device_hash(parameters.model.definition().ple_parameters().hash);
     const auto tail = token_tails(device_tensor(*io.raw_tail), device_tensor(*io.raw_tail_offsets));
     auto embedding =
-        device_embedding(f.tokens, 1)
-            .view({dimension(parameters.profile->config.text.ple.embedding), dimension(f.tokens)});
+        device_embedding(batch.tokens, 1)
+            .view({dimension(parameters.profile->config.text.ple.embedding), batch.tokens});
     const auto producer = resources.ple_transfer();
     ple_inputs.record(cuda.stream());
     ple_inputs.wait(producer.stream());
     const ops::PleEngramOverlayView engram_view{
         parameters.model.overlays() ? parameters.model.overlays()->engram_device_slots() : nullptr,
-        f.batch.row_overlays.data
-            ? static_cast<const ops::RowOverlayBinding*>(f.batch.row_overlays.data)
+        batch.row_overlays.data
+            ? static_cast<const ops::RowOverlayBinding*>(batch.row_overlays.data)
             : nullptr};
     const ops::PleEngramOverlayView* engram_ptr =
         (engram_view.slots && engram_view.bindings) ? &engram_view : nullptr;
@@ -99,11 +100,11 @@ void RankProgramImpl::prepare_packed_device_ple(const PackedInputLayout& io) {
         [&](const auto& shards) {
             if constexpr (std::is_same_v<std::decay_t<decltype(shards)>,
                                          std::vector<ops::Nf4EmbeddingShard>>) {
-                ops::ngram_embedding_lookup(f.batch.ids, f.packed->ragged, {tail}, hash,
+                ops::ngram_embedding_lookup(batch.ids, ragged, {tail}, hash,
                                             parameters.profile->config.text.ple.eos, shards,
                                             embedding, producer, engram_ptr);
             } else {
-                ops::ngram_embedding_lookup(f.batch.ids, f.packed->ragged, {tail}, hash,
+                ops::ngram_embedding_lookup(batch.ids, ragged, {tail}, hash,
                                             parameters.profile->config.text.ple.eos, shards,
                                             embedding, producer);
             }
@@ -111,6 +112,10 @@ void RankProgramImpl::prepare_packed_device_ple(const PackedInputLayout& io) {
         table.shards);
     if (parallel) parallel->merge_unique(embedding, producer);
     ple_ready.record(producer.stream());
+}
+
+void RankProgramImpl::prepare_packed_device_ple(const PackedInputLayout& io) {
+    prepare_packed_device_ple(io, compute->batch, compute->packed->ragged);
 }
 
 } // namespace ninfer::models::qwen4_exp::detail

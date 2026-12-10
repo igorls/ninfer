@@ -68,6 +68,14 @@ add_test(NAME ninfer_qwen4_exp_packed_prefill_test
     $<TARGET_FILE:ninfer_qwen4_exp_packed_prefill_test>)
 set_tests_properties(ninfer_qwen4_exp_packed_prefill_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
 
+add_executable(ninfer_qwen4_exp_prefill_graph_test "${CMAKE_CURRENT_LIST_DIR}/test_prefill_graph.cpp")
+ninfer_test_includes(ninfer_qwen4_exp_prefill_graph_test)
+target_link_libraries(ninfer_qwen4_exp_prefill_graph_test PRIVATE ninfer_model_execution)
+add_test(NAME ninfer_qwen4_exp_prefill_graph_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_prefill_graph.py"
+    $<TARGET_FILE:ninfer_qwen4_exp_prefill_graph_test>)
+set_tests_properties(ninfer_qwen4_exp_prefill_graph_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
+
 ninfer_add_test(ninfer_qwen4_exp_engine_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_real.cpp"
   LIBRARIES ninfer_engine ninfer_model_execution ninfer_model_loading ninfer_core ninfer::json)

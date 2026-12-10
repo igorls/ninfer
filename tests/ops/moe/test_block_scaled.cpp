@@ -984,10 +984,48 @@ int affine_cases(Fixture& f, CudaExecutionView execution) {
         // including B=1 decode (T=1), MTP verify (T=3,4,8), small batch (T=16), B=8 MTP-2 (T=24),
         // B=8 DFlash2 (T=64), and prefill TMA tile widths (T=128, 129, 400, 1024).
         f.wide_rows = {};
-        for (int m : {1, 3, 4, 8, 16, 17, 24, 50, 64, 128, 129, 400, 1024}) {
+        for (int m : {1, 3, 4, 8, 16, 17, 24, 50, 64, 128, 129, 400, 1024, 2048, 4096}) {
             failures += run(f, execution, m, ops::ExpertSubsetKind::All, true, true, DType::BF16,
                             ops::MoeEpilogue::Write, true);
         }
+#if NINFER_TARGET_RTX5090
+        if (!f.a16_only && f.shared_qtype == QType::BF16) {
+            for (int m : {2048, 4096}) {
+                std::vector<float> x(std::size_t(m) * f.g.hidden, 0.25F);
+                auto dx = to_device_bf16(x);
+                Tensor input(dx.span(), DType::BF16, {f.g.hidden, m});
+                ops::ExpertSubset subset{ops::ExpertSubsetKind::All, Tensor{}};
+                const std::size_t bytes = ops::topk_softmax_swiglu_moe_workspace_capacity_bytes(
+                    f.profile, ops::ExpertSubsetKind::All, ops::MoeEpilogue::Write, m, m);
+                GuardedDeviceBuffer scratch(bytes), result(x.size() * 2);
+                MemoryArena arena(scratch.span());
+                Tensor output(result.span(), DType::BF16, {f.g.hidden, m});
+                cudaGraph_t graph = nullptr;
+                cuda_check(cudaStreamBeginCapture(execution.stream(),
+                                                  cudaStreamCaptureModeThreadLocal),
+                           "moe capture begin");
+                ops::topk_softmax_swiglu_moe(input, f.profile, f.weights, subset,
+                                             ops::MoeEpilogue::Write, output, {}, arena, execution);
+                cuda_check(cudaStreamEndCapture(execution.stream(), &graph), "moe capture end");
+                std::size_t num_nodes = 0;
+                cuda_check(cudaGraphGetNodes(graph, nullptr, &num_nodes), "moe graph node count");
+                std::vector<cudaGraphNode_t> nodes(num_nodes);
+                cuda_check(cudaGraphGetNodes(graph, nodes.data(), &num_nodes), "moe graph nodes");
+                std::size_t kernel_nodes = 0;
+                for (cudaGraphNode_t node : nodes) {
+                    cudaGraphNodeType type = cudaGraphNodeTypeEmpty;
+                    cuda_check(cudaGraphNodeGetType(node, &type), "moe node type");
+                    if (type == cudaGraphNodeTypeKernel) ++kernel_nodes;
+                }
+                cuda_check(cudaGraphDestroy(graph), "moe graph destroy");
+                if (kernel_nodes != 7) {
+                    std::cerr << f.name << " affine M=" << m << " expected 7 kernel nodes, got "
+                              << kernel_nodes << "\n";
+                    ++failures;
+                }
+            }
+        }
+#endif
         for (int m : {1, 3, 8, 16, 17, 24, 50, 64}) {
             failures += run(f, execution, m, ops::ExpertSubsetKind::All, true, true, DType::BF16,
                             ops::MoeEpilogue::AddResidual, true);

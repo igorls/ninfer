@@ -1468,8 +1468,15 @@ void launch_fused_h2048(Weights w, hc::Operands o, Tensor& out, Tensor* j, Memor
 
     const LinearBf16Output down_out{s.u, kRank};
     const auto down_op = fp8_a8_operands(w.down.weight, s.encoded, m);
+    const int columns  = encoded_cols(m, up_token_tile(p.up));
     const bool pro6000 = e.multiprocessor_count() >= kRtxPro6000Sm;
+    bool up_encoded    = false;
     const auto run_tma = [&]<class Schedule>() {
+        if (try_launch_split_k_down_and_encode_up<Schedule, kRank>(down_op, down_out, s.encoded,
+                                                                   columns, stream)) {
+            up_encoded = true;
+            return;
+        }
         launch_fp8_a8_tma_mma<Schedule>(down_op, down_out, DownEpilogue{}, stream,
                                         s.encoded.partials);
     };
@@ -1485,9 +1492,10 @@ void launch_fused_h2048(Weights w, hc::Operands o, Tensor& out, Tensor* j, Memor
             run_tma.template operator()<FusedDownWide<kRtx5090Sm>>();
     }
 
-    const int columns = encoded_cols(m, up_token_tile(p.up));
-    encode_up<kRank><<<columns, 256, 0, stream>>>(s.u, s.encoded.codes, s.encoded.scales, m);
-    CUDA_CHECK(cudaGetLastError());
+    if (!up_encoded) {
+        encode_up<kRank><<<columns, 256, 0, stream>>>(s.u, s.encoded.codes, s.encoded.scales, m);
+        CUDA_CHECK(cudaGetLastError());
+    }
     const auto up_op  = fp8_a8_operands(w.up.weight, s.encoded, columns);
     const auto run_up = [&]<class Schedule>() {
         launch_fp8_a8_mma<Schedule>(up_op, up_out, FusedA8UpEpilogue{}, stream,

@@ -3,6 +3,7 @@
 #include "core/buffer.h"
 #include "core/context_pool.h"
 #include "models/qwen4_exp/execution/batch.h"
+#include "ninfer/ops/ragged.h"
 
 namespace ninfer::models::qwen4_exp::detail {
 class RankProgramImpl;
@@ -18,6 +19,9 @@ public:
     void stage_proposal(std::uint32_t rows, std::uint32_t width, std::uint32_t depth,
                         std::uint32_t visible);
     void stage_commit(std::uint32_t rows, std::uint32_t width);
+    [[nodiscard]] execution::BatchView stage_packed_prefill(std::uint32_t tokens,
+                                                            std::uint32_t visible,
+                                                            ops::RaggedSequenceView& ragged);
 
 private:
     RankProgramImpl& owner_;
