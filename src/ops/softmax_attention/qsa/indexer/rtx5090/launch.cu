@@ -111,125 +111,157 @@ __global__ __launch_bounds__(256, 2) void indexer_persistent_windows_kernel(
                         common::cp_commit();
                     };
                     const int total = indexer_score_jobs(score_jobs);
-                    if (static_cast<int>(blockIdx.x) < total) {
-                        stage(static_cast<int>(blockIdx.x), 0);
-                        unsigned qf[2][8][4];
-                        int previous = -1;
-                        int limit[2][2]{};
-                        int slot[2][2]{};
-                        bool has_m1 = false;
-                        for (int job = static_cast<int>(blockIdx.x), step_job = 0; job < total;
-                             job += static_cast<int>(gridDim.x), ++step_job) {
-                            const int group = score_jobs.group_for(job);
-                            const int q0 =
-                                indexer_score_start(score_jobs, group, (group % per_row) * Tile);
-                            const int g0 = (job - indexer_score_job_begin(score_jobs, group)) *
-                                           kIndexerKeyTile;
-                            const int buffer = step_job & 1;
-                            if (group != previous) {
-                                const int q_end = indexer_score_end(score_jobs, group, a.width);
-                                has_m1          = (q0 + 32 < q_end);
+                    if (total > 0) {
+                        const int nblocks = static_cast<int>(gridDim.x);
+                        const int bid     = static_cast<int>(blockIdx.x);
+                        // Assign contiguous job ranges for multi-partition buckets (K32..M1) so
+                        // each CTA stays inside one 64-query group across consecutive key tiles
+                        // (zero Q reloads + sequential L2 key-page locality across CTAs). For
+                        // single-partition buckets (K8/K16) keep round-robin compile-time so the
+                        // short hot loop keeps its minimal instruction count.
+                        int job_begin, job_end, job_stride;
+                        if constexpr (MaxPartitions > 1) {
+                            const bool contiguous = total >= 2 * nblocks;
+                            job_begin             = contiguous
+                                                        ? static_cast<int>(
+                                                              (static_cast<std::int64_t>(bid) * total) /
+                                                              nblocks)
+                                                        : bid;
+                            job_end               = contiguous
+                                                        ? static_cast<int>(
+                                                              (static_cast<std::int64_t>(bid + 1) *
+                                                               total) /
+                                                              nblocks)
+                                                        : total;
+                            job_stride            = contiguous ? 1 : nblocks;
+                        } else {
+                            job_begin  = bid;
+                            job_end    = total;
+                            job_stride = nblocks;
+                        }
+                        if (job_begin < job_end) {
+                            stage(job_begin, 0);
+                            unsigned qf[2][8][4];
+                            int previous = -1;
+                            int limit[2][2]{};
+                            int slot[2][2]{};
+                            bool has_m1 = false;
+                            for (int job = job_begin, step_job = 0; job < job_end;
+                                 job += job_stride, ++step_job) {
+                                const int group = score_jobs.group_for(job);
+                                const int q0 =
+                                    indexer_score_start(score_jobs, group, (group % per_row) * Tile);
+                                const int g0 = (job - indexer_score_job_begin(score_jobs, group)) *
+                                               kIndexerKeyTile;
+                                const int buffer = step_job & 1;
+                                if (group != previous) {
+                                    const int q_end = indexer_score_end(score_jobs, group, a.width);
+                                    has_m1          = (q0 + 32 < q_end);
 #pragma unroll
-                                for (int m = 0; m < 2; ++m) {
-                                    if (m == 1 && !has_m1) {
-                                        limit[1][0] = 0;
-                                        limit[1][1] = 0;
-                                        break;
-                                    }
-#pragma unroll
-                                    for (int half = 0; half < 2; ++half) {
-                                        const int row = warp * 16 + (lane >> 2) + half * 8;
-                                        const int t   = q0 + m * 32 + (row >> 2);
-                                        slot[m][half] = t;
-                                        const int lim = [&] {
-                                            if (t >= q_end) return 0;
-                                            if constexpr (Arguments::ragged)
-                                                return score_jobs.tile_visible(group, t);
-                                            else
-                                                return a.visible(t);
-                                        }();
-                                        limit[m][half] = lim;
-#pragma unroll
-                                        for (int k = 0; k < 8; ++k) {
-#pragma unroll
-                                            for (int col = 0; col < 2; ++col) {
-                                                const int d = k * 16 + (lane & 3) * 2 + col * 8;
-                                                qf[m][k][half + 2 * col] =
-                                                    lim > kIndexerSelected
-                                                        ? __ldg(reinterpret_cast<const unsigned*>(
-                                                              a.query + a.column(t) * 512 +
-                                                              (row & 3) * 128 + d))
-                                                        : 0u;
-                                            }
+                                    for (int m = 0; m < 2; ++m) {
+                                        if (m == 1 && !has_m1) {
+                                            limit[1][0] = 0;
+                                            limit[1][1] = 0;
+                                            break;
                                         }
-                                    }
-                                }
-                                previous = group;
-                            }
-                            common::cp_wait<0>();
-                            __syncthreads();
-                            if (job + static_cast<int>(gridDim.x) < total) {
-                                stage(job + static_cast<int>(gridDim.x), 1 - buffer);
-                            }
-                            auto* ks = pipe_keys + buffer * kIndexerKeyTile * 128;
-                            const auto compute_n_half = [&](int n_base) {
-                                float acc0[4][4]{};
-                                float acc1[4][4]{};
-#pragma unroll
-                                for (int k = 0; k < 8; ++k) {
-#pragma unroll
-                                    for (int ni = 0; ni < 4; ++ni) {
-                                        unsigned bf[2];
-                                        const int row = (n_base + ni) * 8 + (lane & 7);
-                                        const int d   = k * 16 + ((lane >> 3) & 1) * 8;
-                                        common::ldmatrix_x2(
-                                            bf[0], bf[1],
-                                            common::smem_addr(ks + row * 128 +
-                                                              indexer_swizzle(row, d)));
-                                        common::mma_bf16(acc0[ni][0], acc0[ni][1], acc0[ni][2],
-                                                         acc0[ni][3], qf[0][k][0], qf[0][k][1],
-                                                         qf[0][k][2], qf[0][k][3], bf[0], bf[1]);
-                                        if (has_m1) {
-                                            common::mma_bf16(acc1[ni][0], acc1[ni][1], acc1[ni][2],
-                                                             acc1[ni][3], qf[1][k][0], qf[1][k][1],
-                                                             qf[1][k][2], qf[1][k][3], bf[0],
-                                                             bf[1]);
-                                        }
-                                    }
-                                }
-                                const auto store_m = [&](const float (&acc)[4][4], int m) {
-#pragma unroll
-                                    for (int ni = 0; ni < 4; ++ni) {
-                                        const int g = g0 + (n_base + ni) * 8 + (lane & 3) * 2;
 #pragma unroll
                                         for (int half = 0; half < 2; ++half) {
-                                            float v0 = fmaxf(acc[ni][half * 2], 0.0F);
-                                            v0 += __shfl_xor_sync(0xffffffffu, v0, 4);
-                                            v0 += __shfl_xor_sync(0xffffffffu, v0, 8);
-                                            float v1 = fmaxf(acc[ni][half * 2 + 1], 0.0F);
-                                            v1 += __shfl_xor_sync(0xffffffffu, v1, 4);
-                                            v1 += __shfl_xor_sync(0xffffffffu, v1, 8);
-                                            const int lim = limit[m][half];
-                                            if (((lane >> 2) & 3) == 0 && lim > kIndexerSelected) {
-                                                float* dst = a.scores +
-                                                             std::int64_t(slot[m][half]) *
-                                                                 a.columns;
-                                                if (g + 1 < lim) {
-                                                    *reinterpret_cast<float2*>(dst + g) =
-                                                        make_float2(v0, v1);
-                                                } else if (g < lim) {
-                                                    dst[g] = v0;
+                                            const int row = warp * 16 + (lane >> 2) + half * 8;
+                                            const int t   = q0 + m * 32 + (row >> 2);
+                                            slot[m][half] = t;
+                                            const int lim = [&] {
+                                                if (t >= q_end) return 0;
+                                                if constexpr (Arguments::ragged)
+                                                    return score_jobs.tile_visible(group, t);
+                                                else
+                                                    return a.visible(t);
+                                            }();
+                                            limit[m][half] = lim;
+#pragma unroll
+                                            for (int k = 0; k < 8; ++k) {
+#pragma unroll
+                                                for (int col = 0; col < 2; ++col) {
+                                                    const int d = k * 16 + (lane & 3) * 2 + col * 8;
+                                                    qf[m][k][half + 2 * col] =
+                                                        lim > kIndexerSelected
+                                                            ? __ldg(reinterpret_cast<const unsigned*>(
+                                                                  a.query + a.column(t) * 512 +
+                                                                  (row & 3) * 128 + d))
+                                                            : 0u;
                                                 }
                                             }
                                         }
                                     }
+                                    previous = group;
+                                }
+                                common::cp_wait<0>();
+                                __syncthreads();
+                                if (job + job_stride < job_end) {
+                                    stage(job + job_stride, 1 - buffer);
+                                }
+                                auto* ks = pipe_keys + buffer * kIndexerKeyTile * 128;
+                                const auto compute_n_half = [&](int n_base) {
+                                    float acc0[4][4]{};
+                                    float acc1[4][4]{};
+#pragma unroll
+                                    for (int k = 0; k < 8; ++k) {
+#pragma unroll
+                                        for (int ni = 0; ni < 4; ++ni) {
+                                            unsigned bf[2];
+                                            const int row = (n_base + ni) * 8 + (lane & 7);
+                                            const int d   = k * 16 + ((lane >> 3) & 1) * 8;
+                                            common::ldmatrix_x2(
+                                                bf[0], bf[1],
+                                                common::smem_addr(ks + row * 128 +
+                                                                  indexer_swizzle(row, d)));
+                                            common::mma_bf16(acc0[ni][0], acc0[ni][1], acc0[ni][2],
+                                                             acc0[ni][3], qf[0][k][0], qf[0][k][1],
+                                                             qf[0][k][2], qf[0][k][3], bf[0],
+                                                             bf[1]);
+                                            if (has_m1) {
+                                                common::mma_bf16(acc1[ni][0], acc1[ni][1],
+                                                                 acc1[ni][2], acc1[ni][3],
+                                                                 qf[1][k][0], qf[1][k][1],
+                                                                 qf[1][k][2], qf[1][k][3], bf[0],
+                                                                 bf[1]);
+                                            }
+                                        }
+                                    }
+                                    const auto store_m = [&](const float (&acc)[4][4], int m) {
+#pragma unroll
+                                        for (int ni = 0; ni < 4; ++ni) {
+                                            const int g = g0 + (n_base + ni) * 8 + (lane & 3) * 2;
+#pragma unroll
+                                            for (int half = 0; half < 2; ++half) {
+                                                float v0 = fmaxf(acc[ni][half * 2], 0.0F);
+                                                v0 += __shfl_xor_sync(0xffffffffu, v0, 4);
+                                                v0 += __shfl_xor_sync(0xffffffffu, v0, 8);
+                                                float v1 = fmaxf(acc[ni][half * 2 + 1], 0.0F);
+                                                v1 += __shfl_xor_sync(0xffffffffu, v1, 4);
+                                                v1 += __shfl_xor_sync(0xffffffffu, v1, 8);
+                                                const int lim = limit[m][half];
+                                                if (((lane >> 2) & 3) == 0 &&
+                                                    lim > kIndexerSelected) {
+                                                    float* dst = a.scores +
+                                                                 std::int64_t(slot[m][half]) *
+                                                                     a.columns;
+                                                    if (g + 1 < lim) {
+                                                        *reinterpret_cast<float2*>(dst + g) =
+                                                            make_float2(v0, v1);
+                                                    } else if (g < lim) {
+                                                        dst[g] = v0;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    };
+                                    store_m(acc0, 0);
+                                    if (has_m1) store_m(acc1, 1);
                                 };
-                                store_m(acc0, 0);
-                                if (has_m1) store_m(acc1, 1);
-                            };
-                            compute_n_half(0);
-                            compute_n_half(4);
-                            __syncthreads();
+                                compute_n_half(0);
+                                compute_n_half(4);
+                                __syncthreads();
+                            }
                         }
                     }
                 }
