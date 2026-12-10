@@ -11,6 +11,7 @@
 #include "ops/gated_residual/mix/fp8/kernel/output.cuh"
 #include "ops/gated_residual/mix/fp8/operands.h"
 #include "ops/gated_residual/mix/fp8/rtx5090/small.cuh"
+#include "ops/gated_residual/mix/fp8/rtx5090/up_tma.cuh"
 #include "ops/linear/kernels/fp8/fp8_template_launch.cuh"
 
 #include <cooperative_groups.h>
@@ -28,8 +29,6 @@ inline constexpr int kWidth              = kH2048.width;
 inline constexpr int kRank               = kH2048.rank;
 inline constexpr int kTotal              = kWidth * kStreams;
 inline constexpr int kFusedVectorColumns = 8;
-inline constexpr int kRtx5090Sm          = 170;
-inline constexpr int kRtxPro6000Sm       = 188;
 
 inline constexpr int kThinParts = kDownPartitions; // 16 K-partitions (512 elements each)
 using FusedDownThin64           = Fp8A8TmaMmaSchedule<64, 16, 128, 2, 2, 3, 2>;
@@ -38,30 +37,12 @@ using FusedDownMedium =
     Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<64, 64, 128, 2, 2, 3, 1>, WaveCtas, 8, 2>;
 template <int WaveCtas>
 using FusedDownWide =
-    Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>, WaveCtas, 8, 2>;
+    Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 3, 1>, WaveCtas, 8, 2>;
 
 using FusedUpThin64 = Fp8A8MmaSchedule<64, 32, 128, 2, 2, 2, 4, Cache::cg, Cache::ca,
                                        Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
-using FusedUpMedium =
-    Fp8ScheduleInstance<Fp8A8MmaSchedule<64, 64, 64, 2, 2, 2, 4, Cache::cg, Cache::cg,
-                                         Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>,
-                        kRank>;
-using FusedUpWide =
-    Fp8ScheduleInstance<Fp8A8MmaSchedule<128, 64, 64, 2, 2, 2, 3, Cache::cg, Cache::cg,
-                                         Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>,
-                        kRank>;
-using FusedUpWideRows =
-    Fp8ScheduleInstance<Fp8A8MmaSchedule<64, 128, 64, 2, 4, 2, 2, Cache::cg, Cache::cg,
-                                         Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>,
-                        kRank>;
-
-struct FusedUpOutput {
-    const __nv_bfloat16* updated;
-    const __nv_bfloat16* norm_weight;
-    const float* inv_rms;
-    __nv_bfloat16* x;
-    int columns;
-};
+using FusedUpTma64x128 =
+    Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2, Fp8MmaRaster::TokenFast>;
 
 // Reconstructs normalized stream elements on the fly from BF16 updated_residual,
 // stream inv_rms, and offset norm_weight, avoiding global normalized traffic.
@@ -877,7 +858,7 @@ void launch_combine_norm_encode_cluster(const Operands& o, const __nv_bfloat16* 
 // + BF16 injection dot product into M CTAs (zero normalized tensor in DRAM!).
 // Uses the exact same contiguous col = tid * 8 vector layout and per-stream reduction tree as
 // combine_norm_encode_cluster_kernel so M <= 256 and M > 256 are bit-identical.
-template <bool Unit, bool Inject, int Threads>
+template <bool Unit, bool Inject, bool StreamInputs, int Threads>
 __global__ __launch_bounds__(Threads) void combine_norm_encode_kernel(
     Operands o, const __nv_bfloat16* __restrict__ inj_weight, std::uint8_t* __restrict__ codes,
     float* __restrict__ scales, float* __restrict__ inv_rms, float* __restrict__ next_inj) {
@@ -891,7 +872,7 @@ __global__ __launch_bounds__(Threads) void combine_norm_encode_kernel(
     const int col   = tid * 8;
 
     __shared__ float warp_red[kWarps];
-    __shared__ float warp_inj[kStreams][kWarps];
+    __shared__ float warp_inj[kStreams][kStreams][kWarps];
     __shared__ float stream_inj[kStreams][kStreams];
     __shared__ float s_inv;
     __shared__ float s_scale;
@@ -899,16 +880,21 @@ __global__ __launch_bounds__(Threads) void combine_norm_encode_kernel(
     float2 z_cache[kStreams][4];
     float token_max = 0.0F;
 
-    const uint4 bv = common::load_vec<uint4>(
-        static_cast<const __nv_bfloat16*>(o.block) + std::int64_t(token) * kWidth + col);
+    const auto* block_ptr =
+        static_cast<const __nv_bfloat16*>(o.block) + std::int64_t(token) * kWidth + col;
+    const uint4 bv = StreamInputs ? common::streaming_load(reinterpret_cast<const uint4*>(block_ptr))
+                                  : common::load_vec<uint4>(block_ptr);
     const auto* bp = reinterpret_cast<const __nv_bfloat162*>(&bv);
 
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
-        const int row = token * kStreams + s;
-        const float j = Unit ? 1.0F : o.injection[row];
-        const uint4 hv = common::load_vec<uint4>(
-            static_cast<const __nv_bfloat16*>(o.input) + std::int64_t(row) * kWidth + col);
+        const int row         = token * kStreams + s;
+        const float j         = Unit ? 1.0F : o.injection[row];
+        const auto* input_ptr =
+            static_cast<const __nv_bfloat16*>(o.input) + std::int64_t(row) * kWidth + col;
+        const uint4 hv = StreamInputs
+                             ? common::streaming_load(reinterpret_cast<const uint4*>(input_ptr))
+                             : common::load_vec<uint4>(input_ptr);
         const auto* hp = reinterpret_cast<const __nv_bfloat162*>(&hv);
         uint4 uv;
         auto* up     = reinterpret_cast<__nv_bfloat162*>(&uv);
@@ -933,7 +919,7 @@ __global__ __launch_bounds__(Threads) void combine_norm_encode_kernel(
         __syncthreads();
         const float inv = s_inv;
 
-        const uint4 gv = common::load_vec<uint4>(
+        const uint4 gv = common::load_ldg<uint4>(
             static_cast<const __nv_bfloat16*>(o.weight) + std::int64_t(s) * kWidth + col);
         const auto* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
 #pragma unroll
@@ -951,7 +937,7 @@ __global__ __launch_bounds__(Threads) void combine_norm_encode_kernel(
 #pragma unroll
             for (int is = 0; is < kStreams; ++is) {
                 const uint4 wv =
-                    common::load_vec<uint4>(inj_weight + std::int64_t(is) * kTotal + gcol);
+                    common::load_ldg<uint4>(inj_weight + std::int64_t(is) * kTotal + gcol);
                 const auto* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
@@ -963,26 +949,35 @@ __global__ __launch_bounds__(Threads) void combine_norm_encode_kernel(
 #pragma unroll
             for (int is = 0; is < kStreams; ++is) {
                 const float wsum = common::warp_sum(inj_dots[is]);
-                if (lane == 0) warp_inj[is][warp] = wsum;
+                if (lane == 0) warp_inj[s][is][warp] = wsum;
             }
-            __syncthreads();
-            if (warp == 0) {
-#pragma unroll
-                for (int is = 0; is < kStreams; ++is) {
-                    const float isum =
-                        common::warp_sum(lane < kWarps ? warp_inj[is][lane] : 0.0F);
-                    if (lane == 0) stream_inj[s][is] = isum;
-                }
-            }
-            __syncthreads();
         }
     }
 
-    const float bound = common::block_max_broadcast<Threads>(token_max);
-    if (tid == 0) {
-        s_scale       = bound > 0.0F ? bound / 448.0F : 0.0F;
-        scales[token] = s_scale;
+    // Single combined reduction for token_max and all 4x4 stream injection dots (bit-identical
+    // reduction tree to combine_norm_encode_cluster_kernel, saving 9 block barriers per CTA).
+    const float wmax = common::warp_max(token_max);
+    if (lane == 0) warp_red[warp] = wmax;
+    __syncthreads();
+    if (warp == 0) {
+        const float bound = common::warp_max(lane < kWarps ? warp_red[lane] : 0.0F);
+        if (lane == 0) {
+            const float sc = bound > 0.0F ? bound / 448.0F : 0.0F;
+            s_scale        = sc;
+            scales[token]  = sc;
+        }
     }
+    if constexpr (Inject) {
+        if (warp < kStreams) {
+            const int s = warp;
+#pragma unroll
+            for (int is = 0; is < kStreams; ++is) {
+                const float isum = common::warp_sum(lane < kWarps ? warp_inj[s][is][lane] : 0.0F);
+                if (lane == 0) stream_inj[s][is] = isum;
+            }
+        }
+    }
+    __syncthreads();
     if constexpr (Inject) {
         if (tid < kStreams) {
             float dot = 0.0F;
@@ -993,7 +988,6 @@ __global__ __launch_bounds__(Threads) void combine_norm_encode_kernel(
             next_inj[token * kStreams + tid] = 2.0F * common::sigmoid(dot * 0.25F);
         }
     }
-    __syncthreads();
     const float iscale = s_scale > 0.0F ? 1.0F / s_scale : 0.0F;
 
 #pragma unroll
@@ -1423,18 +1417,26 @@ void launch_fused_h2048(Weights w, hc::Operands o, Tensor& out, Tensor* j, Memor
             launch_combine_norm_encode_cluster<false, false>(
                 o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j, m, stream);
     } else {
-        if (unit && inject)
-            combine_norm_encode_kernel<true, true, 256><<<m, 256, 0, stream>>>(
-                o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j);
-        else if (unit && !inject)
-            combine_norm_encode_kernel<true, false, 256><<<m, 256, 0, stream>>>(
-                o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j);
-        else if (!unit && inject)
-            combine_norm_encode_kernel<false, true, 256><<<m, 256, 0, stream>>>(
-                o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j);
+        // Above M=2048, input + updated exceeds 128 MiB L2; stream read-once inputs so
+        // updated_residual and down codes stay L2-resident for the down and up projections.
+        const auto run_cne = [&]<bool StreamInputs>() {
+            if (unit && inject)
+                combine_norm_encode_kernel<true, true, StreamInputs, 256><<<m, 256, 0, stream>>>(
+                    o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j);
+            else if (unit && !inject)
+                combine_norm_encode_kernel<true, false, StreamInputs, 256><<<m, 256, 0, stream>>>(
+                    o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j);
+            else if (!unit && inject)
+                combine_norm_encode_kernel<false, true, StreamInputs, 256><<<m, 256, 0, stream>>>(
+                    o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j);
+            else
+                combine_norm_encode_kernel<false, false, StreamInputs, 256><<<m, 256, 0, stream>>>(
+                    o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j);
+        };
+        if (m > 2048)
+            run_cne.template operator()<true>();
         else
-            combine_norm_encode_kernel<false, false, 256><<<m, 256, 0, stream>>>(
-                o, iw, s.encoded.codes, s.encoded.scales, inv_rms, next_j);
+            run_cne.template operator()<false>();
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1469,7 +1471,7 @@ void launch_fused_h2048(Weights w, hc::Operands o, Tensor& out, Tensor* j, Memor
     const LinearBf16Output down_out{s.u, kRank};
     const auto down_op = fp8_a8_operands(w.down.weight, s.encoded, m);
     const int columns  = encoded_cols(m, up_token_tile(p.up));
-    const bool pro6000 = e.multiprocessor_count() >= kRtxPro6000Sm;
+    const int wave_sm  = select_wave_sm(e.multiprocessor_count());
     bool up_encoded    = false;
     const auto run_tma = [&]<class Schedule>() {
         if (try_launch_split_k_down_and_encode_up<Schedule, kRank>(down_op, down_out, s.encoded,
@@ -1481,32 +1483,27 @@ void launch_fused_h2048(Weights w, hc::Operands o, Tensor& out, Tensor* j, Memor
                                         s.encoded.partials);
     };
     if (p.down == DownSchedule::A8Medium) {
-        if (pro6000)
-            run_tma.template operator()<FusedDownMedium<2 * kRtxPro6000Sm>>();
-        else
+        if (wave_sm == kRtxPro4500Sm)
+            run_tma.template operator()<FusedDownMedium<2 * kRtxPro4500Sm>>();
+        else if (wave_sm == kRtx5090Sm)
             run_tma.template operator()<FusedDownMedium<2 * kRtx5090Sm>>();
-    } else {
-        if (pro6000)
-            run_tma.template operator()<FusedDownWide<kRtxPro6000Sm>>();
         else
+            run_tma.template operator()<FusedDownMedium<2 * kRtxPro6000Sm>>();
+    } else {
+        if (wave_sm == kRtxPro4500Sm)
+            run_tma.template operator()<FusedDownWide<kRtxPro4500Sm>>();
+        else if (wave_sm == kRtx5090Sm)
             run_tma.template operator()<FusedDownWide<kRtx5090Sm>>();
+        else
+            run_tma.template operator()<FusedDownWide<kRtxPro6000Sm>>();
     }
 
     if (!up_encoded) {
         encode_up<kRank><<<columns, 256, 0, stream>>>(s.u, s.encoded.codes, s.encoded.scales, m);
         CUDA_CHECK(cudaGetLastError());
     }
-    const auto up_op  = fp8_a8_operands(w.up.weight, s.encoded, columns);
-    const auto run_up = [&]<class Schedule>() {
-        launch_fp8_a8_mma<Schedule>(up_op, up_out, FusedA8UpEpilogue{}, stream,
-                                    StreamRows<kWidth, Schedule::kBlockRows / 4>{});
-    };
-    if (p.up == UpSchedule::Medium)
-        run_up.template operator()<FusedUpMedium>();
-    else if (p.up == UpSchedule::WideRows)
-        run_up.template operator()<FusedUpWideRows>();
-    else
-        run_up.template operator()<FusedUpWide>();
+    const auto up_op = fp8_a8_operands(w.up.weight, s.encoded, columns);
+    up_tma::launch_stream_up_tma<FusedUpTma64x128, kWidth, kRank, true>(up_op, up_out, stream);
 }
 
 } // namespace ninfer::ops::detail::hc::mix::fp8

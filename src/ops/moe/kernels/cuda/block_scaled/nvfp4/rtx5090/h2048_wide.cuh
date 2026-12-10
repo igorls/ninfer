@@ -340,22 +340,31 @@ __global__ __launch_bounds__(256, 2) void grouped_a16_down(
 }
 
 // Deterministic fixed-expert-rank (j = 0..7) reduction helper.
+template <bool Bf16Contributions = false>
 __device__ __forceinline__ float routed_sum_deterministic(int token, int row, const Storage& s,
                                                           const float* coefficients) {
-    if (!s.contributions) return 0.0F;
+    if constexpr (Bf16Contributions) {
+        if (!s.contributions_bf16) return 0.0F;
+    } else {
+        if (!s.contributions) return 0.0F;
+    }
     float value = 0.0F;
 #pragma unroll
     for (int j = 0; j < K; ++j) {
         const int a = token * K + j;
         const int c = s.groups.inverse[a];
         if (c >= 0) {
-            value = fmaf(coefficients[a], s.contributions[std::int64_t(c) * H + row], value);
+            const float contrib =
+                Bf16Contributions
+                    ? __bfloat162float(s.contributions_bf16[std::int64_t(c) * H + row])
+                    : s.contributions[std::int64_t(c) * H + row];
+            value = fmaf(coefficients[a], contrib, value);
         }
     }
     return value;
 }
 
-template <class Output>
+template <class Output, bool Bf16Contributions = false>
 __global__ void reduce_contributions(Storage s, const float* coefficients, Output output,
                                      int elements) {
     pdl::wait_for_dependencies();
@@ -365,8 +374,9 @@ __global__ void reduce_contributions(Storage s, const float* coefficients, Outpu
         const int token = i / H;
         const int row   = i % H;
         const bool live = output.is_live(token);
-        output.store(i, output.initial(i, live) + routed_sum_deterministic(token, row, s,
-                                                                           coefficients),
+        output.store(i,
+                     output.initial(i, live) +
+                         routed_sum_deterministic<Bf16Contributions>(token, row, s, coefficients),
                      live);
     }
 }
@@ -376,8 +386,13 @@ __global__ void reduce_contributions(Storage s, const float* coefficients, Outpu
 // token's output is bit-exact invariant across tile widths (Rows/Columns/BK) and prefill chunks.
 // For Fp8RowSharedMatrix, stages raw FP8 codes asynchronously via 16-byte cp.async into SMEM and
 // widens in registers via CUDA 13.3 native PTX cvt.rn.bf16x2.e4m3x2 right before mma_bf16.
-template <bool Gate, int Columns, int Rows, int BK, int Stages, class SharedMatrix, class Output>
-__global__ __launch_bounds__(128, 2) void wide_shared_mma(
+template <bool Gate, int Columns, int Rows, int BK, int Stages, class SharedMatrix, class Output,
+          bool Bf16Contributions = false, int RowWarpsOverride = 0, int ColWarpsOverride = 0,
+          int MinBlocksOverride = 0>
+__global__ __launch_bounds__(
+    (RowWarpsOverride > 0 ? RowWarpsOverride * ColWarpsOverride : 4) * 32,
+    MinBlocksOverride > 0 ? MinBlocksOverride : 2)
+void wide_shared_mma(
     const __nv_bfloat16* x, SharedMatrix weights, Storage storage, const float* coefficients,
     const float* beta, Output output, int tokens, const __nv_bfloat16* control = nullptr,
     float* scores = nullptr, float* shared_gate = nullptr, TokenValidity validity = {}) {
@@ -385,14 +400,19 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
     constexpr int BN          = Columns;
     constexpr int KDim        = Gate ? H : I;
     constexpr int Planes      = Gate ? 1 : 2;
-    constexpr int RowWarps    = Gate ? (Rows / 16) : (Rows == 16 ? 1 : 2);
-    constexpr int ColWarps    = 4 / RowWarps;
+    constexpr int RowWarps    = RowWarpsOverride > 0
+                                    ? RowWarpsOverride
+                                    : (Gate ? (Rows / 16) : (Rows == 16 ? 1 : 2));
+    constexpr int ColWarps    = ColWarpsOverride > 0 ? ColWarpsOverride : (4 / RowWarps);
+    constexpr int kWarps      = RowWarps * ColWarps;
+    constexpr int kThreads    = kWarps * 32;
     constexpr int WarpColumns = BN / ColWarps;
     constexpr int NT          = WarpColumns / 8;
-    constexpr int MPerWarp    = Gate ? 2 : (Rows / (RowWarps * 16));
+    constexpr int MPerWarp    = Gate ? (2 * (Rows / (RowWarps * 16))) : (Rows / (RowWarps * 16));
+    constexpr int MBranch     = Gate ? (Rows / (RowWarps * 16)) : MPerWarp;
     constexpr int WeightRows  = Gate ? (2 * Rows) : Rows;
     constexpr int RouteRows   = IsBf16 ? WeightRows : Rows;
-    constexpr int MRoute      = IsBf16 ? 2 : 1;
+    constexpr int MRoute      = IsBf16 ? (2 * MBranch) : MBranch;
     constexpr int kSteps      = KDim / BK;
     constexpr int kFp8Stride  = BK;
     constexpr int kWsStageBytes =
@@ -403,7 +423,7 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
 
     static_assert(BK == 64 || BK == 128);
     static_assert(KDim % BK == 0 && kSteps >= Stages && Stages >= 2);
-    static_assert(RowWarps == 1 || RowWarps == 2);
+    static_assert(Rows % (RowWarps * 16) == 0);
     static_assert(BN % ColWarps == 0 && WarpColumns % 8 == 0);
     static_assert(Stages * (kWsStageBytes + Planes * BN * BK * 2) <= 49152,
                   "wide_shared_mma static SMEM must stay within 48 KiB");
@@ -422,8 +442,8 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
 
     const int lane         = threadIdx.x & 31;
     const int warp         = threadIdx.x >> 5;
-    const int wm           = (RowWarps == 1) ? 0 : (warp & 1);
-    const int wn           = (RowWarps == 1) ? warp : (warp >> 1);
+    const int wm           = warp % RowWarps;
+    const int wn           = warp / RowWarps;
     const bool shared_only = control && !scores;
     const int route_blocks = Gate && control ? (shared_only ? 1 : (E + RouteRows) / RouteRows) : 0;
     const bool route       = static_cast<int>(blockIdx.x) < route_blocks;
@@ -434,14 +454,10 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
 
     auto* h = storage.shared_activation_bf16;
 
-    if constexpr (Gate) {
-        if (!threadIdx.x) pdl::trigger_dependents();
-    }
-
     const auto stage = [&](int s, int kt) {
         if (Gate && route) {
             auto* ws_bf16 = reinterpret_cast<__nv_bfloat16*>(ws_raw[s]);
-            for (int task = threadIdx.x; task < RouteRows * (BK / 8); task += 128) {
+            for (int task = threadIdx.x; task < RouteRows * (BK / 8); task += kThreads) {
                 const int row    = task / (BK / 8);
                 const int k      = (task % (BK / 8)) * 8;
                 const int wr     = row0 + row;
@@ -452,7 +468,7 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
             }
         } else if constexpr (IsBf16) {
             auto* ws_bf16 = reinterpret_cast<__nv_bfloat16*>(ws_raw[s]);
-            for (int task = threadIdx.x; task < WeightRows * (BK / 8); task += 128) {
+            for (int task = threadIdx.x; task < WeightRows * (BK / 8); task += kThreads) {
                 const int row   = task / (BK / 8);
                 const int k     = (task % (BK / 8)) * 8;
                 const int wr    = row0 + (Gate ? (row < Rows ? row : row - Rows + I) : row);
@@ -462,7 +478,7 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
             }
         } else {
             auto* ws_fp8 = ws_raw[s];
-            for (int task = threadIdx.x; task < WeightRows * (BK / 16); task += 128) {
+            for (int task = threadIdx.x; task < WeightRows * (BK / 16); task += kThreads) {
                 const int row   = task / (BK / 16);
                 const int k     = (task % (BK / 16)) * 16;
                 const int wr    = row0 + (Gate ? (row < Rows ? row : row - Rows + I) : row);
@@ -472,7 +488,7 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
             }
         }
 
-        for (int task = threadIdx.x; task < BN * (BK / 8); task += 128) {
+        for (int task = threadIdx.x; task < BN * (BK / 8); task += kThreads) {
             const int row   = task / (BK / 8);
             const int k     = (task % (BK / 8)) * 8;
             const int token = token0 + row;
@@ -506,7 +522,8 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
 #pragma unroll
                 for (int m = 0; m < MPerWarp; ++m) {
                     const int base_row =
-                        Gate ? (wm * 16 + m * Rows) : (wm * (MPerWarp * 16) + m * 16);
+                        Gate ? ((m / MBranch) * Rows + (wm * MBranch + (m % MBranch)) * 16)
+                             : (wm * (MPerWarp * 16) + m * 16);
                     const int row = base_row + (lane & 7) + (((lane >> 3) & 1) * 8);
                     const int k   = ki * 16 + (lane >> 4) * 8;
                     common::ldmatrix_x4(
@@ -517,7 +534,7 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
                 const auto* ws_bf16 = reinterpret_cast<const __nv_bfloat16*>(ws_raw[s]);
 #pragma unroll
                 for (int m = 0; m < MRoute; ++m) {
-                    const int base_row = wm * 16 + m * Rows;
+                    const int base_row = (m / MBranch) * Rows + (wm * MBranch + (m % MBranch)) * 16;
                     const int row      = base_row + (lane & 7) + (((lane >> 3) & 1) * 8);
                     const int k        = ki * 16 + (lane >> 4) * 8;
                     common::ldmatrix_x4(
@@ -543,7 +560,8 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
 #pragma unroll
                     for (int m = 0; m < MPerWarp; ++m) {
                         const int base_row =
-                            Gate ? (wm * 16 + m * Rows) : (wm * (MPerWarp * 16) + m * 16);
+                            Gate ? ((m / MBranch) * Rows + (wm * MBranch + (m % MBranch)) * 16)
+                                 : (wm * (MPerWarp * 16) + m * 16);
                         const int row = base_row + (lane & 7) + (((lane >> 3) & 1) * 8);
                         common::ldmatrix_x2(
                             u0[m], u1[m],
@@ -562,27 +580,66 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
                     a[m][3] = common::fp8_e4m3x2_to_bf16x2_bits(p1_hi >> shift);
                 }
             }
+            if constexpr (NT % 2 == 0) {
+                // Pair two adjacent 8-column B tiles into a single ldmatrix_x4 (halving B SMEM loads).
 #pragma unroll
-            for (int n = 0; n < NT; ++n) {
-                const int row = wn * WarpColumns + n * 8 + (lane & 7);
-                const int k   = ki * 16 + ((lane >> 3) & 1) * 8;
+                for (int n = 0; n < NT; n += 2) {
+                    const int row = wn * WarpColumns + n * 8 + (lane & 7) + ((lane >> 4) * 8);
+                    const int k   = ki * 16 + ((lane >> 3) & 1) * 8;
 #pragma unroll
-                for (int p = 0; p < Planes; ++p) {
-                    unsigned b[2];
-                    common::ldmatrix_x2(
-                        b[0], b[1],
-                        common::smem_addr(xs[s][p] + row * BK + swizzle_bf16(row, k)));
-                    if (!IsBf16 && Gate && route) {
+                    for (int p = 0; p < Planes; ++p) {
+                        unsigned b0[2], b1[2];
+                        common::ldmatrix_x4(
+                            b0[0], b0[1], b1[0], b1[1],
+                            common::smem_addr(xs[s][p] + row * BK + swizzle_bf16(row, k)));
+                        if (!IsBf16 && Gate && route) {
 #pragma unroll
-                        for (int m = 0; m < MRoute; ++m) {
-                            common::mma_bf16(acc[m][n][0], acc[m][n][1], acc[m][n][2], acc[m][n][3],
-                                             a[m][0], a[m][1], a[m][2], a[m][3], b[0], b[1]);
+                            for (int m = 0; m < MRoute; ++m) {
+                                common::mma_bf16(acc[m][n][0], acc[m][n][1], acc[m][n][2],
+                                                 acc[m][n][3], a[m][0], a[m][1], a[m][2], a[m][3],
+                                                 b0[0], b0[1]);
+                                common::mma_bf16(acc[m][n + 1][0], acc[m][n + 1][1],
+                                                 acc[m][n + 1][2], acc[m][n + 1][3], a[m][0],
+                                                 a[m][1], a[m][2], a[m][3], b1[0], b1[1]);
+                            }
+                        } else {
+#pragma unroll
+                            for (int m = 0; m < MPerWarp; ++m) {
+                                common::mma_bf16(acc[m][n][0], acc[m][n][1], acc[m][n][2],
+                                                 acc[m][n][3], a[m][0], a[m][1], a[m][2], a[m][3],
+                                                 b0[0], b0[1]);
+                                common::mma_bf16(acc[m][n + 1][0], acc[m][n + 1][1],
+                                                 acc[m][n + 1][2], acc[m][n + 1][3], a[m][0],
+                                                 a[m][1], a[m][2], a[m][3], b1[0], b1[1]);
+                            }
                         }
-                    } else {
+                    }
+                }
+            } else {
 #pragma unroll
-                        for (int m = 0; m < MPerWarp; ++m) {
-                            common::mma_bf16(acc[m][n][0], acc[m][n][1], acc[m][n][2], acc[m][n][3],
-                                             a[m][0], a[m][1], a[m][2], a[m][3], b[0], b[1]);
+                for (int n = 0; n < NT; ++n) {
+                    const int row = wn * WarpColumns + n * 8 + (lane & 7);
+                    const int k   = ki * 16 + ((lane >> 3) & 1) * 8;
+#pragma unroll
+                    for (int p = 0; p < Planes; ++p) {
+                        unsigned b[2];
+                        common::ldmatrix_x2(
+                            b[0], b[1],
+                            common::smem_addr(xs[s][p] + row * BK + swizzle_bf16(row, k)));
+                        if (!IsBf16 && Gate && route) {
+#pragma unroll
+                            for (int m = 0; m < MRoute; ++m) {
+                                common::mma_bf16(acc[m][n][0], acc[m][n][1], acc[m][n][2],
+                                                 acc[m][n][3], a[m][0], a[m][1], a[m][2], a[m][3],
+                                                 b[0], b[1]);
+                            }
+                        } else {
+#pragma unroll
+                            for (int m = 0; m < MPerWarp; ++m) {
+                                common::mma_bf16(acc[m][n][0], acc[m][n][1], acc[m][n][2],
+                                                 acc[m][n][3], a[m][0], a[m][1], a[m][2], a[m][3],
+                                                 b[0], b[1]);
+                            }
                         }
                     }
                 }
@@ -598,6 +655,10 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
     common::cp_wait<0>();
 
     if constexpr (Gate) {
+        // Trigger downstream route selection after the GEMM mainloop so idle dependent CTAs
+        // do not compete for SM residency during the K-loop while still hiding launch latency
+        // behind the epilogue stores.
+        if (!threadIdx.x) pdl::trigger_dependents();
         if (route) {
 #pragma unroll
             for (int n = 0; n < NT; ++n) {
@@ -607,7 +668,9 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
                     if (token >= tokens) continue;
 #pragma unroll
                     for (int m = 0; m < MRoute; ++m) {
-                        const int row = row0 + wm * 16 + m * Rows + (lane >> 2) + (v / 2) * 8;
+                        const int row = row0 + (m / MBranch) * Rows +
+                                        (wm * MBranch + (m % MBranch)) * 16 + (lane >> 2) +
+                                        (v / 2) * 8;
                         if (row < E + 1) {
                             if (shared_only) {
                                 shared_gate[token] =
@@ -624,13 +687,16 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
             }
             return;
         }
-        // Hoist per-row scales once outside the token loop (each lane owns 2 rows: r_lo and r_hi).
-        const int r_lo    = row0 + wm * 16 + (lane >> 2);
-        const int r_hi    = r_lo + 8;
-        const float sg_lo = weights.row_scale(r_lo);
-        const float su_lo = weights.row_scale(r_lo + I);
-        const float sg_hi = weights.row_scale(r_hi);
-        const float su_hi = weights.row_scale(r_hi + I);
+        // Hoist per-row scales once outside the token loop.
+        float sg_lo[MBranch], su_lo[MBranch], sg_hi[MBranch], su_hi[MBranch];
+#pragma unroll
+        for (int mb = 0; mb < MBranch; ++mb) {
+            const int r_lo = row0 + (wm * MBranch + mb) * 16 + (lane >> 2);
+            sg_lo[mb]      = weights.row_scale(r_lo);
+            su_lo[mb]      = weights.row_scale(r_lo + I);
+            sg_hi[mb]      = weights.row_scale(r_lo + 8);
+            su_hi[mb]      = weights.row_scale(r_lo + 8 + I);
+        }
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
 #pragma unroll
@@ -638,15 +704,19 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
                 const int token = token0 + wn * WarpColumns + n * 8 + (lane & 3) * 2 + (v & 1);
                 if (token >= tokens) continue;
                 const bool hi_row = (v >= 2);
-                const int row     = hi_row ? r_hi : r_lo;
-                const float g_val = acc[0][n][v] * (hi_row ? sg_hi : sg_lo);
-                const float u_val = acc[1][n][v] * (hi_row ? su_hi : su_lo);
-                const float value = common::silu(g_val) * u_val;
-                const auto hi     = __float2bfloat16_rn(value);
-                const int index   = token * I + row;
-                h[index]          = hi;
-                h[std::int64_t(tokens) * I + index] =
-                    __float2bfloat16_rn(value - __bfloat162float(hi));
+#pragma unroll
+                for (int mb = 0; mb < MBranch; ++mb) {
+                    const int row =
+                        row0 + (wm * MBranch + mb) * 16 + (lane >> 2) + (hi_row ? 8 : 0);
+                    const float g_val = acc[mb][n][v] * (hi_row ? sg_hi[mb] : sg_lo[mb]);
+                    const float u_val = acc[MBranch + mb][n][v] * (hi_row ? su_hi[mb] : su_lo[mb]);
+                    const float value = common::silu(g_val) * u_val;
+                    const auto hi     = __float2bfloat16_rn(value);
+                    const int index   = token * I + row;
+                    h[index]          = hi;
+                    h[std::int64_t(tokens) * I + index] =
+                        __float2bfloat16_rn(value - __bfloat162float(hi));
+                }
             }
         }
     } else {
@@ -669,13 +739,16 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
             for (int c = 0; c < 2; ++c) {
                 const int token = token0 + wn * WarpColumns + n * 8 + (lane & 3) * 2 + c;
                 if (token >= tokens) continue;
-                const bool live = output.is_live(token);
-                const float bt  = beta[token];
+                const bool live        = output.is_live(token);
+                const float bt         = beta[token];
+                const bool has_contrib = Bf16Contributions
+                                             ? (storage.contributions_bf16 != nullptr)
+                                             : (storage.contributions != nullptr);
                 // Load this token's K=8 route indices & coefficients ONCE across all owned rows.
                 int inv[K];
                 float coeff[K];
                 unsigned mask_bits = 0U;
-                if (storage.contributions) {
+                if (has_contrib) {
 #pragma unroll
                     for (int j = 0; j < K; ++j) {
                         const int a = token * K + j;
@@ -686,47 +759,87 @@ __global__ __launch_bounds__(128, 2) void wide_shared_mma(
                         }
                     }
                 }
+                // Iterate j outside (m, half) so all 4 contiguous 16B rows of
+                // contributions[inv[j] * H + ...] hit the same cache line back-to-back while
+                // preserving exact j = 0..K-1 accumulation order per output element.
+                if constexpr (std::is_same_v<Output, Split3BfloatResult>) {
+                    float r1[MPerWarp][2]{};
+                    float r0[MPerWarp][2]{};
+                    if (has_contrib) {
 #pragma unroll
-                for (int half = 0; half < 2; ++half) {
-                    const int v = half * 2 + c;
+                        for (int j = 0; j < K; ++j) {
+                            if (inv[j] < 0) continue;
+                            const std::int64_t base =
+                                std::int64_t(inv[j]) * H + row0 + wm * (MPerWarp * 16) +
+                                (lane >> 2);
+                            const float wj    = coeff[j];
+                            const bool is_one = ((mask_bits >> j) & 1U) != 0U;
 #pragma unroll
-                    for (int m = 0; m < MPerWarp; ++m) {
-                        const int row =
-                            row0 + wm * (MPerWarp * 16) + m * 16 + (lane >> 2) + half * 8;
-                        const std::int64_t i = std::int64_t(token) * H + row;
-                        const float sc       = half ? scale_hi[m] : scale_lo[m];
-                        if constexpr (std::is_same_v<Output, Split3BfloatResult>) {
-                            float r1 = 0.0F, r0 = 0.0F;
-                            if (storage.contributions) {
+                            for (int m = 0; m < MPerWarp; ++m) {
 #pragma unroll
-                                for (int j = 0; j < K; ++j) {
-                                    if (inv[j] >= 0) {
-                                        const float contrib =
-                                            storage.contributions[std::int64_t(inv[j]) * H + row];
-                                        if ((mask_bits >> j) & 1U) {
-                                            r1 = fmaf(coeff[j], contrib, r1);
-                                        } else {
-                                            r0 = fmaf(coeff[j], contrib, r0);
-                                        }
+                                for (int half = 0; half < 2; ++half) {
+                                    const std::int64_t idx = base + m * 16 + half * 8;
+                                    const float contrib =
+                                        Bf16Contributions
+                                            ? __bfloat162float(storage.contributions_bf16[idx])
+                                            : storage.contributions[idx];
+                                    if (is_one) {
+                                        r1[m][half] = fmaf(wj, contrib, r1[m][half]);
+                                    } else {
+                                        r0[m][half] = fmaf(wj, contrib, r0[m][half]);
                                     }
                                 }
                             }
-                            output.store3(i, bt * (acc[m][n][v] * sc), r1, r0, live);
-                        } else {
-                            float routed = 0.0F;
-                            if (storage.contributions) {
+                        }
+                    }
 #pragma unroll
-                                for (int j = 0; j < K; ++j) {
-                                    if (inv[j] >= 0) {
-                                        routed = fmaf(
-                                            coeff[j],
-                                            storage.contributions[std::int64_t(inv[j]) * H + row],
-                                            routed);
-                                    }
+                    for (int half = 0; half < 2; ++half) {
+                        const int v = half * 2 + c;
+#pragma unroll
+                        for (int m = 0; m < MPerWarp; ++m) {
+                            const int row =
+                                row0 + wm * (MPerWarp * 16) + m * 16 + (lane >> 2) + half * 8;
+                            const std::int64_t i = std::int64_t(token) * H + row;
+                            const float sc       = half ? scale_hi[m] : scale_lo[m];
+                            output.store3(i, bt * (acc[m][n][v] * sc), r1[m][half], r0[m][half],
+                                          live);
+                        }
+                    }
+                } else {
+                    float routed[MPerWarp][2]{};
+                    if (has_contrib) {
+#pragma unroll
+                        for (int j = 0; j < K; ++j) {
+                            if (inv[j] < 0) continue;
+                            const std::int64_t base =
+                                std::int64_t(inv[j]) * H + row0 + wm * (MPerWarp * 16) +
+                                (lane >> 2);
+                            const float wj = coeff[j];
+#pragma unroll
+                            for (int m = 0; m < MPerWarp; ++m) {
+#pragma unroll
+                                for (int half = 0; half < 2; ++half) {
+                                    const std::int64_t idx = base + m * 16 + half * 8;
+                                    const float contrib =
+                                        Bf16Contributions
+                                            ? __bfloat162float(storage.contributions_bf16[idx])
+                                            : storage.contributions[idx];
+                                    routed[m][half] = fmaf(wj, contrib, routed[m][half]);
                                 }
                             }
+                        }
+                    }
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        const int v = half * 2 + c;
+#pragma unroll
+                        for (int m = 0; m < MPerWarp; ++m) {
+                            const int row =
+                                row0 + wm * (MPerWarp * 16) + m * 16 + (lane >> 2) + half * 8;
+                            const std::int64_t i = std::int64_t(token) * H + row;
+                            const float sc       = half ? scale_hi[m] : scale_lo[m];
                             output.store(i,
-                                         output.initial(i, live) + routed +
+                                         output.initial(i, live) + routed[m][half] +
                                              bt * (acc[m][n][v] * sc),
                                          live);
                         }

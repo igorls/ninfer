@@ -38,8 +38,7 @@ inline int tma_columns(int tokens) {
     if (tokens <= kSingleBlock) return 16;
     if (tokens <= kMediumSmall) return 32;
     if (tokens < kMedium) return 64;
-    if (tokens < kLarge) return 128;
-    return 160;
+    return 128;
 }
 
 inline bool allow_a4(const SwiGLUProfile& profile) {
@@ -87,12 +86,17 @@ struct Storage {
     float* vector_product = nullptr;
 
     // Regime 3 (T>=17) grouping, dynamic TMA work cursors, deterministic contributions, and A4 buffers.
+    // On AllowA4 routes, contributions_bf16 stores packed BF16 expert outputs (halving L2/DRAM
+    // traffic and workspace while keeping FP32 register accumulation in Down and reduction, and
+    // preserving bit-exact wide-row parity from M=24..4096). Non-TMA paths (A16Only, uncalibrated
+    // T<=48, indexed-bank fallback) write FP32 contributions (or BF16 via indexed fallback).
     block_scaled::Groups groups{};
-    int* gate_work_cursor         = nullptr;
-    int* down_work_cursor         = nullptr;
-    int* histograms               = nullptr;
-    float* contributions          = nullptr;
-    std::uint8_t* input_codes     = nullptr;
+    int* gate_work_cursor             = nullptr;
+    int* down_work_cursor             = nullptr;
+    int* histograms                   = nullptr;
+    float* contributions              = nullptr;
+    __nv_bfloat16* contributions_bf16 = nullptr;
+    std::uint8_t* input_codes         = nullptr;
     std::uint8_t* input_scales    = nullptr;
     std::uint8_t* product_codes   = nullptr;
     std::uint8_t* product_scales  = nullptr;
@@ -176,6 +180,11 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
     }
     s.contributions = static_cast<float*>(arena.alloc(DType::FP32, {H, assignments}).data);
     if (allow_a4(profile)) {
+        // Alias BF16 contributions onto the first half of the FP32 contributions buffer on TMA
+        // W4A4: halves Down write and Reduction read L2/DRAM traffic (64 MiB vs 128 MiB at M=2048,
+        // fitting inside PRO 6000's 128 MiB L2 and RTX 5090's 96 MiB L2) while preserving FP32
+        // storage for A16Only, uncalibrated T<=48, and non-affine indexed-bank fallback.
+        s.contributions_bf16 = reinterpret_cast<__nv_bfloat16*>(s.contributions);
         s.input_codes    = bytes(std::size_t(assignments) * (H / 2));
         s.input_scales   = bytes(std::size_t(assignments) * (H / 16));
         s.product_codes  = bytes(std::size_t(assignments) * (I / 2));
