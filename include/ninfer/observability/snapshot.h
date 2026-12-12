@@ -34,6 +34,23 @@ struct RuntimeHostWorkStats {
 
     std::uint64_t stats_publication_ns          = 0;
     std::uint64_t stats_publication_invocations = 0;
+    std::uint64_t reclaim_exec_ns                      = 0;
+    std::uint64_t reclaim_exec_invocations             = 0;
+    std::uint64_t reclaim_admit_ns                     = 0;
+    std::uint64_t reclaim_admit_invocations            = 0;
+    std::uint64_t prepare_semantic_capture_ns          = 0;
+    std::uint64_t prepare_semantic_capture_invocations = 0;
+    std::uint64_t candidates_ns                        = 0;
+    std::uint64_t candidates_invocations               = 0;
+    std::uint64_t reclaim_calls                        = 0;
+    std::uint64_t capture_probes                       = 0;
+    std::uint64_t capture_rejected                     = 0;
+    std::uint64_t capture_preserve_calls               = 0;
+    std::uint64_t start_demote_started                 = 0;
+    std::uint64_t start_demote_deferred                = 0;
+    std::uint64_t start_demote_stale                   = 0;
+    std::uint64_t demotion_tier_stops                  = 0;
+    std::uint64_t demotion_waiting_stops               = 0;
 };
 
 // Monotonic execution counters, boundary-consistent current gauges, and explicitly named last

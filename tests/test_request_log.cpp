@@ -972,23 +972,42 @@ int main() {
                                                               .peak_occupied_bytes = 20ULL << 20}};
     throughput.current.last_selected_frontier_tokens      = 64;
     throughput.current.pressure_spill_pages               = 4;
-    throughput.current.host_work                          = {
-                                 .engine_boundary_ns            = 1000000,
-                                 .session_call_ns               = 2000000,
-                                 .executor_poll_ns              = 3000000,
-                                 .engine_commit_output_ns       = 4000000,
-                                 .engine_maintenance_ns         = 5000000,
-                                 .scheduler_yield_ns            = 300000000,
-                                 .decode_host_ns                = 10000000,
-                                 .decode_scheduler_yield_ns     = 200000000,
-                                 .prefill_host_ns               = 3000000,
-                                 .prefill_scheduler_yield_ns    = 50000000,
-                                 .control_host_ns               = 2000000,
-                                 .control_scheduler_yield_ns    = 50000000,
-                                 .prefill_units                 = 4,
-                                 .control_units                 = 1,
-                                 .stats_publication_ns          = 250000,
-                                 .stats_publication_invocations = 5,
+    throughput.previous.host_work.reclaim_exec_ns          = 100000;
+    throughput.previous.host_work.reclaim_exec_invocations = 1;
+    throughput.previous.host_work.start_demote_started     = 2;
+    throughput.previous.host_work.demotion_tier_stops      = 1;
+    throughput.current.host_work                           = {
+                                  .engine_boundary_ns                   = 1000000,
+                                  .session_call_ns                      = 2000000,
+                                  .executor_poll_ns                     = 3000000,
+                                  .engine_commit_output_ns              = 4000000,
+                                  .engine_maintenance_ns                = 5000000,
+                                  .scheduler_yield_ns                   = 300000000,
+                                  .decode_host_ns                       = 10000000,
+                                  .decode_scheduler_yield_ns            = 200000000,
+                                  .prefill_host_ns                      = 3000000,
+                                  .prefill_scheduler_yield_ns           = 50000000,
+                                  .control_host_ns                      = 2000000,
+                                  .control_scheduler_yield_ns           = 50000000,
+                                  .prefill_units                        = 4,
+                                  .control_units                        = 1,
+                                  .stats_publication_ns                 = 250000,
+                                  .stats_publication_invocations        = 5,
+                                  .reclaim_exec_ns                      = 300000,
+                                  .reclaim_exec_invocations             = 3,
+                                  .reclaim_admit_ns                     = 50000,
+                                  .reclaim_admit_invocations            = 1,
+                                  .prepare_semantic_capture_ns          = 400000,
+                                  .prepare_semantic_capture_invocations = 4,
+                                  .candidates_ns                        = 10000,
+                                  .candidates_invocations               = 2,
+                                  .reclaim_calls                        = 3,
+                                  .capture_probes                       = 5,
+                                  .capture_rejected                     = 3,
+                                  .capture_preserve_calls               = 1,
+                                  .start_demote_started                 = 4,
+                                  .start_demote_deferred                = 1,
+                                  .demotion_tier_stops                  = 2,
     };
     const std::string pretty_throughput = render_throughput(throughput).message;
     failures +=
@@ -1093,6 +1112,21 @@ int main() {
                          .get<double>() -
                      50.0) < 1.0e-12,
         "throughput Host work deltas or normalization are incorrect");
+    const auto& work    = throughput_json.at("host_work");
+    const auto& detail  = work.at("detail_microseconds_per_invocation");
+    const auto& reclaim = work.at("reclaim");
+    failures += check(
+        work.at("detail_invocations").at("reclaim_exec") == 2 &&
+            std::abs(work.at("detail_subset_seconds").at("reclaim_exec").get<double>() - 0.0002) <
+                1.0e-12 &&
+            detail.at("reclaim_exec") == 100.0 && detail.at("reclaim_admit") == 50.0 &&
+            detail.at("prepare_semantic_capture") == 100.0 && detail.at("candidates") == 5.0 &&
+            reclaim.at("reclaim_calls") == 3 && reclaim.at("capture_probes") == 5 &&
+            reclaim.at("capture_rejected") == 3 && reclaim.at("capture_preserve_calls") == 1 &&
+            reclaim.at("start_demote_started") == 2 && reclaim.at("start_demote_deferred") == 1 &&
+            reclaim.at("start_demote_stale") == 0 && reclaim.at("demotion_tier_stops") == 1 &&
+            reclaim.at("demotion_waiting_stops") == 0,
+        "reclaim detail must use interval deltas and separate probes from submissions");
 
     ThroughputReport zero_rounds;
     const Json zero_rounds_json =
@@ -1100,6 +1134,10 @@ int main() {
     failures += check(
         zero_rounds_json.at("decode_batch").at("average_size").is_null() &&
             zero_rounds_json.at("host_work").at("decode_host_microseconds_per_round").is_null() &&
+            zero_rounds_json.at("host_work")
+                .at("detail_microseconds_per_invocation")
+                .at("reclaim_exec")
+                .is_null() &&
             zero_rounds_json.at("host_work")
                 .at("detail_microseconds_per_invocation")
                 .at("stats_publication")

@@ -2171,8 +2171,29 @@ mutually exclusive Host phases as `engine_timing.host_exposed_seconds` and their
 `scheduler_yield_seconds` counts yield/relock time separately. `executor_flush_seconds` repeats
 the `executor_flush` phase already included in `total`. `work_class_seconds` reports Host and
 scheduler-yield times for decode, prefill, and control.
-`detail_subset_seconds` and `detail_invocations` expose stats-publication work; these detail values
-are already contained in a top-level Host phase and must not be added to `total`.
+`detail_subset_seconds`, `detail_invocations`, and `detail_microseconds_per_invocation`
+report worker time inside these operations. The detail times overlap the Host phases above.
+Do not add them to `total` or assume they all belong to the control work class.
+
+| Detail | Measurement boundary |
+|---|---|
+| `stats_publication` | Building a statistics snapshot |
+| `reclaim_exec` | Reclaim for a resident execution unit, including any new cursor setup |
+| `reclaim_admit` | Reclaim after a failed admission or restore reservation, including any new cursor setup |
+| `prepare_semantic_capture` | Processing one offered capture, including skips, retries and preservation. The initial Session query is outside this timer |
+| `candidates` | ResourceManager admission source lookup before lane-specific ordering |
+
+`host_work.reclaim` reports interval counts. `reclaim_calls` counts ResourceManager reclaim
+entries. `capture_probes` counts capture budget quotes, `capture_rejected` the rejected subset,
+and `capture_preserve_calls` preservation attempts. One capture can try multiple quotes.
+`start_demote_started`, `start_demote_deferred` and `start_demote_stale` distinguish submitted
+transactions from retries. `demotion_tier_stops` and `demotion_waiting_stops` count failed
+priority and waiting checks during combining, including headroom attempts. A single transaction
+can cover multiple sources. For actual transfer volumes, use `context_cache.kv_pools[].transfers.d2h`
+(`page_groups`, `copy_operations`) and `context_cache.state_transfers.d2h` (`images`,
+`copy_operations`). Completion can fall in a different interval from submission. The admin
+snapshot exposes cumulative counts and nanoseconds under `host_work`.
+
 Per-round, per-row-round, and per-invocation normalized values are
 `null` when their denominator is zero. Pretty throughput contains nonzero token rates and counts,
 the current running/prefill/decode-ready composition, nonzero waiting/materialization/terminal

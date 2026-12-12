@@ -376,6 +376,16 @@ void EngineCore<Instance>::publish_runtime_stats() {
     phase_range.reset();
     finish_engine_phase(measurement, EngineHostPhase::Maintenance);
     snapshot.host_work = cumulative_stats_.host_work;
+    const auto& reclaim                       = resources_.reclaim_counters();
+    snapshot.host_work.reclaim_calls          = reclaim.reclaim_calls;
+    snapshot.host_work.capture_probes         = reclaim.capture_probes;
+    snapshot.host_work.capture_rejected       = reclaim.capture_rejected;
+    snapshot.host_work.capture_preserve_calls = reclaim.capture_preserve_calls;
+    snapshot.host_work.start_demote_started   = reclaim.start_demote_started;
+    snapshot.host_work.start_demote_deferred  = reclaim.start_demote_deferred;
+    snapshot.host_work.start_demote_stale     = reclaim.start_demote_stale;
+    snapshot.host_work.demotion_tier_stops    = reclaim.demotion_tier_stops;
+    snapshot.host_work.demotion_waiting_stops = reclaim.demotion_waiting_stops;
     snapshot.host_work.prefill_units =
         executions[static_cast<std::size_t>(ExecutionKind::Prefill)].units;
     snapshot.host_work.control_units =
