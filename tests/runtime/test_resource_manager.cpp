@@ -224,8 +224,9 @@ struct Program {
     mutable std::uint64_t score_queries = 0, scored_handles = 0;
     mutable std::uint64_t host_plan_builds     = 0;
     mutable std::uint64_t rebuild_quotes       = 0;
-    mutable std::uint64_t recovery_scans       = 0;
-    mutable std::uint64_t demotion_work_quotes = 0;
+    mutable std::uint64_t recovery_scans           = 0;
+    mutable std::uint64_t recovery_relations_calls = 0;
+    mutable std::uint64_t demotion_work_quotes     = 0;
     mutable PrefixFixture prefixes;
 
     auto checkpoint_prefix(Handle h) const {
@@ -249,6 +250,7 @@ struct Program {
     }
 
     auto recovery_relations(std::span<const ninfer::runtime::PrefixId> ids) const {
+        ++recovery_relations_calls;
         return prefix_relations(ids);
     }
 
@@ -4109,8 +4111,159 @@ void test_reclaim_selection_private_proof_with_disjoint_loss() {
             "multi-step ReclaimSelection with private_proof && disjoint_loss selected wrong victims");
 }
 
+void test_saturated_host_combines_cold_demotions_and_protects_hot_host() {
+    namespace rt = ninfer::runtime;
+    // Saturated Host: 6 cold Host entries (8B each) + 2 reused/hot Host entries (8B each) = 64B.
+    // Device: 8 cold entries (40+ tokens, 8B demotion each) needing 6 units reclaimed.
+    Fixture f(64);
+    f.program.device_capacity = 512;
+    std::vector<Handle> cold_host, hot_host;
+    for (unsigned i = 0; i < 6; ++i) {
+        const auto h = f.program.add(tokens(8 + i, 500 + i * 31), {f.program.host_block(8)});
+        f.program.contents[h.index].device_state = false;
+        f.program.contents[h.index].main_pages   = 0;
+        f.publish(h);
+        cold_host.push_back(h);
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto h = f.program.add(tokens(4 + i, 900 + i * 37), {f.program.host_block(8)});
+        f.program.contents[h.index].device_state = false;
+        f.program.contents[h.index].main_pages   = 0;
+        f.publish(h);
+        f.use_shared(h);
+        hot_host.push_back(h);
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto h = f.program.add(tokens(40 + i, 2000 + i * 101));
+        f.program.contents[h.index].main_pages     = 0;
+        f.program.contents[h.index].demotion_bytes = 8;
+        f.publish(h);
+    }
+    const auto demand = f.program.pressure(6).demand;
+    auto cursor = f.cache.begin_reclaim(f.program, std::nullopt,
+                                        rt::ReclaimRights{rt::ReclaimPurpose::FreshAdmission, 1});
+    const auto progress = f.cache.reclaim(f.program, f.program.assess(demand), {}, cursor);
+    require(progress == rt::ReclaimProgress::Changed && f.program.assess(demand).feasible(),
+            "saturated-Host batched demotion failed to satisfy 6-unit demand");
+    require(f.program.demotion_submissions == 1 && f.program.demoted.size() == 6,
+            "saturated-Host reclaim did not combine 6 cold demotions into one transaction");
+    require(f.program.released.size() == 6,
+            "saturated-Host batched demotion did not evict exactly 6 cold Host victims");
+    for (const auto h : hot_host) {
+        require(f.program.valid_checkpoint(h),
+                "saturated-Host cold demotion batch evicted a reused/hot Host checkpoint");
+    }
+
+    // Partial cold-Host budget: only 3 cold Host entries + 3 hot Host entries (48B total).
+    // Demand asks for 5 units: cold combining must batch only the 3 cold slots and never touch hot.
+    Fixture partial(48);
+    partial.program.device_capacity = 512;
+    std::vector<Handle> partial_hot;
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto h =
+            partial.program.add(tokens(8 + i, 1500 + i * 29), {partial.program.host_block(8)});
+        partial.program.contents[h.index].device_state = false;
+        partial.program.contents[h.index].main_pages   = 0;
+        partial.publish(h);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto h =
+            partial.program.add(tokens(4 + i, 1900 + i * 41), {partial.program.host_block(8)});
+        partial.program.contents[h.index].device_state = false;
+        partial.program.contents[h.index].main_pages   = 0;
+        partial.publish(h);
+        partial.use_shared(h);
+        partial_hot.push_back(h);
+    }
+    for (unsigned i = 0; i < 6; ++i) {
+        const auto h = partial.program.add(tokens(40 + i, 3000 + i * 103));
+        partial.program.contents[h.index].main_pages     = 0;
+        partial.program.contents[h.index].demotion_bytes = 8;
+        partial.publish(h);
+    }
+    const auto p_demand = partial.program.pressure(5).demand;
+    auto p_cursor = partial.cache.begin_reclaim(
+        partial.program, std::nullopt, rt::ReclaimRights{rt::ReclaimPurpose::Execution, 1});
+    const auto p_progress =
+        partial.cache.reclaim(partial.program, partial.program.assess(p_demand), {}, p_cursor);
+    require(p_progress == rt::ReclaimProgress::Changed &&
+                partial.program.demotion_submissions == 1 && partial.program.demoted.size() == 3 &&
+                partial.program.released.size() == 3,
+            "saturated-Host combining did not stop cleanly at cold Host capacity");
+    for (const auto h : partial_hot) {
+        require(partial.program.valid_checkpoint(h),
+                "partial cold-Host batching evicted a reused/hot Host checkpoint");
+    }
+}
+
+void test_cached_relations_subset_projection_matches_fresh_oracle() {
+    namespace rt = ninfer::runtime;
+    // Build identical prefix trees (root -> mid + mid_alias -> leaf_a / leaf_b, plus sibling)
+    // in two fixtures: one keeps cached_relations_ across internal-node erasures; the other
+    // computes relations fresh from scratch.
+    auto build = [](Fixture& f) {
+        Key root_tok = tokens(4, 700);
+        Key mid_tok  = root_tok;
+        mid_tok.insert(mid_tok.end(), {11, 12, 13, 14});
+        Key leaf_a_tok = mid_tok;
+        leaf_a_tok.insert(leaf_a_tok.end(), {21, 22, 23, 24});
+        Key leaf_b_tok = mid_tok;
+        leaf_b_tok.insert(leaf_b_tok.end(), {31, 32, 33, 34});
+        Key sib_tok = tokens(6, 800);
+
+        const auto root      = f.program.add(root_tok, {f.program.host_block(8)});
+        const auto mid       = f.program.add(mid_tok, {f.program.host_block(8)});
+        const auto mid_alias =
+            f.program.add(mid_tok, {f.program.host_block(8)}, Role::Continuation);
+        const auto leaf_a    = f.program.add(leaf_a_tok, {f.program.host_block(8)});
+        const auto leaf_b    = f.program.add(leaf_b_tok, {f.program.host_block(8)});
+        const auto sib       = f.program.add(sib_tok, {f.program.host_block(8)});
+        for (const auto h : {root, mid, mid_alias, leaf_a, leaf_b, sib}) {
+            f.program.contents[h.index].device_state = false;
+            f.program.contents[h.index].main_pages   = 0;
+            f.publish(h);
+        }
+        return std::array<Handle, 6>{root, mid, mid_alias, leaf_a, leaf_b, sib};
+    };
+
+    Fixture cached(48);
+    const auto ch = build(cached);
+    // Warm cached_relations_ on full catalog (48B / 48B saturated Host).
+    {
+        auto warm = cached.cache.begin_reclaim(cached.program);
+        (void)cached.cache.host_victims(cached.program, 8, {}, {}, {}, {}, &warm);
+    }
+    const auto rel_calls_before = cached.program.recovery_relations_calls;
+    require(rel_calls_before >= 1, "warmup did not populate cached_relations_");
+
+    // Erase internal parent `mid` and its alias `mid_alias` so leaf_a & leaf_b must reparent to root.
+    // Request 24B (32B occupied / 48B capacity -> 16B free -> needs 8B evicted via ledger).
+    require(cached.program.release_checkpoint(ch[1]) && cached.program.release_checkpoint(ch[2]),
+            "failed to erase internal checkpoints in cached fixture");
+
+    auto c_cursor = cached.cache.begin_reclaim(cached.program);
+    const auto c_victims =
+        cached.cache.host_victims(cached.program, 24, {}, {}, {}, {}, &c_cursor);
+    require(cached.program.recovery_relations_calls == rel_calls_before,
+            "CachedRelations subset projection fell back to session.recovery_relations()");
+
+    // Fresh oracle on the exact same surviving checkpoints (never saw mid / mid_alias).
+    Fixture oracle(48);
+    const auto oh = build(oracle);
+    require(oracle.program.release_checkpoint(oh[1]) && oracle.program.release_checkpoint(oh[2]),
+            "failed to erase internal checkpoints in oracle fixture");
+    auto o_cursor = oracle.cache.begin_reclaim(oracle.program);
+    const auto o_victims =
+        oracle.cache.host_victims(oracle.program, 24, {}, {}, {}, {}, &o_cursor);
+
+    require(c_victims && o_victims && !c_victims->empty() && *c_victims == *o_victims,
+            "CachedRelations subset projection diverged from fresh recovery_relations oracle");
+}
+
 int main() {
     try {
+        test_saturated_host_combines_cold_demotions_and_protects_hot_host();
+        test_cached_relations_subset_projection_matches_fresh_oracle();
         test_subtree_component_loss_matches_oracle_on_fanout_tree();
         test_branched_shared_prefix_reclaim_stays_bounded();
         test_track_a_saturated_host_multi_tree_matches_oracle();

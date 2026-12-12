@@ -24,7 +24,8 @@ void launch_profile(const Tensor& q, const Tensor& k, const Tensor& v,
     constexpr auto kernel = bidirectional_flash_kernel<D, Hq, Hkv, kBr, kBc>;
     if constexpr (kSmemBytes > 48 * 1024) {
         static const auto configured = []() {
-            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            CUDA_CHECK(cudaFuncSetAttribute(bidirectional_flash_kernel<D, Hq, Hkv, kBr, kBc>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
                                             kSmemBytes));
             return true;
         }();

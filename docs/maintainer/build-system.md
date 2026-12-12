@@ -150,6 +150,12 @@ ctest --test-dir build-win -C Release
   memory measurements within the same operating system.
 - The Visual Studio generator can report success after skipping a stale target. Confirm that an
   edited translation unit's object or library timestamp moved before measuring a binary.
+- Visual Studio 18 (MSVC toolset `14.52`) headers currently trigger a `cudafe++` access violation
+  (`0xC0000005`) under CUDA 13.3 on `<__msvc_string_view.hpp>`. Until CUDA updates its front-end
+  for `14.52`, prepend the MSVC `14.44` (`Visual Studio 2022`) STL include directory ahead of
+  `14.52` in `INCLUDE` when building with `14.52` + Ninja, or select the `14.44` / `14.51` toolset.
+- On Linux systems with a small `/tmp` tmpfs (`< 3 GiB`), `nvcc -dlink` on `ninfer_ops` can run out
+  of space; set `TMPDIR` to a larger filesystem when linking.
 
 ## Targets and dependencies
 

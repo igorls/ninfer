@@ -271,8 +271,9 @@ void launch_stream_up_tma(const Fp8A8OperandsT<__nv_bfloat16>& operands, Output 
     const int dynamic     = common::prepare_shared<bytes, kernel, true>();
     common::for_each_token_slice(operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const int blocks = (Width / F) * common::div_up(count, Schedule::kBlockTokens);
-        kernel<<<blocks, Schedule::kThreads, dynamic, stream>>>(descriptors, operands, output,
-                                                                offset, count);
+        stream_up_tma_kernel<Schedule, Width, Rank, Fused, Output>
+            <<<blocks, Schedule::kThreads, dynamic, stream>>>(descriptors, operands, output, offset,
+                                                              count);
         CUDA_CHECK(cudaGetLastError());
     });
 }

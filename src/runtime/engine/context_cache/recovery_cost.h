@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace ninfer::runtime {
@@ -174,17 +175,111 @@ struct RecoveryLedger {
         const bool frozen   = std::any_of(basis.begin(), basis.end(), [](const auto& point) {
             return point.parent || point.equivalent != point.handle;
         });
-        if (!frozen && cached_relations && cached_relations->prefixes.size() == basis.size() &&
-            cached_relations->relations.size() == basis.size() &&
-            std::equal(basis.begin(), basis.end(), cached_relations->prefixes.begin(),
-                       [](const Point& p, PrefixId id) { return p.description->prefix == id; })) {
-            const auto& links = cached_relations->relations;
-            for (std::size_t i = 0; i < basis.size(); ++i) {
-                if (links[i].representative != none)
-                    basis[i].equivalent = basis[links[i].representative].handle;
-                if (links[i].parent != none) basis[i].parent = basis[links[i].parent].handle;
+        if (!frozen && cached_relations && !cached_relations->prefixes.empty() &&
+            cached_relations->prefixes.size() == cached_relations->relations.size()) {
+            const auto& old_prefixes = cached_relations->prefixes;
+            const auto& old_links    = cached_relations->relations;
+            if (old_prefixes.size() == basis.size() &&
+                std::equal(basis.begin(), basis.end(), old_prefixes.begin(),
+                           [](const Point& p, PrefixId id) { return p.description->prefix == id; })) {
+                for (std::size_t i = 0; i < basis.size(); ++i) {
+                    if (old_links[i].representative != none)
+                        basis[i].equivalent = basis[old_links[i].representative].handle;
+                    if (old_links[i].parent != none)
+                        basis[i].parent = basis[old_links[i].parent].handle;
+                }
+                if (export_relations) {
+                    export_relations->prefixes  = old_prefixes;
+                    export_relations->relations = old_links;
+                }
+                return;
             }
-            return;
+            if (!basis.empty()) {
+                struct PrefixIdHash {
+                    std::size_t operator()(PrefixId id) const noexcept {
+                        std::size_t h = reinterpret_cast<std::uintptr_t>(id.owner);
+                        h ^= static_cast<std::size_t>(id.index) + 0x9e3779b97f4a7c15ULL +
+                             (h << 6) + (h >> 2);
+                        h ^= static_cast<std::size_t>(id.generation) + 0x9e3779b97f4a7c15ULL +
+                             (h << 6) + (h >> 2);
+                        return h;
+                    }
+                };
+                std::unordered_map<PrefixId, std::uint32_t, PrefixIdHash> old_map;
+                old_map.reserve(old_prefixes.size() * 2);
+                for (std::uint32_t j = 0; j < old_prefixes.size(); ++j)
+                    old_map.try_emplace(old_prefixes[j], j);
+                std::vector<std::uint32_t> old_idx(basis.size());
+                bool all_found = true;
+                for (std::size_t i = 0; i < basis.size(); ++i) {
+                    const auto it = old_map.find(basis[i].description->prefix);
+                    if (it == old_map.end()) {
+                        all_found = false;
+                        break;
+                    }
+                    old_idx[i] = it->second;
+                }
+                if (all_found) {
+                    const auto canonical_old = [&](std::uint32_t u) {
+                        while (old_links[u].representative != none &&
+                               old_links[u].representative != u)
+                            u = old_links[u].representative;
+                        return u;
+                    };
+                    std::vector<std::uint32_t> first_new_in_class(old_prefixes.size(), none);
+                    for (std::uint32_t i = 0; i < basis.size(); ++i) {
+                        const auto c = canonical_old(old_idx[i]);
+                        if (first_new_in_class[c] == none) first_new_in_class[c] = i;
+                    }
+                    std::vector<std::uint32_t> surviving_parent(old_prefixes.size(), none);
+                    std::vector<std::uint8_t> parent_state(old_prefixes.size(), 0);
+                    std::vector<std::uint32_t> path;
+                    const auto find_surviving_parent = [&](std::uint32_t c) -> std::uint32_t {
+                        if (parent_state[c]) return surviving_parent[c];
+                        path.clear();
+                        std::uint32_t cur = old_links[c].parent;
+                        std::uint32_t ans = none;
+                        while (cur != none) {
+                            cur = canonical_old(cur);
+                            if (first_new_in_class[cur] != none) {
+                                ans = first_new_in_class[cur];
+                                break;
+                            }
+                            if (parent_state[cur]) {
+                                ans = surviving_parent[cur];
+                                break;
+                            }
+                            path.push_back(cur);
+                            cur = old_links[cur].parent;
+                        }
+                        for (const auto node : path) {
+                            surviving_parent[node] = ans;
+                            parent_state[node]     = 1;
+                        }
+                        surviving_parent[c] = ans;
+                        parent_state[c]     = 1;
+                        return ans;
+                    };
+                    if (export_relations) {
+                        export_relations->prefixes.clear();
+                        export_relations->prefixes.reserve(basis.size());
+                        export_relations->relations.clear();
+                        export_relations->relations.reserve(basis.size());
+                    }
+                    for (std::size_t i = 0; i < basis.size(); ++i) {
+                        const auto c   = canonical_old(old_idx[i]);
+                        const auto rep = first_new_in_class[c];
+                        const auto par = find_surviving_parent(c);
+                        basis[i].equivalent = basis[rep].handle;
+                        if (par != none) basis[i].parent = basis[par].handle;
+                        if (export_relations) {
+                            export_relations->prefixes.push_back(basis[i].description->prefix);
+                            export_relations->relations.push_back({rep, par});
+                        }
+                    }
+                    return;
+                }
+            }
         }
         typename Session::RecoveryAccount scratch(session.recovery_budget());
         std::vector<PrefixId> ids;

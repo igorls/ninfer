@@ -364,7 +364,9 @@ public:
                   const ContextDemand&, bool materialize_releases = true) const;
     [[nodiscard]] ContextDemotion
     expand_demotion_for_headroom(const ContextDemotion&, std::uint32_t target_pages,
-                                 const ContextReleaseSet& host_released = {}) const;
+                                 const ContextReleaseSet& host_released = {},
+                                 bool allow_extra_host = false) const;
+    [[nodiscard]] std::uint32_t demotion_kv_pages(const ContextDemotion&) const;
     [[nodiscard]] runtime::ContextStart
     start_demote(const ContextDemotion&, std::span<const CheckpointHandle> host_victims);
     [[nodiscard]] PhysicalUsageSnapshot usage() const noexcept;
