@@ -42,6 +42,35 @@ public:
     using OwnerToken        = ContinuationOwnerToken;
     using Ledger            = RecoveryLedger<Session, Handle>;
 
+    // Worker-local event counts, copied at the same boundary as the host timers.
+    struct ReclaimCounters {
+        std::uint64_t reclaim_calls          = 0;
+        std::uint64_t capture_probes         = 0;
+        std::uint64_t capture_rejected       = 0;
+        std::uint64_t capture_preserve_calls = 0;
+        std::uint64_t start_demote_started   = 0;
+        std::uint64_t start_demote_deferred  = 0;
+        std::uint64_t start_demote_stale     = 0;
+        std::uint64_t demotion_tier_stops    = 0;
+        std::uint64_t demotion_waiting_stops = 0;
+
+        void record_start(ContextStart result) noexcept {
+            switch (result) {
+            case ContextStart::Started:
+                ++start_demote_started;
+                break;
+            case ContextStart::Deferred:
+                ++start_demote_deferred;
+                break;
+            case ContextStart::Stale:
+                ++start_demote_stale;
+                break;
+            }
+        }
+    };
+
+    [[nodiscard]] const ReclaimCounters& reclaim_counters() const noexcept { return counters_; }
+
     using DemandKey = typename decltype(std::declval<const Base&>().prefix_key(0))::value_type;
 
     // Optional writes carry only their own demand evidence. Necessary execution has no
@@ -818,6 +847,7 @@ public:
     [[nodiscard]] ReclaimProgress preserve_capture(Session& session,
                                                    const ContextAssessment& assessment,
                                                    const ReclaimCursor& cursor) const {
+        ++counters_.capture_preserve_calls;
         if (session.has_context_operation()) return ReclaimProgress::Transferring;
         const auto referenced = referenced_handles(session);
         std::vector<Handle> allowed;
@@ -848,6 +878,18 @@ public:
             if (fa.explicit_hint != fb.explicit_hint) return !fa.explicit_hint;
             return fa.order < fb.order;
         });
+        // Placement cannot change before start_demote. Keep only the last exact shape:
+        // repeated equal writes are common and a run of distinct shapes stays linear.
+        std::optional<HostRequirement> last_write;
+        bool last_fits  = false;
+        const auto fits = [&](const HostRequirement& write) {
+            if constexpr (can_cache_host_requirement()) {
+                if (last_write && same_host_requirement(*last_write, write)) return last_fits;
+                last_write = write;
+            }
+            last_fits = session.can_place_host(write);
+            return last_fits;
+        };
         // Every trial is independent until selected. Prefer an affordable complete plan;
         // otherwise grow the cheapest useful partial plan and reprice the whole union.
         for (;;) {
@@ -868,22 +910,24 @@ public:
             };
 
             std::optional<Choice> best;
+            const auto prior_useful =
+                combined ? session.useful_release_bytes(combined->released, assessment) : 0;
             for (const std::size_t i : order) {
                 if (selected[i]) continue;
                 const auto& candidate = plans.demotions[i];
-                if (!session.useful_release_bytes(candidate.released, assessment)) continue;
+                if (!combined && !fits(session.demotion_host_requirements(candidate))) continue;
+                auto useful = session.useful_release_bytes(candidate.released, assessment);
+                if (!useful) continue;
                 auto trial = candidate;
                 if (combined) {
                     const std::array parts{*combined, candidate};
                     trial = session.combine_demotions(parts);
+                    if (!fits(session.demotion_host_requirements(trial))) continue;
+                    useful = session.useful_release_bytes(trial.released, assessment);
                 }
-                if (!session.can_place_host(session.demotion_host_requirements(trial))) continue;
-                const auto useful = session.useful_release_bytes(trial.released, assessment);
                 const bool complete = session.assess(assessment.demand, trial.released).feasible();
                 if (best && best->complete && !complete) continue;
-                if (combined && !complete &&
-                    useful <= session.useful_release_bytes(combined->released, assessment))
-                    continue;
+                if (combined && !complete && useful <= prior_useful) continue;
                 auto facts = combined ? action_facts(session, trial.sources, cursor, evaluation)
                                       : base_facts[i];
                 if (!admits(session, trial.sources, facts, cursor.admission, cursor, evaluation,
@@ -928,6 +972,7 @@ public:
                 continue;
             }
             const auto started = session.start_demote(best->plan, {});
+            counters_.record_start(started);
             if (started == ContextStart::Started) {
                 cursor.ledger->accept(best->plan.sources, {}, best->quote.loss_after,
                                       best->quote.action_cost, best->quote.budgeted);
@@ -1088,7 +1133,11 @@ public:
         const auto action  = action_cost(capture.work);
         const auto gain    = capture_gain(values, cursor, *capture.retained);
         const bool bounded = needs_budget(cursor, removed) || cursor.ledger->bounded_actions;
-        if (!affords_action(cursor, loss, action, gain, bounded)) return {};
+        ++counters_.capture_probes;
+        if (!affords_action(cursor, loss, action, gain, bounded)) {
+            ++counters_.capture_rejected;
+            return {};
+        }
         return ReclaimActionQuote{
             cursor.id, cursor.ledger->revision, {removed.begin(), removed.end()}, loss, action,
             bounded};
@@ -1169,6 +1218,7 @@ public:
 
     [[nodiscard]] ReclaimProgress reclaim(Session& session, const ContextAssessment& assessment,
                                           std::span<const Handle> excluded, ReclaimCursor& cursor) {
+        ++counters_.reclaim_calls;
         if (session.has_context_operation()) return ReclaimProgress::Transferring;
         if (assessment.waiting()) return ReclaimProgress::Deferred;
         const auto current = session.assess(assessment.demand);
@@ -1204,14 +1254,15 @@ public:
             ActionRank rank;
         };
 
-        const bool needs_host_cleanup =
-            std::any_of(plans.demotions.begin(), plans.demotions.end(), [&](const auto& plan) {
-                return !session.can_place_host(session.demotion_host_requirements(plan));
-            });
         const bool existing_host_destination =
             std::any_of(plans.demotions.begin(), plans.demotions.end(),
                         [](const auto& plan) { return plan.host_bytes == 0; });
-        if (needs_host_cleanup && !existing_host_destination &&
+        if (!existing_host_destination &&
+            std::any_of(plans.demotions.begin(), plans.demotions.end(),
+                        [&](const auto& plan) {
+                            return !session.can_place_host(
+                                session.demotion_host_requirements(plan));
+                        }) &&
             session.release_redundant_host(excluded)) {
             cursor.invalidate_evaluation();
             return ReclaimProgress::Changed;
@@ -1468,10 +1519,18 @@ public:
                                                      selected_victims.empty();
                 std::size_t combined_parts         = 1;
                 constexpr std::size_t kMaxCombinedDemotions = 16;
-                const auto exceeds_tier = [](const CacheRetentionPriority& candidate,
-                                             const CacheRetentionPriority& ceiling) {
-                    return candidate.reused() &&
-                           (!ceiling.reused() || candidate.last_demand > ceiling.last_demand);
+                const auto exceeds_waiting                  = [this](auto waiting, auto ceiling) {
+                    if (waiting <= ceiling) return false;
+                    ++counters_.demotion_waiting_stops;
+                    return true;
+                };
+                const auto exceeds_tier = [this](const CacheRetentionPriority& candidate,
+                                                 const CacheRetentionPriority& ceiling) {
+                    if (!candidate.reused() ||
+                        (ceiling.reused() && candidate.last_demand <= ceiling.last_demand))
+                        return false;
+                    ++counters_.demotion_tier_stops;
+                    return true;
                 };
                 const auto host_selection_matches = [&](const std::vector<Handle>& victims) {
                     return victims.empty() ||
@@ -1523,7 +1582,7 @@ public:
                         auto v_facts      = action_facts(session, *victims, cursor, evaluation);
                         const auto v_rank = rank_action(session, *victims, v_facts, 1, evaluation);
                         if (exceeds_tier(v_rank.priority, ceiling) ||
-                            v_rank.waiting > waiting_ceiling)
+                            exceeds_waiting(v_rank.waiting, waiting_ceiling))
                             return false;
                     }
                     if (check_admission_budget && cursor.admission) {
@@ -1578,7 +1637,7 @@ public:
                         ++combined_parts;
                     } else {
                         if (exceeds_tier(more_action.rank.priority, selected_priority) ||
-                            more_action.rank.waiting > action.rank.waiting)
+                            exceeds_waiting(more_action.rank.waiting, action.rank.waiting))
                             break;
                         const std::array parts{plan, more_action.demotion};
                         auto combined = session.combine_demotions(parts);
@@ -1671,8 +1730,8 @@ public:
                             const auto more = next_demotion(cutoff);
                             if (!more) break;
                             const auto& more_action = *pending[*more].action;
-                            if (more_action.rank.priority.reused() ||
-                                more_action.rank.waiting > 0)
+                            if (exceeds_tier(more_action.rank.priority, {}) ||
+                                exceeds_waiting(more_action.rank.waiting, 0U))
                                 break;
                             const auto more_pages = session.demotion_kv_pages(more_action.demotion);
                             if (more_pages == 0 || cur_pages + more_pages > kColdHeadroomPages)
@@ -1733,6 +1792,7 @@ public:
                     session, plan, selected_victims, cursor, evaluation, current, cached_total_loss,
                     selected_host_ready_no_maint);
                 const auto started = session.start_demote(plan, selected_victims);
+                counters_.record_start(started);
                 if (started == ContextStart::Started) {
                     for (const auto victim : selected_victims) {
                         if (session.valid_checkpoint(victim))
@@ -3151,6 +3211,7 @@ private:
         return evaluation.host->selected;
     }
 
+    mutable ReclaimCounters counters_;
     bool enabled_;
     ContextMachineCostModel costs_;
     PrefixIndex<Model> index_;

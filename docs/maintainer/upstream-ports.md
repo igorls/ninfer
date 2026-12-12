@@ -2849,4 +2849,8 @@ Merged into `fork/workstation`:
     `ScopedEvaluation` across reclaim retries in `EngineCore`.
   - MSVC `14.44` `C2326` lambda-capture fixes in `bidirectional/launch.cu` and
     `gated_residual/mix/fp8/rtx5090/up_tma.cuh`.
+  - Track A.2 records execution and admission reclaim, capture processing, candidate lookup,
+    demotion outcomes and batching stops. Capture preservation reuses the last exact Host
+    placement result within one synchronous search and avoids repeated release-credit queries.
+    The existing reuse priority, waiting and admission limits continue to apply.
   - Hardware qualification on live saturated-Host workloads remains pending live server testing.

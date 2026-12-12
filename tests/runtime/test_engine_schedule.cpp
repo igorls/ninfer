@@ -1869,6 +1869,13 @@ void test_bounded_admission_reclaim_yields_to_active_decode() {
             if (trace[i].rfind("decode:", 0) == 0) ++decodes_between_reclaims;
         }
         require(reclaim_count >= 4, "expected both queued admissions to reclaim checkpoints (5b)");
+        const auto work = fx.core->snapshot().runtime.host_work;
+        // One admission reclaim can retire both requested checkpoints in a single call.
+        require(work.reclaim_admit_invocations >= 2 && work.reclaim_admit_ns > 0 &&
+                    work.candidates_invocations > 0 &&
+                    work.reclaim_calls ==
+                        work.reclaim_admit_invocations + work.reclaim_exec_invocations,
+                "queued admission reclaim and source lookups missing from the published snapshot");
         require(decodes_between_reclaims >= 1,
                 "begin_cycle admitted >1 reclaim-requiring request without yielding to decode");
     }

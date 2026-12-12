@@ -117,6 +117,9 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
     if (decision && decision->sequence != *request->sequence) { decision.reset(); }
     typename ResourceManagement::ScopedEvaluation eval_scope;
     while (const auto capture = instance_.session->prepare_capture(*request->sequence)) {
+        const HostDetailScope detail{cumulative_stats_.host_work,
+                                     &RuntimeHostWorkStats::prepare_semantic_capture_ns,
+                                     &RuntimeHostWorkStats::prepare_semantic_capture_invocations};
         if (scheduler_.progress_owner()) {
             instance_.session->skip_capture(*request->sequence);
             eval_scope.reset();
@@ -945,6 +948,7 @@ EngineCore<Instance>::try_admit_one(bool restoring, Clock::time_point reclaim_de
                     request->admission.fallback_reason = AdmissionFallbackReason::SourceRevoked;
                 }
             }
+            const auto candidates_started = Clock::now();
             auto sources =
                 resources_.candidates(*instance_.session, *request->base_plan,
                                       restoring ? request->suspended->frontier() : UINT32_MAX,
@@ -953,6 +957,8 @@ EngineCore<Instance>::try_admit_one(bool restoring, Clock::time_point reclaim_de
                                           : std::nullopt,
                                       request->id, request->publication_order,
                                       restoring ? &*request->suspended : nullptr);
+            record_detail(&RuntimeHostWorkStats::candidates_ns,
+                          &RuntimeHostWorkStats::candidates_invocations, candidates_started);
             if (lane) { order_binding_sources(request, LaneId{*lane}, sources); }
             if (!restoring) {
                 const auto best_reused =
@@ -1032,11 +1038,14 @@ EngineCore<Instance>::try_admit_one(bool restoring, Clock::time_point reclaim_de
                 const auto excluded         = protected_source
                                                   ? std::span<const Checkpoint>(&*protected_source, 1)
                                                   : std::span<const Checkpoint>{};
+                const auto reclaim_started  = Clock::now();
                 if (!decision.reclaim)
                     decision.reclaim.emplace(
                         resources_.begin_reclaim(*instance_.session, std::nullopt, rights));
                 typename ResourceManagement::ScopedEvaluation eval_scope(&*decision.reclaim);
                 const auto reclaimed = reclaim(assessment, restoring, excluded, &*decision.reclaim);
+                record_detail(&RuntimeHostWorkStats::reclaim_admit_ns,
+                              &RuntimeHostWorkStats::reclaim_admit_invocations, reclaim_started);
                 if (reclaimed != ReclaimProgress::Blocked) { result.reclaimed = true; }
                 if (reclaimed == ReclaimProgress::Transferring) {
                     result.progressed = true;
@@ -1264,6 +1273,7 @@ EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane, ExecutionUnit un
             scheduler_.require_progress(request->id);
             return ResidentReservation::Unavailable;
         }
+        const auto reclaim_started = Clock::now();
         if (!decision)
             decision.emplace(ExecutionDecision{
                 unit,
@@ -1271,6 +1281,8 @@ EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane, ExecutionUnit un
                                          ReclaimRights{ReclaimPurpose::Execution, request->id})});
         eval_scope.bind(&decision->reclaim);
         const auto reclaimed = reclaim(result.assessment, false, {}, &decision->reclaim);
+        record_detail(&RuntimeHostWorkStats::reclaim_exec_ns,
+                      &RuntimeHostWorkStats::reclaim_exec_invocations, reclaim_started);
         if (reclaimed == ReclaimProgress::Transferring || reclaimed == ReclaimProgress::Deferred)
             return ResidentReservation::Pending;
         if (reclaimed == ReclaimProgress::Changed || reclaimed == ReclaimProgress::Retry) continue;

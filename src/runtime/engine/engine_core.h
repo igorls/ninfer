@@ -652,6 +652,18 @@ private:
                        std::uint64_t RuntimeHostWorkStats::* invocation_member,
                        Clock::time_point started) noexcept;
 
+    struct HostDetailScope {
+        RuntimeHostWorkStats& stats;
+        std::uint64_t RuntimeHostWorkStats::* elapsed;
+        std::uint64_t RuntimeHostWorkStats::* invocations;
+        Clock::time_point started = Clock::now();
+
+        ~HostDetailScope() {
+            stats.*elapsed += elapsed_ns(started, Clock::now());
+            ++(stats.*invocations);
+        }
+    };
+
     class EnginePhaseScope {
     public:
         EnginePhaseScope(EngineCore& owner, EngineHostPhase phase)

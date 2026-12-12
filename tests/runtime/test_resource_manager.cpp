@@ -768,7 +768,10 @@ struct Program {
 
     std::size_t host_write_bytes(std::size_t bytes) const { return bytes; }
 
+    mutable std::size_t host_placement_checks = 0;
+
     bool can_place_host(std::size_t bytes) const {
+        ++host_placement_checks;
         const auto usage = physical_usage();
         if (bytes && std::any_of(placement_holders.begin(), placement_holders.end(),
                                  [&](auto h) { return valid_checkpoint(h); }))
@@ -1828,6 +1831,10 @@ void test_deferred_demotion_preserves_host_victims() {
                 f.program.released == std::vector<Handle>{victim} &&
                 f.program.valid_checkpoint(incoming),
             "ready transfer could not commit its planned Host replacement");
+    const auto& counts = f.cache.reclaim_counters();
+    require(counts.reclaim_calls == 3 && counts.start_demote_deferred == 2 &&
+                counts.start_demote_started == 1 && counts.start_demote_stale == 0,
+            "deferred demotions were counted as submitted transfers");
 }
 
 Key tokens(std::uint32_t count, std::uint32_t first = 1) {
@@ -3135,6 +3142,9 @@ void test_capture_restore_price_survives_identity_retirement() {
     require(!f.cache.quote_capture(f.program, host, cursor) &&
                 f.cache.quote_capture(f.program, device, cursor),
             "retired identity inflated capture benefit or lost the target's restore charge");
+    const auto& counts = f.cache.reclaim_counters();
+    require(counts.capture_probes == 2 && counts.capture_rejected == 1,
+            "rejected Host probe and accepted Device probe were conflated");
 }
 
 void test_required_target_keeps_proved_retired_ancestors() {
@@ -4111,6 +4121,71 @@ void test_reclaim_selection_private_proof_with_disjoint_loss() {
             "multi-step ReclaimSelection with private_proof && disjoint_loss selected wrong victims");
 }
 
+void test_capture_preservation_rechecks_placement_on_shape_or_capacity_change() {
+    namespace rt = ninfer::runtime;
+    Fixture f(8);
+    for (unsigned i = 0; i < 16; ++i) {
+        const auto h                               = f.program.add(Key(40, 3000 + i));
+        f.program.contents[h.index].main_pages     = 0;
+        f.program.contents[h.index].demotion_bytes = 32;
+        f.publish(h);
+    }
+    const auto smaller                               = f.program.add(Key(40, 4000));
+    f.program.contents[smaller.index].main_pages     = 0;
+    f.program.contents[smaller.index].demotion_bytes = 16;
+    f.publish(smaller);
+    const Base base{Key(8192, 5000)};
+    const auto cursor = f.cache.begin_reclaim(
+        f.program, f.cache.capture_admission(f.program, 0, base, 8192, Role::SharedPrefix));
+    const auto demand               = f.program.pressure(1);
+    f.program.host_placement_checks = 0;
+    require(f.cache.preserve_capture(f.program, demand, cursor) == rt::ReclaimProgress::Blocked &&
+                f.program.host_placement_checks == 2 && f.program.demoted.empty(),
+            "repeated identical writes need one placement check per shape");
+    f.program.host_capacity = 16;
+    require(f.cache.preserve_capture(f.program, demand, cursor) == rt::ReclaimProgress::Changed &&
+                f.program.demoted == std::vector<Handle>{smaller},
+            "a previous placement failure hid a newly affordable smaller write");
+    const auto& counts = f.cache.reclaim_counters();
+    require(counts.capture_preserve_calls == 2 && counts.start_demote_started == 1,
+            "preservation attempts and submissions were conflated");
+}
+
+void test_saturated_host_keeps_distinct_reuse_epochs_separate() {
+    namespace rt = ninfer::runtime;
+    Fixture f(8 * 8);
+    f.program.device_capacity = 6;
+    std::vector<Handle> devices;
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto h = f.program.add(Key(8, 1000 + i), {f.program.host_block(8)});
+        f.program.contents[h.index].device_state = false;
+        f.program.contents[h.index].main_pages   = 0;
+        f.publish(h);
+    }
+    for (unsigned i = 0; i < 6; ++i) {
+        const auto h                               = f.program.add(Key(40, 2000 + i));
+        f.program.contents[h.index].main_pages     = 0;
+        f.program.contents[h.index].demotion_bytes = 8;
+        f.publish(h);
+        devices.push_back(h);
+    }
+    for (const auto h : devices) f.use_shared(h);
+    const auto demand = f.program.pressure(6).demand;
+    auto cursor       = f.cache.begin_reclaim(f.program, std::nullopt,
+                                              rt::ReclaimRights{rt::ReclaimPurpose::FreshAdmission, 1});
+    for (unsigned i = 0; i < devices.size(); ++i) {
+        require(f.cache.reclaim(f.program, f.program.assess(demand), {}, cursor) ==
+                        rt::ReclaimProgress::Changed &&
+                    f.program.demoted.size() == i + 1 && f.program.demoted.back() == devices[i],
+                "saturated reclaim crossed a reused priority boundary");
+    }
+    const auto& counts = f.cache.reclaim_counters();
+    require(f.program.assess(demand).feasible() && counts.reclaim_calls == 6 &&
+                counts.start_demote_started == 6 && counts.demotion_tier_stops == 5 &&
+                counts.demotion_waiting_stops == 0,
+            "reused tier stops must explain six separate submissions");
+}
+
 void test_saturated_host_combines_cold_demotions_and_protects_hot_host() {
     namespace rt = ninfer::runtime;
     // Saturated Host: 6 cold Host entries (8B each) + 2 reused/hot Host entries (8B each) = 64B.
@@ -4262,6 +4337,8 @@ void test_cached_relations_subset_projection_matches_fresh_oracle() {
 
 int main() {
     try {
+        test_capture_preservation_rechecks_placement_on_shape_or_capacity_change();
+        test_saturated_host_keeps_distinct_reuse_epochs_separate();
         test_saturated_host_combines_cold_demotions_and_protects_hot_host();
         test_cached_relations_subset_projection_matches_fresh_oracle();
         test_subtree_component_loss_matches_oracle_on_fanout_tree();
