@@ -9,6 +9,7 @@
 #include <cstring>
 #include <iostream>
 #include <thread>
+#include <variant>
 #ifdef _WIN32
 #include <Windows.h>
 #include <psapi.h>
@@ -121,7 +122,8 @@ void rank_loading(const artifact::Reader& reader, DeviceContext& device, std::ui
         require(std::equal(actual.begin(), actual.end(), expected.begin()),
                 "resident expert source words");
     }
-    require(std::get<q4::DevicePleTable>(model->ple_table()).shards.size() == 64 &&
+    const auto& shards = std::get<q4::DevicePleTable>(model->ple_table()).shards;
+    require(std::visit([](const auto& parts) { return parts.size(); }, shards) == 64 &&
                 model->storage_stats().host_capacity_bytes == 0,
             "rank PLE residency or unexpected Host weight backing");
     q4::Resources resources(parameters, std::move(*plan), device);
