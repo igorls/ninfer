@@ -1461,18 +1461,99 @@ public:
                 const auto& action                 = *pending[*chosen_demotion].action;
                 // Earlier tentative deletions remain uncommitted. A preservation action
                 // uses the current directory, including all of those surviving sources.
-                auto plan = action.demotion;
-                std::size_t combined_parts = 1;
+                auto plan                          = action.demotion;
+                auto selected_victims              = action.host_victims;
+                auto selected_priority             = action.rank.priority;
+                bool selected_host_ready_no_maint  = pending[*chosen_demotion].host_ready_no_maint &&
+                                                     selected_victims.empty();
+                std::size_t combined_parts         = 1;
                 constexpr std::size_t kMaxCombinedDemotions = 16;
-                // Consecutive preservation actions with free Host destinations can share one
-                // native transaction. Stop as soon as the complete demand fits; Host eviction
-                // remains an individually ranked decision.
-                if (action.host_victims.empty()) {
-                    while (combined_parts < kMaxCombinedDemotions &&
-                           !session.assess(current.demand, plan.released).feasible()) {
-                        const auto more = next_demotion(cutoff);
-                        if (!more) break;
-                        const auto& more_action = *pending[*more].action;
+                const auto exceeds_tier = [](const CacheRetentionPriority& candidate,
+                                             const CacheRetentionPriority& ceiling) {
+                    return candidate.reused() &&
+                           (!ceiling.reused() || candidate.last_demand > ceiling.last_demand);
+                };
+                const auto host_selection_matches = [&](const std::vector<Handle>& victims) {
+                    return victims.empty() ||
+                           (evaluation.host &&
+                            std::equal(victims.begin(), victims.end(),
+                                       evaluation.host->selected.begin(),
+                                       evaluation.host->selected.end()));
+                };
+                const auto check_combined_host =
+                    [&](const auto& combined_plan, const CacheRetentionPriority& ceiling,
+                        std::uint64_t waiting_ceiling,
+                        std::vector<Handle>& out_victims, bool& out_ready_no_maint,
+                        bool check_admission_budget) -> bool {
+                    const auto combined_host = session.demotion_host_requirements(combined_plan);
+                    if (session.can_place_host(combined_host)) {
+                        const auto assessment = session.assess(session.host_demand(combined_host));
+                        if (!assessment.feasible()) return false;
+                        out_victims.clear();
+                        out_ready_no_maint = assessment.ready();
+                        if (check_admission_budget && cursor.admission) {
+                            const auto quote = quote_demotion(session, combined_plan, {}, cursor,
+                                                              evaluation, current, std::nullopt,
+                                                              out_ready_no_maint);
+                            if (!admits_action(session, quote, cursor, evaluation)) return false;
+                            const auto loss = recovery_cost_increase(cursor.ledger->loss_after,
+                                                                     quote.loss_after);
+                            if (quote.action_cost == UINT64_MAX ||
+                                !admits_limits(
+                                    ceiling,
+                                    add_recovery_cost(loss, add_recovery_cost(quote.action_cost,
+                                                                              quote.followup_cost)),
+                                    *cursor.admission, cursor))
+                                return false;
+                        }
+                        return true;
+                    }
+                    auto combined_protected = std::vector<Handle>(excluded.begin(), excluded.end());
+                    combined_protected.insert(combined_protected.end(),
+                                              combined_plan.sources.begin(),
+                                              combined_plan.sources.end());
+                    const auto combined_preservation = preservation_admission(
+                        session, combined_plan.sources, cursor, ceiling, evaluation);
+                    bool host_ready = false;
+                    const auto victims = host_victims_in_order(
+                        session, combined_host, combined_preservation.checkpoint, {},
+                        combined_protected, combined_preservation, cursor, evaluation, &host_ready);
+                    if (!victims || !may_revoke(*victims, cursor.rights)) return false;
+                    if (!victims->empty()) {
+                        auto v_facts      = action_facts(session, *victims, cursor, evaluation);
+                        const auto v_rank = rank_action(session, *victims, v_facts, 1, evaluation);
+                        if (exceeds_tier(v_rank.priority, ceiling) ||
+                            v_rank.waiting > waiting_ceiling)
+                            return false;
+                    }
+                    if (check_admission_budget && cursor.admission) {
+                        const auto quote = quote_demotion(session, combined_plan, *victims, cursor,
+                                                          evaluation, current, std::nullopt,
+                                                          host_ready && victims->empty());
+                        if (!admits_action(session, quote, cursor, evaluation)) return false;
+                        const auto loss = recovery_cost_increase(cursor.ledger->loss_after,
+                                                                 quote.loss_after);
+                        if (quote.action_cost == UINT64_MAX ||
+                            !admits_limits(
+                                ceiling,
+                                add_recovery_cost(loss, add_recovery_cost(quote.action_cost,
+                                                                          quote.followup_cost)),
+                                *cursor.admission, cursor))
+                            return false;
+                    }
+                    out_victims        = *victims;
+                    out_ready_no_maint = host_ready && out_victims.empty();
+                    return true;
+                };
+                // Consecutive same-tier preservation actions can share one native transaction
+                // until the complete demand fits — both when Host is free and when Host is
+                // saturated (strictly honoring priority ceiling, revocation rights, and budget).
+                while (combined_parts < kMaxCombinedDemotions &&
+                       !session.assess(current.demand, plan.released).feasible()) {
+                    const auto more = next_demotion(cutoff);
+                    if (!more) break;
+                    const auto& more_action = *pending[*more].action;
+                    if (action.host_victims.empty()) {
                         if (!more_action.host_victims.empty()) break;
                         const std::array parts{plan, more_action.demotion};
                         auto combined = session.combine_demotions(parts);
@@ -1495,35 +1576,44 @@ public:
                         pending[*more].consumed = true;
                         plan                    = std::move(combined);
                         ++combined_parts;
+                    } else {
+                        if (exceeds_tier(more_action.rank.priority, selected_priority) ||
+                            more_action.rank.waiting > action.rank.waiting)
+                            break;
+                        const std::array parts{plan, more_action.demotion};
+                        auto combined = session.combine_demotions(parts);
+                        std::vector<Handle> next_victims;
+                        bool next_ready = false;
+                        if (!check_combined_host(combined, selected_priority, action.rank.waiting,
+                                                 next_victims, next_ready, true))
+                            break;
+                        pending[*more].consumed      = true;
+                        plan                         = std::move(combined);
+                        selected_victims             = std::move(next_victims);
+                        selected_host_ready_no_maint = next_ready;
+                        ++combined_parts;
                     }
                 }
-                const auto host        = session.demotion_host_requirements(plan);
-                auto protected_sources = std::vector<Handle>(excluded.begin(), excluded.end());
-                protected_sources.insert(protected_sources.end(), plan.sources.begin(),
-                                         plan.sources.end());
-                const auto victims = host_victims_in_order(
-                    session, host, action.preservation.checkpoint, {}, protected_sources,
-                    action.preservation, cursor, evaluation);
-                if (!victims || *victims != action.host_victims) continue;
-                if (!may_revoke(action.host_victims, cursor.rights))
-                    throw std::logic_error("demotion lacks Host victim revocation rights");
-                const auto host_assessment = session.assess(session.host_demand(host));
-                if (host_assessment.requires_maintenance())
-                    return maintain(session, host_assessment, cursor);
                 bool expanded_headroom = false;
+                constexpr std::uint32_t kColdHeadroomPages = 32;
+                const bool headroom_eligible =
+                    (cursor.rights.purpose == ReclaimPurpose::Execution ||
+                     cursor.rights.purpose == ReclaimPurpose::FreshAdmission) &&
+                    !cursor.admission && !selected_priority.reused() && action.rank.waiting == 0;
                 if constexpr (requires {
                                   session.expand_demotion_for_headroom(plan, std::uint32_t{32},
                                                                        ContextReleaseSet{});
                               }) {
-                    constexpr std::uint32_t kExecutionHeadroomPages = 32;
-                    if (cursor.rights.purpose == ReclaimPurpose::Execution && !cursor.admission &&
-                        combined_parts == 1) {
+                    if (headroom_eligible && combined_parts == 1) {
                         const ContextReleaseSet empty_host_release;
                         const auto& host_released =
-                            action.host_victims.empty() ? empty_host_release
-                                                        : evaluation.host->released;
+                            selected_victims.empty()
+                                ? empty_host_release
+                                : (host_selection_matches(selected_victims)
+                                       ? evaluation.host->released
+                                       : empty_host_release);
                         auto expanded = session.expand_demotion_for_headroom(
-                            plan, kExecutionHeadroomPages, host_released);
+                            plan, kColdHeadroomPages, host_released);
                         if (expanded.released.records.size() > plan.released.records.size()) {
                             const auto expanded_host =
                                 session.demotion_host_requirements(expanded);
@@ -1533,28 +1623,126 @@ public:
                                 expanded_headroom = true;
                             }
                         }
+                        // When Host is saturated (or free space could not cover 32 pages),
+                        // allow bounded cold-only headroom expansion up to 32 pages by evicting
+                        // only cold (unreused) Host victims.
+                        if constexpr (requires {
+                                          session.expand_demotion_for_headroom(
+                                              plan, std::uint32_t{32}, ContextReleaseSet{}, true);
+                                          session.demotion_kv_pages(plan);
+                                      }) {
+                            const auto cur_pages = session.demotion_kv_pages(plan);
+                            if (cur_pages > 0 && cur_pages < kColdHeadroomPages) {
+                                const std::array<std::uint32_t, 2> targets{
+                                    kColdHeadroomPages,
+                                    cur_pages + (kColdHeadroomPages - cur_pages) / 2};
+                                for (const auto target : targets) {
+                                    if (target <= cur_pages) continue;
+                                    auto sat_expanded = session.expand_demotion_for_headroom(
+                                        plan, target, empty_host_release, true);
+                                    if (sat_expanded.released.records.size() <=
+                                        plan.released.records.size())
+                                        break;
+                                    const auto sat_host =
+                                        session.demotion_host_requirements(sat_expanded);
+                                    if (session.assess(session.host_demand(sat_host))
+                                            .requires_maintenance())
+                                        continue;
+                                    std::vector<Handle> sat_victims;
+                                    bool sat_ready = false;
+                                    if (check_combined_host(sat_expanded, CacheRetentionPriority{},
+                                                            0, sat_victims, sat_ready, false)) {
+                                        plan                         = std::move(sat_expanded);
+                                        selected_victims             = std::move(sat_victims);
+                                        selected_host_ready_no_maint = sat_ready;
+                                        expanded_headroom            = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
+                }
+                if constexpr (requires { session.demotion_kv_pages(plan); }) {
+                    if (headroom_eligible) {
+                        auto cur_pages = session.demotion_kv_pages(plan);
+                        while (cur_pages > 0 && cur_pages < kColdHeadroomPages &&
+                               combined_parts < kMaxCombinedDemotions) {
+                            const auto more = next_demotion(cutoff);
+                            if (!more) break;
+                            const auto& more_action = *pending[*more].action;
+                            if (more_action.rank.priority.reused() ||
+                                more_action.rank.waiting > 0)
+                                break;
+                            const auto more_pages = session.demotion_kv_pages(more_action.demotion);
+                            if (more_pages == 0 || cur_pages + more_pages > kColdHeadroomPages)
+                                break;
+                            const std::array parts{plan, more_action.demotion};
+                            auto combined = session.combine_demotions(parts);
+                            const auto combined_host =
+                                session.demotion_host_requirements(combined);
+                            if (session.assess(session.host_demand(combined_host))
+                                    .requires_maintenance())
+                                break;
+                            std::vector<Handle> next_victims;
+                            bool next_ready = false;
+                            if (!check_combined_host(combined, CacheRetentionPriority{}, 0,
+                                                     next_victims, next_ready, false))
+                                break;
+                            pending[*more].consumed      = true;
+                            plan                         = std::move(combined);
+                            selected_victims             = std::move(next_victims);
+                            selected_host_ready_no_maint = next_ready;
+                            ++combined_parts;
+                            expanded_headroom = true;
+                            cur_pages += more_pages;
+                        }
+                    }
+                }
+                const auto host = session.demotion_host_requirements(plan);
+                if (!host_selection_matches(selected_victims) ||
+                    (combined_parts > 1 && selected_victims.empty() &&
+                     !session.can_place_host(host))) {
+                    auto protected_sources = std::vector<Handle>(excluded.begin(), excluded.end());
+                    protected_sources.insert(protected_sources.end(), plan.sources.begin(),
+                                             plan.sources.end());
+                    const auto final_preservation =
+                        (combined_parts == 1 && !expanded_headroom)
+                            ? action.preservation
+                            : preservation_admission(session, plan.sources, cursor,
+                                                     selected_priority, evaluation);
+                    const auto victims = host_victims_in_order(
+                        session, host, final_preservation.checkpoint, {}, protected_sources,
+                        final_preservation, cursor, evaluation, &selected_host_ready_no_maint);
+                    if (!victims || *victims != selected_victims) continue;
+                    selected_host_ready_no_maint =
+                        selected_host_ready_no_maint && selected_victims.empty();
+                }
+                if (!may_revoke(selected_victims, cursor.rights))
+                    throw std::logic_error("demotion lacks Host victim revocation rights");
+                if (!selected_host_ready_no_maint) {
+                    const auto host_assessment = session.assess(session.host_demand(host));
+                    if (host_assessment.requires_maintenance())
+                        return maintain(session, host_assessment, cursor);
                 }
                 const std::optional<std::uint64_t> cached_total_loss =
                     (combined_parts == 1 && !expanded_headroom)
                         ? std::optional<std::uint64_t>(pending[*chosen_demotion].stage3_total_loss)
                         : std::nullopt;
                 const auto quote = quote_demotion(
-                    session, plan, action.host_victims, cursor, evaluation, current,
-                    cached_total_loss,
-                    combined_parts == 1 && !expanded_headroom &&
-                        pending[*chosen_demotion].host_ready_no_maint);
-                const auto started = session.start_demote(plan, action.host_victims);
+                    session, plan, selected_victims, cursor, evaluation, current, cached_total_loss,
+                    selected_host_ready_no_maint);
+                const auto started = session.start_demote(plan, selected_victims);
                 if (started == ContextStart::Started) {
-                    for (const auto victim : action.host_victims) {
+                    for (const auto victim : selected_victims) {
                         if (session.valid_checkpoint(victim))
                             throw std::logic_error("demotion did not release its Host victims");
                         forget(victim, true);
                     }
                     auto changed = plan.sources;
-                    changed.insert(changed.end(), action.host_victims.begin(),
-                                   action.host_victims.end());
-                    cursor.ledger->accept(changed, action.host_victims, quote.loss_after,
+                    changed.insert(changed.end(), selected_victims.begin(),
+                                   selected_victims.end());
+                    cursor.ledger->accept(changed, selected_victims, quote.loss_after,
                                           quote.action_cost, quote.budgeted);
                     cursor.invalidate_evaluation();
                     prune(session);
@@ -2110,14 +2298,13 @@ private:
         // Once execution starts, its priced capabilities and paid fees remain fixed.
         const auto next = cursor.ledger ? cursor.ledger->revision + 1 : 0;
         cursor.ledger.reset();
+        const bool exact_revision = cached_relations_ && cached_relations_->first == revision;
         const typename Ledger::CachedRelations* cached =
-            (cached_relations_ && cached_relations_->first == revision)
-                ? &cached_relations_->second
-                : nullptr;
+            cached_relations_ ? &cached_relations_->second : nullptr;
         typename Ledger::CachedRelations exported;
         cursor.ledger = std::make_unique<Ledger>(session, advertised(session), costs_, cached,
-                                                 cached ? nullptr : &exported);
-        if (!cached && !exported.prefixes.empty())
+                                                 exact_revision ? nullptr : &exported);
+        if (!exact_revision && !exported.prefixes.empty())
             cached_relations_.emplace(revision, std::move(exported));
         cursor.ledger->revision          = next;
         cursor.ledger_catalog_revision   = revision;

@@ -2812,3 +2812,41 @@ Release, Ninja, `embeddinggemma_2_bf16.ninfer`):
 
 Open hardware qualification: Linux build/qualification and physical RTX 5090 qualification remain
 unverified.
+
+### Prefill Optimization Waves 1–3 & Saturated-Host Reclaim (December 2026)
+
+Merged into `fork/workstation`:
+
+- **Wave 1 (`b37d6da61`, PR #75) & Wave 2 (`d7f23850c`, PR #81)**: Runtime `control_host`
+  reclaim/catalog fast paths, `qwen4_exp` eager/chunked prefill fixes, and host-side prefill
+  scheduling improvements.
+- **Wave 3 (`527142f1a`, PR #83)**: GPU prefill kernel optimizations (SM120 GDN / QSA / NVFP4
+  prefill routes) + chunked prefill improvements.
+  - **Windows 11 physical RTX 5090 (480 W, standard NVFP4, K8V4, `527142f1a`)**: 7/7 GPU FP64
+    op-oracle suites PASS (`0` failures, `0` skips); cold prefill (`--prefill-chunk 4096`)
+    `33.19k` @ 8K, `31.48k` @ 32K, `30.50k` @ 63K (vs `~19.3k` pre-wave baseline `30151ce77`);
+    `--prefill-chunk 2048` `27.32k / 29.57k / 28.71k`; 48/48 bit-exact eager-vs-graph parity at
+    12.4K and 49.9K. *(Pre-existing standard-artifact/K8V4 acceptance gate remains open.)*
+  - **Linux RTX PRO 4500 SE (82-SM, 165 W, turbo NVFP4, `527142f1a`)**: `+33%` cold `~86K` prefill
+    (`11.0K -> 14.6K tok/s`), `1.4x` cached `~82K` TTFT (`36.5 -> 25.8 ms`), `1.19x` 127K prefill
+    under 2 live decode lanes (`12.3 -> 10.3 s`), clean turbo quality check.
+  - **Linux RTX 5090 (32 GB, Host PLE, turbo NVFP4, `527142f1a`)**: Clean quality check, `+35%`
+    concurrent decode lanes under 127K (`67 -> 90–92 tok/s`), `1.22x` cached TTFT (`30.0 -> 24.5
+    ms`), `--prefill-chunk 4096` vs `2048` lifted Host-PLE cold `~86K` prefill `19.6K -> 21.2K`
+    (`+8%`).
+- **Track A (`perf/saturated-host-reclaim`, source integration)**:
+  - Saturated-Host same-tier demotion batching in `ResourceManager::reclaim()` (removes the
+    `action.host_victims.empty()` barrier while strictly preserving priority ceiling, revocation
+    rights, and admission budgets), plus bounded 32-page cold-only headroom expansion on both
+    `ReclaimPurpose::Execution` and `ReclaimPurpose::FreshAdmission` (single-cohort
+    `expand_demotion_for_headroom(..., allow_extra_host=true)` and multi-cohort cold KV combining
+    via `demotion_kv_pages`, strictly cold-only so reused/hot Host cache is never evicted for
+    headroom).
+  - Stateless `control_host` CPU reductions: eliminate redundant second `host_victims_in_order()`
+    when single-part Host selection already matches, preserve `CachedRelations` via exact `O(N)`
+    subset projection across pure victim erasures, replace `std::map<std::vector<uint32_t>, Group>`
+    in `PhysicalReclaim` with a hashed table + deterministic final sort, and scope
+    `ScopedEvaluation` across reclaim retries in `EngineCore`.
+  - MSVC `14.44` `C2326` lambda-capture fixes in `bidirectional/launch.cu` and
+    `gated_residual/mix/fp8/rtx5090/up_tma.cuh`.
+  - Hardware qualification on live saturated-Host workloads remains pending live server testing.

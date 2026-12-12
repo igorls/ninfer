@@ -1035,6 +1035,7 @@ EngineCore<Instance>::try_admit_one(bool restoring, Clock::time_point reclaim_de
                 if (!decision.reclaim)
                     decision.reclaim.emplace(
                         resources_.begin_reclaim(*instance_.session, std::nullopt, rights));
+                typename ResourceManagement::ScopedEvaluation eval_scope(&*decision.reclaim);
                 const auto reclaimed = reclaim(assessment, restoring, excluded, &*decision.reclaim);
                 if (reclaimed != ReclaimProgress::Blocked) { result.reclaimed = true; }
                 if (reclaimed == ReclaimProgress::Transferring) {
@@ -1246,10 +1247,12 @@ EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane, ExecutionUnit un
     if (decision && (decision->unit.sequence != unit.sequence || decision->unit.kind != unit.kind ||
                      decision->unit.tokens != unit.tokens))
         decision.reset();
+    typename ResourceManagement::ScopedEvaluation eval_scope;
     for (;;) {
         const auto result = instance_.session->reserve_units({&unit, 1});
         if (result) {
             reserved_units_[lane] = UnitPermit{unit, *request->residency};
+            eval_scope.reset();
             decision.reset();
             return ResidentReservation::Ready;
         }
@@ -1266,6 +1269,7 @@ EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane, ExecutionUnit un
                 unit,
                 resources_.begin_reclaim(*instance_.session, std::nullopt,
                                          ReclaimRights{ReclaimPurpose::Execution, request->id})});
+        eval_scope.bind(&decision->reclaim);
         const auto reclaimed = reclaim(result.assessment, false, {}, &decision->reclaim);
         if (reclaimed == ReclaimProgress::Transferring || reclaimed == ReclaimProgress::Deferred)
             return ResidentReservation::Pending;

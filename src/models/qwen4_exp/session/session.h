@@ -385,7 +385,9 @@ public:
     [[nodiscard]] ContextDemotion combine_demotions(std::span<const ContextDemotion>) const;
     [[nodiscard]] ContextDemotion
     expand_demotion_for_headroom(const ContextDemotion&, std::uint32_t target_pages,
-                                 const ContextReleaseSet& host_released = {}) const;
+                                 const ContextReleaseSet& host_released = {},
+                                 bool allow_extra_host = false) const;
+    [[nodiscard]] std::uint32_t demotion_kv_pages(const ContextDemotion&) const;
     [[nodiscard]] std::size_t host_write_bytes(const HostRequirement&) const;
     [[nodiscard]] ContextDemand host_demand(const HostRequirement&) const;
     [[nodiscard]] bool can_place_host(const HostRequirement&, const ContextReleaseSet& = {}) const;

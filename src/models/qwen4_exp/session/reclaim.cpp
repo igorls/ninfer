@@ -756,7 +756,8 @@ ContextReclaimPlan SessionImpl::plan_reclaim(std::span<const CheckpointHandle> a
 
 ContextDemotion
 SessionImpl::expand_demotion_for_headroom(const ContextDemotion& quote, std::uint32_t target_pages,
-                                          const ContextReleaseSet& host_released) const {
+                                          const ContextReleaseSet& host_released,
+                                          bool allow_extra_host) const {
     if (!quote.impl || quote.impl->owner != this || !quote.impl->images.empty() ||
         quote.impl->headroom_extra_pages.empty())
         return quote;
@@ -792,22 +793,25 @@ SessionImpl::expand_demotion_for_headroom(const ContextDemotion& quote, std::uin
     }
     if (valid_extras.empty()) return quote;
 
-    const auto base_req = host_requirements(*quote.impl);
-    const auto fits_ready = [&](std::size_t add_count) {
-        auto req = base_req;
-        req.kv_pages[active_pool] += cum_host_pages[add_count];
-        return directory.plan_host(req, host_released).ready();
-    };
-    if (!fits_ready(1)) return quote;
-    std::size_t low = 1, high = valid_extras.size();
-    while (low < high) {
-        const auto mid = low + (high - low + 1) / 2;
-        if (fits_ready(mid))
-            low = mid;
-        else
-            high = mid - 1;
+    std::size_t add_count = valid_extras.size();
+    if (!allow_extra_host) {
+        const auto base_req = host_requirements(*quote.impl);
+        const auto fits_ready = [&](std::size_t count) {
+            auto req = base_req;
+            req.kv_pages[active_pool] += cum_host_pages[count];
+            return directory.plan_host(req, host_released).ready();
+        };
+        if (!fits_ready(1)) return quote;
+        std::size_t low = 1, high = valid_extras.size();
+        while (low < high) {
+            const auto mid = low + (high - low + 1) / 2;
+            if (fits_ready(mid))
+                low = mid;
+            else
+                high = mid - 1;
+        }
+        add_count = low;
     }
-    const auto add_count = low;
     auto expanded        = std::make_shared<Demotion>();
     expanded->owner      = this;
     expanded->records    = quote.impl->records;
@@ -835,6 +839,14 @@ SessionImpl::expand_demotion_for_headroom(const ContextDemotion& quote, std::uin
     result.host_bytes = quote.host_bytes + extra_host_bytes;
     result.impl       = std::move(expanded);
     return result;
+}
+
+std::uint32_t SessionImpl::demotion_kv_pages(const ContextDemotion& quote) const {
+    if (!quote.impl || quote.impl->owner != this || !quote.impl->images.empty()) return 0;
+    std::uint32_t total = 0;
+    for (std::uint16_t p = 0; p < directory.pool_count(); ++p)
+        total += static_cast<std::uint32_t>(quote.impl->pages[p].size());
+    return total;
 }
 
 runtime::ContextStart SessionImpl::start_demote(const ContextDemotion& quote,
@@ -1011,8 +1023,14 @@ std::uint64_t Session::context_residency_revision() const noexcept {
 
 ContextDemotion Session::expand_demotion_for_headroom(const ContextDemotion& quote,
                                                       std::uint32_t target_pages,
-                                                      const ContextReleaseSet& host_released) const {
-    return impl_->expand_demotion_for_headroom(quote, target_pages, host_released);
+                                                      const ContextReleaseSet& host_released,
+                                                      bool allow_extra_host) const {
+    return impl_->expand_demotion_for_headroom(quote, target_pages, host_released,
+                                               allow_extra_host);
+}
+
+std::uint32_t Session::demotion_kv_pages(const ContextDemotion& quote) const {
+    return impl_->demotion_kv_pages(quote);
 }
 
 runtime::ContextStart Session::start_demote(const ContextDemotion& quote,
