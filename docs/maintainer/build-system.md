@@ -9,9 +9,10 @@ The fork uses CUDA 13.3 on Windows and Linux; upstream uses CUDA 13.4. Product c
 
 `NINFER_TARGET` 为每个 build directory 选择一个目标：
 
-| 目标 | 系统 | CUDA architecture |
+| 目标 | 系统 | 后端 / 架构 |
 |---|---|---|
-| `rtx5090` (default; RTX 5090 and RTX PRO 6000 Blackwell) | Windows 11 / Linux x86-64 | `120a` |
+| `rtx5090` (default; RTX 5090 and RTX PRO 6000 Blackwell) | Windows 11 / Linux x86-64 | CUDA `sm_120a` |
+| `arc_b70` (Intel Arc Pro B70, Xe2-HPG) | Windows 11 / Linux x86-64 | SYCL `intel_gpu_bmg_g31` (Level Zero) |
 
 DGX Spark/SM121a and AArch64 are deferred in this fork. The selector rejects them;
 imported target-private sources are not part of a supported build.
@@ -23,8 +24,9 @@ imported target-private sources are not part of a supported build.
 
 The same selection generates `<build-dir>/generated/core/target.h` from
 [`src/core/platform.h.in`](../../src/core/platform.h.in). Internal consumers explicitly include
-`core/target.h`; `ninfer_internal_includes()` supplies its private include root. Both
-`NINFER_TARGET_RTX5090` and `NINFER_TARGET_SPARK` are defined as 0 or 1, so test them with `#if`.
+`core/target.h`; `ninfer_internal_includes()` supplies its private include root.
+`NINFER_TARGET_RTX5090`, `NINFER_TARGET_SPARK`, `NINFER_TARGET_ARC_B70`, `NINFER_BACKEND_CUDA`,
+and `NINFER_BACKEND_SYCL` are defined as 0 or 1, so test them with `#if`.
 These definitions do not propagate into public headers or third-party targets.
 
 Target identity and capabilities are distinct. The generated target header maps each target to
@@ -71,11 +73,11 @@ CUDA 13.3 and Python 3.11 describe the fork environment, not configuration versi
 FFmpeg is discovered without a version floor. The libcurl 7.85 minimum follows the use of
 `CURLOPT_PROTOCOLS_STR` and `CURLOPT_REDIR_PROTOCOLS_STR`. Actual API support is checked by compilation.
 
-The checked-in presets use `build/` and target both supported Blackwell cards:
+The checked-in presets use `build/` for Blackwell CUDA targets and `build-b70/` for Intel Arc Pro B70:
 
-- `release`: product binaries;
-- `dev`: products, tests and benchmarks;
-- `ops`: Core, Artifact and Ops with their tests and benchmarks.
+- `release` / `arc-b70-release`: product binaries;
+- `dev` / `arc-b70-dev`: products, tests and benchmarks;
+- `ops` / `arc-b70-ops`: Core, Artifact and Ops with their tests and benchmarks.
 
 Use separate build directories when changing compilers or component configuration.
 
@@ -157,9 +159,61 @@ ctest --test-dir build-win -C Release
 - On Linux systems with a small `/tmp` tmpfs (`< 3 GiB`), `nvcc -dlink` on `ninfer_ops` can run out
   of space; set `TMPDIR` to a larger filesystem when linking.
 
+## Intel Arc Pro B70 (`NINFER_TARGET=arc_b70`, SYCL / Level Zero)
+
+`NINFER_TARGET=arc_b70` selects the Intel SYCL / Level Zero backend (`NINFER_BACKEND_SYCL=1`,
+AOT target `intel_gpu_bmg_g31`) with `ninfer_sycl_library()` applying `-fsycl`,
+`-fsycl-targets=intel_gpu_bmg_g31`, and `-Xs "-options -cl-intel-greater-than-4GB-buffer-required"`
+so contiguous weight arenas can exceed 4 GiB. `ninfer_core` and `ninfer_ops` own all SYCL and
+ESIMD translation units; public and internal headers do not leak `<sycl/sycl.hpp>` to host callers.
+
+- **Windows 11 toolchain**: Visual Studio 2022 Build Tools (`VS2022INSTALLDIR`), Intel oneAPI
+  `2026.1.1` DPC++/C++ compiler (`icx`, `IntelLLVM` with MSVC-like CLI), Ninja, and Windows
+  dependency roots (`FFMPEG_ROOT`, `CURL_ROOT`, `HWLOC_ROOT`, `JPEG_ROOT`, `Python3_EXECUTABLE`).
+- **Supported model and converter recipe**: Muse Glimmer 1.5
+  (`MuseGlimmerForConditionalGeneration`, including text, Vision, DFlash2 speculative decoding,
+  and SYCL command-graph `DecodeGraph` replay) is enabled by default while CUDA-only model
+  families (`NINFER_ENABLE_QWEN3_5`, `NINFER_ENABLE_QWEN4_EXP`, `NINFER_ENABLE_INKLING2`,
+  `NINFER_ENABLE_GEMMA_EMBEDDING2`) default to `OFF`. The recommended native integer converter
+  recipe is `muse_glimmer_1_5_30b_arc_b70` (`Q4_G64_FP16` text layers, `Q8_G32_FP16` output head /
+  Vision layers / DFlash2 projections, `BF16` token embedding and Vision/DFlash2 adapter and conv
+  projections); `NVFP4_MUL` and `MXFP8` linear routes remain supported for artifact compatibility.
+- **IEEE-precise floating point**: `icx` defaults to `/fp:fast` (enabling MXCSR FTZ/DAZ in
+  `main()` and `-ffinite-math-only`), so root `CMakeLists.txt` passes `/fp:precise` on Windows
+  (`-fp-model=precise` on Linux) for `IntelLLVM` to match MSVC/GCC/Clang IEEE-754 semantics in
+  serving validation (`std::isfinite`/subnormals), runtime logic, and host FP64 oracles.
+- **Runtime DLLs**: `cmake/Dependencies.cmake` prepends the oneAPI compiler `bin/` directory to
+  `NINFER_RUNTIME_DLL_DIRS` alongside `FFmpeg`, `hwloc`, `libjpeg-turbo`, and `libcurl`. Built
+  `arc_b70` product binaries carry zero CUDA/NVIDIA DLL dependencies.
+
+Load the oneAPI environment into PowerShell (`setvars.bat intel64`), then configure, build, and
+test using the `arc-b70-*` presets (put local paths in gitignored `CMakeUserPresets.json` or pass
+them on the command line):
+
+```powershell
+$env:VS2022INSTALLDIR = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools'
+cmd.exe /c '"C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 >nul && set' | ForEach-Object {
+  if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process') }
+}
+
+# Product release binaries (build-b70/)
+cmake --preset arc-b70-release `
+  -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx -DCMAKE_MAKE_PROGRAM=<path/to/ninja.exe> `
+  -DFFMPEG_ROOT=<ffmpeg> -DCURL_ROOT=<curl> -DHWLOC_ROOT=<hwloc> -DJPEG_ROOT=<libjpeg-turbo>
+cmake --build build-b70 -j
+
+# Full dev build (products, Core/Artifact/Ops/Runtime/Serve/Supervisor tests, benchmarks)
+cmake --preset arc-b70-dev `
+  -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx -DCMAKE_MAKE_PROGRAM=<path/to/ninja.exe> `
+  -DFFMPEG_ROOT=<ffmpeg> -DCURL_ROOT=<curl> -DHWLOC_ROOT=<hwloc> -DJPEG_ROOT=<libjpeg-turbo> `
+  -DPython3_EXECUTABLE=<path/to/python.exe>
+cmake --build build-b70 -j
+ctest --preset arc-b70-dev --output-on-failure
+```
+
 ## Targets and dependencies
 
-`cmake/Dependencies.cmake` discovers system CUDA, Threads, FFmpeg and conditional curl (as
+`cmake/Dependencies.cmake` discovers system CUDA (for `rtx5090`) or IntelSYCL (for `arc_b70`), Threads, FFmpeg and conditional curl (as
 `ninfer::ffmpeg` and `ninfer::libcurl`), and exposes the repository-pinned JSON/HTTP headers and
 conditional spdlog library. External include requirements follow their consuming targets.
 `ninfer::httplib` carries `CPPHTTPLIB_ZLIB_SUPPORT` and `CPPHTTPLIB_ZSTD_SUPPORT`, so every
@@ -199,7 +253,7 @@ Linux and static on Windows:
 | Target | Contents |
 |---|---|
 | `ninfer_cpu` | Portable CPU topology and task pool |
-| `ninfer_core` | Storage, transfers, CUDA execution and resource primitives |
+| `ninfer_core` | Storage, transfers, CUDA/SYCL execution and resource primitives |
 | `ninfer_ops` | GPU Ops and their host dispatch |
 | `ninfer_cpu_executor` | RTX 5090 collective CPU executor |
 | `ninfer_moe_cpu` | RTX 5090 CPU MoE dispatch and ISA implementations |

@@ -194,7 +194,7 @@ void ResidentBody::prepare(DeviceContext& device, ParallelExecution* parallel,
                     [&] {
                         if (capture.head) head_.capture(stream, capture.head);
                     },
-                    [&](cudaStream_t readback_stream, const GraphBody& body) {
+                    [&](GpuStreamHandle readback_stream, const GraphBody& body) {
                         readback_.capture(readback_stream, body);
                     });
             });

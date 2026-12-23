@@ -102,6 +102,13 @@ void encode_prompt(PreparedPromptData& output, const text::Tokenizer& tokenizer,
         if (!value || !*value) return {};
         return static_cast<std::uint32_t>(*value);
     };
+    const auto marker_frontier = [&](std::size_t offset) -> std::optional<std::uint32_t> {
+        const auto i = std::lower_bound(offsets.begin(), offsets.end(), offset) - offsets.begin();
+        const auto& boundary = encoded.boundaries.at(i);
+        const auto value     = boundary.exact_frontier.value_or(boundary.stable_frontier);
+        if (!value) return {};
+        return static_cast<std::uint32_t>(value);
+    };
     const auto convert = [&](const auto& source) {
         std::vector<std::uint32_t> values;
         for (const auto offset : source)
@@ -113,7 +120,7 @@ void encode_prompt(PreparedPromptData& output, const text::Tokenizer& tokenizer,
     if (continuation) output.continuation_frontier = frontier(*continuation);
     std::vector<std::optional<std::uint32_t>> markers;
     for (const auto marker : boundaries.markers)
-        markers.push_back(marker ? frontier(*marker) : std::nullopt);
+        markers.push_back(marker ? marker_frontier(*marker) : std::nullopt);
     output.context_cache = models::frontend::prepare_context_cache(
         hints, markers, convert(boundaries.semantic), convert(boundaries.structural));
     if (boundaries.rewrite) {

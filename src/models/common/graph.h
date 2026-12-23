@@ -19,7 +19,7 @@ struct GraphSegment {
 // One active prefix of serial MTP steps in a fused round.
 class MtpGraphSteps {
 public:
-    void capture_step(cudaStream_t, ParallelExecution*, const std::function<void()>&);
+    void capture_step(GpuStreamHandle, ParallelExecution*, const std::function<void()>&);
     void finish(const CommunicationGraphWork& full);
 
     [[nodiscard]] bool empty() const noexcept { return work_.empty(); }

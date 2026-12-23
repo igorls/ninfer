@@ -1,5 +1,6 @@
 #include "core/buffer.h"
 #include "core/device.h"
+#include "core/platform.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
 #include "ninfer/ops/vision_patch.h"
 #include "ninfer/ops/embedding.h"
@@ -85,11 +86,16 @@ void embedding(DeviceContext& ctx, const oracle::PackedWeight& host, const Weigh
     }
 }
 
-void projection(DeviceContext& ctx, QType type, int n, int k, bool a4 = false) {
+void projection(DeviceContext& ctx, QType type, int n, int k,
+                ops::LinearPolicy policy = ops::LinearPolicy::A16Only) {
+    const bool a4 = ops::allows_a4(policy);
     oracle::PatternedWeightOptions options;
     if (type == QType::NVFP4_MUL) {
         options.weight_scale = .003713f;
         options.input_scale  = a4 ? .001931f : 0.f;
+    } else if (type == QType::Q4_G64_FP16 || type == QType::Q8_G32_FP16) {
+        options.row_split_scale = oracle::RowSplitScalePattern::Small;
+        options.row_split_codes = oracle::RowSplitCodePattern::Hashed;
     }
     auto host    = type == QType::BF16 ? test::linear_weights::make_bf16_weight(n, k, 441U)
                                        : oracle::make_patterned_weight(type, n, k, 441U, options);
@@ -101,14 +107,21 @@ void projection(DeviceContext& ctx, QType type, int n, int k, bool a4 = false) {
     for (auto& word : input)
         word = bits(std::uniform_real_distribution<float>(-1.8f, 1.8f)(random));
     std::fill_n(input.begin(), 16, bits(0.f));
-    input[21]         = bits(10.f);
-    auto dx           = upload(ctx, input);
-    const auto policy = a4 ? ops::LinearPolicy::AllowA4 : ops::LinearPolicy::A16Only;
-    const auto bytes  = ops::linear_workspace_capacity_bytes(type, n, k, policy, 1, 257);
+    input[21]        = bits(10.f);
+    auto dx          = upload(ctx, input);
+    const auto bytes = ops::linear_workspace_capacity_bytes(type, n, k, policy, 1, 257);
     DeviceBuffer backing(ctx.device(), std::max<std::size_t>(256, bytes));
     MemoryArena scratch(backing.span());
     double worst_relative = 0;
     std::vector<Word> first;
+#if NINFER_TARGET_ARC_B70
+    // On Arc Pro B70, Q4_G64 / Q8_G32 / BF16 switch from ALU GEMV (T <= 4) to XMX (T >= 5).
+    // Enforce 0-bit col-0 invariance within each compute regime while NVFP4_MUL & MXFP8 remain
+    // 0-bit invariant across every T >= 1.
+    const bool split_regime =
+        (type == QType::Q4_G64_FP16 || type == QType::Q8_G32_FP16 || type == QType::BF16);
+    std::vector<Word> first_xmx;
+#endif
     for (int columns : {1, 2, 7, 8, 9, 15, 16, 17, 32, 33, 64, 128, 129, 257}) {
         Tensor x(dx.span(), DType::BF16, {k, columns});
         DeviceBuffer dy(ctx.device(), std::size_t(n) * columns * 2);
@@ -124,13 +137,22 @@ void projection(DeviceContext& ctx, QType type, int n, int k, bool a4 = false) {
         for (int col : {0, columns - 1}) {
             dy.copy_to_host(observed.data(), n * 2, std::size_t(col) * n * 2);
             if (!col) {
+#if NINFER_TARGET_ARC_B70
+                auto& ref_col = (split_regime && columns >= 5) ? first_xmx : first;
+                if (ref_col.empty()) ref_col = observed;
+                if (observed != ref_col)
+                    throw std::runtime_error("projection changed with active column count");
+#else
                 if (first.empty()) first = observed;
                 if (observed != first)
                     throw std::runtime_error("projection changed with active column count");
+#endif
             }
             std::vector<double> represented(k);
             for (int j = 0; j < k; ++j) represented[j] = value(input[std::size_t(col) * k + j]);
+#if NINFER_TARGET_RTX5090
             if (a4) calibrate(represented, w.input_scale);
+#endif
             for (int j = 0; j < 37; ++j) {
                 const int rows[]{0, 31, 32, 127, 128, n / 2 - 1, n / 2, n - 1};
                 const int row = j < 8 ? rows[j] : int(random() % n);
@@ -144,13 +166,13 @@ void projection(DeviceContext& ctx, QType type, int n, int k, bool a4 = false) {
         }
         const double relative = std::sqrt(error / power);
         if (!(relative < .006)) {
-            std::cerr << "linear " << n << 'x' << k << " t=" << columns << " a4=" << a4
-                      << " rel_l2=" << relative << '\n';
+            std::cerr << "linear " << n << 'x' << k << " t=" << columns
+                      << " policy=" << int(policy) << " rel_l2=" << relative << '\n';
             throw std::runtime_error("projection oracle");
         }
         worst_relative = std::max(worst_relative, relative);
     }
-    std::cout << n << 'x' << k << " format=" << int(type) << " a4=" << a4
+    std::cout << n << 'x' << k << " format=" << int(type) << " policy=" << int(policy)
               << " max_rel_l2=" << worst_relative << std::endl;
 }
 
@@ -494,8 +516,8 @@ int main() {
                                                                      {2048, 6656},
                                                                      {8960, 1536}}})
             projection(ctx, QType::NVFP4_MUL, n, k);
-        projection(ctx, QType::NVFP4_MUL, 39936, 6656, true);
-        projection(ctx, QType::NVFP4_MUL, 6656, 19968, true);
+        projection(ctx, QType::NVFP4_MUL, 39936, 6656, ops::LinearPolicy::AllowA4);
+        projection(ctx, QType::NVFP4_MUL, 6656, 19968, ops::LinearPolicy::AllowA4);
         projection(ctx, QType::MXFP8, 4608, 1536);
         projection(ctx, QType::MXFP8, 1536, 1536);
         projection(ctx, QType::MXFP8, 1536, 8960);
@@ -503,6 +525,30 @@ int main() {
         projection(ctx, QType::BF16, 6656, 4096);
         projection(ctx, QType::BF16, 6656, 19968);
         projection(ctx, QType::BF16, 8704, 6656);
+#if NINFER_TARGET_ARC_B70
+        for (const auto [n, k] : std::array<std::pair<int, int>, 5>{{{8704, 6656},
+                                                                     {6656, 4096},
+                                                                     {39936, 6656},
+                                                                     {6656, 19968},
+                                                                     {202112, 6656}}}) {
+            projection(ctx, QType::Q4_G64_FP16, n, k, ops::LinearPolicy::AllowA8);
+            projection(ctx, QType::Q4_G64_FP16, n, k, ops::LinearPolicy::A16Only);
+        }
+        for (const auto [n, k] : std::array<std::pair<int, int>, 8>{{{4608, 1536},
+                                                                     {1536, 1536},
+                                                                     {8960, 1536},
+                                                                     {1536, 8960},
+                                                                     {4096, 6144},
+                                                                     {4096, 4096},
+                                                                     {6656, 4096},
+                                                                     {202112, 6656}}}) {
+            projection(ctx, QType::Q8_G32_FP16, n, k, ops::LinearPolicy::AllowA8);
+            projection(ctx, QType::Q8_G32_FP16, n, k, ops::LinearPolicy::A16Only);
+        }
+        projection(ctx, QType::BF16, 256, 6656);
+        projection(ctx, QType::BF16, 4096, 6144);
+        projection(ctx, QType::BF16, 4096, 4096);
+#endif
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

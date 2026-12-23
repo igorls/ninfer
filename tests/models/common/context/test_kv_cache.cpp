@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -324,6 +325,7 @@ int main() {
         check_record_geometry();
         check_action_batches();
         check_peer_batches();
+#if NINFER_BACKEND_CUDA
         int devices       = 0;
         const auto status = cudaGetDeviceCount(&devices);
         if (status == cudaErrorNoDevice || status == cudaErrorInsufficientDriver || !devices) {
@@ -332,6 +334,16 @@ int main() {
         }
         CUDA_CHECK(status);
         DeviceContext device;
+#else
+        std::optional<DeviceContext> maybe_device;
+        try {
+            maybe_device.emplace();
+        } catch (const std::exception&) {
+            std::cout << "SYCL GPU device unavailable\n";
+            return 77;
+        }
+        DeviceContext& device = *maybe_device;
+#endif
         check_record_execution(device);
         std::cout << "Packed Context records and execution tables passed\n";
         return 0;

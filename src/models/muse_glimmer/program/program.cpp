@@ -194,7 +194,7 @@ void RankProgramImpl::wait_for_device() const {
         else
             device.synchronize();
     } else if (context) {
-        CUDA_CHECK(cudaStreamSynchronize(device.transfer_stream()));
+        device.synchronize_transfer();
     }
 }
 
@@ -216,7 +216,7 @@ void RankProgramImpl::advance_context() {
             if (!frame.token_counts) continue;
             auto counts = resources.tensor(*frame.token_counts).slice(1, lane, 1);
             if (b.counts.empty()) {
-                CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), transfer.stream()));
+                fill_bytes_async({counts.data, counts.bytes(), transfer.device()}, 0, transfer);
             } else {
                 auto* host_buf = static_cast<std::int32_t*>(resources.context_counts().data);
                 b.counts.restore({host_buf, vocabulary});

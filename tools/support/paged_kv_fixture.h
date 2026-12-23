@@ -3,8 +3,11 @@
 #include "core/buffer.h"
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
+#include "core/transfer.h"
 
-#include <cuda_runtime_api.h>
+#if NINFER_BACKEND_CUDA
+#    include <cuda_runtime_api.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -91,10 +94,17 @@ public:
             if (begin == end) return true;
             const auto width = end - begin;
             std::vector<std::byte> bytes(width * pages_);
+#if NINFER_BACKEND_CUDA
             CUDA_CHECK(cudaMemcpy2D(bytes.data(), width,
-                                        static_cast<const std::byte*>(storage_.data()) +
-                                            physical_offset(0) + begin,
-                                        stride_, width, pages_, cudaMemcpyDeviceToHost));
+                                    static_cast<const std::byte*>(storage_.data()) +
+                                        physical_offset(0) + begin,
+                                    stride_, width, pages_, cudaMemcpyDeviceToHost));
+#elif NINFER_BACKEND_SYCL
+            for (std::int32_t page = 0; page < pages_; ++page) {
+                storage_.copy_to_host(bytes.data() + static_cast<std::size_t>(page) * width, width,
+                                      static_cast<std::size_t>(physical_offset(page)) + begin);
+            }
+#endif
             return intact(bytes);
         };
         for (const auto& plane : layout_.planes) {
@@ -129,16 +139,30 @@ private:
         for (int head = 0; head < count; ++head) {
             auto* record_plane = packed + head * plane.head_stride_bytes;
             auto* dense_plane  = contiguous + head * plane.head_stride_bytes * pages_;
+#if NINFER_BACKEND_CUDA
             if (upload)
                 CUDA_CHECK(cudaMemcpy2D(record_plane, stride_, dense_plane, width, width, pages_,
                                         cudaMemcpyDefault));
             else
                 CUDA_CHECK(cudaMemcpy2D(dense_plane, width, record_plane, stride_, width, pages_,
                                         cudaMemcpyDefault));
+#elif NINFER_BACKEND_SYCL
+            static DeviceContext transfer_ctx(storage_.device().index());
+            const auto exec = transfer_ctx.execution_view();
+            for (std::int32_t page = 0; page < pages_; ++page) {
+                const MemorySpan rec_span{record_plane + static_cast<std::size_t>(page) * stride_,
+                                          width, storage_.device()};
+                const MemorySpan den_span{dense_plane + static_cast<std::size_t>(page) * width,
+                                          width, dense.device};
+                copy_bytes(upload ? rec_span : den_span, upload ? den_span : rec_span, exec);
+            }
+#endif
         }
+#if NINFER_BACKEND_CUDA
         // Device-to-device cudaMemcpy2D may return before completion. Callers launch
         // on independent nonblocking streams, so complete this fixture-owned copy.
         CUDA_CHECK(cudaStreamSynchronize(nullptr));
+#endif
     }
 
     KVPageLayout layout_;

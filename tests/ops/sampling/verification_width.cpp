@@ -419,9 +419,17 @@ int causal_stopping(bool sparse, bool sharded) {
             if (full_sparse) {
                 // Update only the leading scores in each full-vocabulary column.
                 // The target mask admits only tokens 0 and 8.
+#if NINFER_BACKEND_CUDA
                 CUDA_CHECK(cudaMemcpy2DAsync(input_buf.data(), physical_rows * 2, logits.data(),
                                              vocab * 2, vocab * 2, width * batch,
                                              cudaMemcpyHostToDevice, cuda.stream()));
+#else
+                for (int col = 0; col < width * batch; ++col) {
+                    input_buf.copy_from_host(logits.data() + std::size_t(col) * vocab,
+                                             std::size_t(vocab) * 2,
+                                             std::size_t(col) * physical_rows * 2);
+                }
+#endif
             } else {
                 upload(width * batch);
             }

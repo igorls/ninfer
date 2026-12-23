@@ -72,6 +72,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen4_35b_a3b_pro6000_rco_quality` | GSQ-RCO high-quality profile for 96 GB PRO 6000: Top-24 block-FP8 + 16 A16 NVFP4 MSE experts (zero W4A4), BF16 shared/embedding/final HC/QSA/GDN out, Q8 GDN in, FP8 output head & layer HCs (DFlash2 shortlist compatible), paged NF4 PLE, quantized Vision | Optional `dflash2` |
 | `qwen4_35b_a3b_rtx5090_rco_asym` | GSQ-RCO asymmetric profile for 32 GB RTX 5090 / PRO 4500: Top-20 `Q4_G64`/`Q6_G64` (`Q8` shared) + 20 A4 NVFP4 MSE (`BF16` shared) experts (CPU offload compatible), BF16 embedding/final HC/QSA index, selective BF16/Q8 mixers, FP8 output head, Host/Disk NF4 PLE, quantized Vision | Optional `calibration`, `dflash2` |
 | `muse_glimmer_1_5_30b` | Official NVFP4 target and assistant, mixed MXFP8/NVFP4 Vision, or BF16 text | `dflash2` when selected |
+| `muse_glimmer_1_5_30b_arc_b70` | Intel Arc Pro B70 (Xe2) native integer profile: `Q4_G64_FP16` (`AllowA8`) text projections, `Q8_G32_FP16` (`AllowA8`) output head, Vision encoder layers and DFlash2 projections, `BF16` embedding, Vision patch/adapter/projection and DFlash2 conv/selector weights | `dflash2` when selected |
 | `inkling2` | Native `nvfp4_mul` (layers 0-19) and `mxfp8` (layers 20-23) routed MoE experts; BF16/FP32 backbone, PE-Lang Vision and 3-layer DSpark | None (`mtp.safetensors` from `--model` or `--source dspark=PATH`) |
 
 These names select conversion choices. Runtime execution is selected from the architecture,
@@ -159,6 +160,31 @@ values. It adds 64 storage rows to both vocabulary matrices. Only the first 202,
 IDs are visible to the tokenizer, sampler, scoring and speculation. See the
 [model contract](maintainer/muse-glimmer.md) for component selection and the
 [measured sizes](performance.md#muse-glimmer-15-30b).
+
+For Intel Arc Pro B70 (`arc_b70` / Xe2), use `muse_glimmer_1_5_30b_arc_b70` to encode native
+`RowSplit` integer weights (`Q4_G64_FP16` for all 52 text layer projections, `Q8_G32_FP16` for
+`text/output_head`, the 50 Vision encoder layers and DFlash2 linear projections, all with
+`AllowA8`; `BF16` for `text/token_embedding`, norms/biases, `vision/{patch,adapter/*,projection}`,
+and DFlash2 dynamic-conv `kernel_projection`, `candidate_selector/hidden_projection` and
+codebooks). Use the official [BF16 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
+as `--model` to avoid double quantization; pre-quantized ModelOpt NVFP4/MXFP8 checkpoints (such
+as pairing the BF16 target with the official NVFP4 assistant) are also accepted via decoded
+floating-point values.
+
+```bash
+python3 -m tools.convert \
+  --model /models/Muse-Glimmer-1.5-30B \
+  --recipe muse_glimmer_1_5_30b_arc_b70 --components text,vision,dflash2 \
+  --source dflash2=/models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --name Muse-Glimmer-1.5-30B-Arc-B70 \
+  --out out/muse-arc-b70.ninfer
+```
+
+The resulting weight payload is about 16.3 GiB for text, 2.0 GiB for Vision and 2.9 GiB for
+DFlash2 (about 21.2 GiB total, leaving headroom for KV cache and workspace on a 32 GiB Arc Pro
+B70). `grouped_mse` runs on CUDA by default; add `--device cpu` on CPU-only hosts (or override
+the method to `grouped_absmax` for faster CPU-only conversion). The existing
+`muse_glimmer_1_5_30b` recipe remains unchanged for Blackwell NVFP4/MXFP8 and BF16 conversion.
 
 ### Qwen3.8-27B `nvfp4full`
 

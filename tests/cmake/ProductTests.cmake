@@ -89,7 +89,10 @@ ninfer_add_test(ninfer_metrics_test
 
 ninfer_add_test(ninfer_http_error_handler_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_error_handler.cpp"
-  LIBRARIES ninfer_serve CUDA::toolkit)
+  LIBRARIES ninfer_serve)
+if(NINFER_BACKEND_CUDA)
+  target_link_libraries(ninfer_http_error_handler_test PRIVATE CUDA::toolkit)
+endif()
 
 ninfer_add_test(ninfer_http_transport_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_transport.cpp"

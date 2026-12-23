@@ -107,8 +107,7 @@ struct Fixture {
         d_drafts.copy_from_host(drafts.data(), drafts.size() * 4);
         d_masks.copy_from_host(masks.data(), masks.size() * 4);
         d_configs.copy_from_host(configs.data(), configs.size() * sizeof(ops::SamplingConfig));
-        CUDA_CHECK(cudaMemset(d_keys.data(), 0xa5, d_keys.bytes()));
-        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        d_keys.fill(0xa5);
     }
 
     void launch(CudaExecutionView cuda, Tensor* records = nullptr,
@@ -232,14 +231,17 @@ int probability_readout(int rows, int ranks, int cap, int batch) {
     GuardedDeviceBuffer sampled(batch * 4), legacy(batch * 4), confidence(batch * 4);
     Tensor y(sampled.span(), DType::I32, {batch}), old(legacy.span(), DType::I32, {batch}),
         p(confidence.span(), DType::FP32, {batch});
-    DecodeGraphDefinition definition;
-    definition.capture(e.stream(), [&] {
+    const auto run_readout = [&] {
         f.launch(e, &gathered, &arena);
         ops::sample_vocabulary_candidates(gathered, cfg, pos, ops::kSamplePurposeDecode, y, p,
                                           live_rows, e);
-    });
+    };
+    DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
-    graph.instantiate(definition);
+    if (decode_graphs_supported()) {
+        definition.capture(e.stream(), run_readout);
+        graph.instantiate(definition);
+    }
     int failures = 0;
     for (int phase = 0; phase < 2; ++phase) {
         f.reset(phase);
@@ -267,7 +269,10 @@ int probability_readout(int rows, int ranks, int cap, int batch) {
                 std::copy_n(f.logits.begin() + (rank * batch + b) * rows, rows,
                             logits.begin() + b * physical + rank * rows);
 
-        graph.launch(e.stream());
+        if (graph.ready())
+            graph.launch(e.stream());
+        else
+            run_readout();
         f.launch(e);
         ops::sample_vocabulary_candidates(f.keys, cfg, pos, ops::kSamplePurposeDecode, old, {},
                                           live_rows, e);
@@ -315,14 +320,20 @@ int probability_readout(int rows, int ranks, int cap, int batch) {
 int extraction(int rows, int tokens, int batch, int ranks, int cap, bool controls, int steps = -1) {
     Fixture f(rows, tokens, batch, ranks, cap, controls, controls, steps);
     auto& device = cuda_environment().context;
+    const auto run_extract = [&] { f.launch(device.execution_view()); };
     DecodeGraphDefinition definition;
-    definition.capture(device.stream(), [&] { f.launch(device.execution_view()); });
     DecodeGraphExecutable graph;
-    graph.instantiate(definition);
+    if (decode_graphs_supported()) {
+        definition.capture(device.stream(), run_extract);
+        graph.instantiate(definition);
+    }
     int errors = 0;
     for (int phase = 0; phase < 2; ++phase) {
         f.reset(phase);
-        graph.launch(device.stream());
+        if (graph.ready())
+            graph.launch(device.stream());
+        else
+            run_extract();
         device.synchronize();
         errors += verify_exact(
             "local candidates",
@@ -388,20 +399,26 @@ int sample_decisions(bool stochastic) {
     Tensor in(d_keys.span(), DType::I64, {cap, 1, batch, ranks}),
         pos(d_pos.span(), DType::I32, {batch}), out(d_out.span(), DType::I32, {batch});
     auto& device = cuda_environment().context;
-    DecodeGraphDefinition definition;
-    definition.capture(device.stream(), [&] {
+    const auto run_sample = [&] {
         ops::sample_vocabulary_candidates(in, static_cast<const ops::SamplingConfig*>(d_cfg.data()),
                                           pos, ops::kSamplePurposeDecode, out, {}, {},
                                           device.execution_view());
-    });
+    };
+    DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
-    graph.instantiate(definition);
+    if (decode_graphs_supported()) {
+        definition.capture(device.stream(), run_sample);
+        graph.instantiate(definition);
+    }
     int errors = 0, first = 0, draws = 0;
     for (int round = 0; round < (stochastic ? 1024 : 2); ++round) {
         std::iota(positions.begin(), positions.end(), round * batch + 17);
         d_pos.copy_from_host(positions.data(), batch * 4);
-        CUDA_CHECK(cudaStreamSynchronize(nullptr));
-        graph.launch(device.stream());
+        cuda_synchronize();
+        if (graph.ready())
+            graph.launch(device.stream());
+        else
+            run_sample();
         device.synchronize();
         const auto values = from_device<int>(d_out.data(), batch);
         for (int x : values) {
@@ -412,9 +429,11 @@ int sample_decisions(bool stochastic) {
     }
     if (stochastic) errors += std::abs(double(first) / draws - 2.0 / 3.0) > .03;
     // Global empty support is represented explicitly rather than a rank-local failure.
-    CUDA_CHECK(cudaMemset(d_keys.data(), 0, d_keys.bytes()));
-    CUDA_CHECK(cudaStreamSynchronize(nullptr));
-    graph.launch(device.stream());
+    d_keys.fill(0);
+    if (graph.ready())
+        graph.launch(device.stream());
+    else
+        run_sample();
     device.synchronize();
     errors += verify_exact("empty global candidates", from_device<int>(d_out.data(), batch),
                            std::vector<int>(batch, -1));
@@ -485,21 +504,27 @@ int merged_support() {
     Tensor kt(dk.span(), DType::I64, {20, 1, batch, 4}), pt(dp.span(), DType::I32, {batch});
     Tensor ot(dout.span(), DType::I32, {batch});
     auto& device = cuda_environment().context;
-    DecodeGraphDefinition definition;
-    definition.capture(device.stream(), [&] {
+    const auto run_merged = [&] {
         ops::sample_vocabulary_candidates(kt, static_cast<const ops::SamplingConfig*>(dc.data()),
                                           pt, ops::kSamplePurposeDecode, ot, {}, {},
                                           device.execution_view());
-    });
+    };
+    DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
-    graph.instantiate(definition);
+    if (decode_graphs_supported()) {
+        definition.capture(device.stream(), run_merged);
+        graph.instantiate(definition);
+    }
     std::array<int, 20> histogram{};
     int errors = 0;
     for (int round = 0; round < 512; ++round) {
         std::vector<int> positions(batch, round + 31);
         dp.copy_from_host(positions.data(), batch * 4);
-        CUDA_CHECK(cudaStreamSynchronize(nullptr));
-        graph.launch(device.stream());
+        cuda_synchronize();
+        if (graph.ready())
+            graph.launch(device.stream());
+        else
+            run_merged();
         device.synchronize();
         for (int id : from_device<int>(dout.data(), batch)) {
             if (id < 0 || id >= 20)
@@ -533,19 +558,25 @@ int acceptance_probability() {
     Tensor ot(dout.span(), DType::I32, {2, batch});
     Tensor nt(dn.span(), DType::I32, {batch});
     auto& device = cuda_environment().context;
-    DecodeGraphDefinition definition;
-    definition.capture(device.stream(), [&] {
+    const auto run_accept = [&] {
         ops::accept_vocabulary_candidates(kt, static_cast<const ops::SamplingConfig*>(dc.data()),
                                           dt, et, lt, ot, nt, {}, device.execution_view());
-    });
+    };
+    DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
-    graph.instantiate(definition);
+    if (decode_graphs_supported()) {
+        definition.capture(device.stream(), run_accept);
+        graph.instantiate(definition);
+    }
     int errors = 0, accepted = 0;
     for (int round = 0; round < 512; ++round) {
         std::vector<int> positions(batch, round * 7);
         dl.copy_from_host(positions.data(), batch * 4);
-        CUDA_CHECK(cudaStreamSynchronize(nullptr));
-        graph.launch(device.stream());
+        cuda_synchronize();
+        if (graph.ready())
+            graph.launch(device.stream());
+        else
+            run_accept();
         device.synchronize();
         const auto result = from_device<int>(dout.data(), batch * 2);
         const auto counts = from_device<int>(dn.data(), batch);
@@ -575,12 +606,15 @@ int commit_prefixes() {
     Tensor selected(ds.span(), DType::I32, {b}), out(dc.span(), DType::I32, {v, s});
     out.nb[1]    = stride * 4;
     auto& device = cuda_environment().context;
-    DecodeGraphDefinition definition;
-    definition.capture(device.stream(), [&] {
+    const auto run_commit = [&] {
         ops::increment_token_counts_batch(input, n, selected, out, device.execution_view());
-    });
+    };
+    DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
-    graph.instantiate(definition);
+    if (decode_graphs_supported()) {
+        definition.capture(device.stream(), run_commit);
+        graph.instantiate(definition);
+    }
     int errors = 0;
     for (int phase = 0; phase < 2; ++phase) {
         if (phase) {
@@ -593,8 +627,11 @@ int commit_prefixes() {
             dv.copy_from_host(valid.data(), valid.size() * 4);
             ds.copy_from_host(slots.data(), slots.size() * 4);
         }
-        CUDA_CHECK(cudaStreamSynchronize(nullptr));
-        graph.launch(device.stream());
+        cuda_synchronize();
+        if (graph.ready())
+            graph.launch(device.stream());
+        else
+            run_commit();
         device.synchronize();
         for (int row = 0; row < b; ++row)
             for (int col = 0; col < valid[row]; ++col)
@@ -640,11 +677,16 @@ int concentrated_candidates() {
     f.d_masks.copy_from_host(f.masks.data(), f.masks.size() * 4);
     f.d_configs.copy_from_host(f.configs.data(), f.configs.size() * sizeof(ops::SamplingConfig));
     auto& device = cuda_environment().context;
+    const auto run_conc = [&] { f.launch(device.execution_view()); };
     DecodeGraphDefinition definition;
-    definition.capture(device.stream(), [&] { f.launch(device.execution_view()); });
     DecodeGraphExecutable graph;
-    graph.instantiate(definition);
-    graph.launch(device.stream());
+    if (decode_graphs_supported()) {
+        definition.capture(device.stream(), run_conc);
+        graph.instantiate(definition);
+        graph.launch(device.stream());
+    } else {
+        run_conc();
+    }
     device.synchronize();
     int errors =
         verify_exact("concentrated vocabulary candidates",
@@ -681,17 +723,20 @@ int padded_decisions() {
         sc(sparse_counts.span(), DType::I32, {b});
     auto& device               = cuda_environment().context;
     const auto* device_configs = static_cast<const ops::SamplingConfig*>(dc.data());
-    DecodeGraphDefinition definition;
-    definition.capture(device.stream(), [&] {
+    const auto run_padded = [&] {
         ops::sample_vocabulary_candidates(sk, device_configs, pv, ops::kSamplePurposeDecode, out,
                                           {}, lv, device.execution_view());
         ops::accept_vocabulary_candidates(tk, device_configs, dv, ev, pv, go, gc, lv,
                                           device.execution_view());
         ops::accept_vocabulary_candidates_sparse(tk, device_configs, dv, iv, qv, ev, pv, so, sc, lv,
                                                  device.execution_view());
-    });
+    };
+    DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
-    graph.instantiate(definition);
+    if (decode_graphs_supported()) {
+        definition.capture(device.stream(), run_padded);
+        graph.instantiate(definition);
+    }
     int errors = 0;
     for (int phase = 0; phase < 2; ++phase) {
         std::fill(sample_keys.begin(), sample_keys.end(), 0);
@@ -739,7 +784,10 @@ int padded_decisions() {
         for (auto* buffer : {&sampled, &greedy, &sparse, &greedy_counts, &sparse_counts})
             buffer->fill(0xff);
         cuda_synchronize();
-        graph.launch(device.stream());
+        if (graph.ready())
+            graph.launch(device.stream());
+        else
+            run_padded();
         device.synchronize();
         errors += verify_exact("padded vocabulary sample", from_device<int>(sampled.data(), b),
                                expected_sample);
@@ -803,8 +851,7 @@ int raw_greedy_contract(int rows, int ranks, int batch, bool dense_valid) {
         ids_lse(d_ids_lse.span(), DType::I32, {batch}),
         probs(d_probs.span(), DType::FP32, {batch});
 
-    DecodeGraphDefinition def;
-    def.capture(cuda.stream(), [&] {
+    const auto run_raw_greedy = [&] {
         for (int rank = 0; rank < ranks; ++rank) {
             Tensor x(d_logits.span().subspan(std::size_t(rank) * rows * batch * 2,
                                              std::size_t(rows) * batch * 2),
@@ -819,13 +866,20 @@ int raw_greedy_contract(int rows, int ranks, int batch, bool dense_valid) {
         ops::sample_vocabulary_candidates(keys, nullptr, {}, 0, ids_keys, {}, valid_tensor, cuda);
         ops::sample_vocabulary_candidates(records, nullptr, {}, 0, ids_lse, probs, valid_tensor,
                                           cuda);
-    });
+    };
+    DecodeGraphDefinition def;
     DecodeGraphExecutable graph;
-    graph.instantiate(def);
+    if (decode_graphs_supported()) {
+        def.capture(cuda.stream(), run_raw_greedy);
+        graph.instantiate(def);
+    }
     d_ids_keys.fill(0xaa);
     d_ids_lse.fill(0xbb);
     d_probs.fill(0xcc);
-    graph.launch(cuda.stream());
+    if (graph.ready())
+        graph.launch(cuda.stream());
+    else
+        run_raw_greedy();
     device.synchronize();
 
     const auto got_k = from_device<int>(d_ids_keys.data(), batch);
@@ -997,18 +1051,23 @@ int large_alignment_contract() {
         pt(pos.span(), DType::I32, {batch}), kt(keys_buf.span(), DType::I64, {20, width, batch}),
         kt4(keys_buf.span(), DType::I64, {20, width, batch, 1}),
         ot(output.span(), DType::I32, {width, batch}), ct(counts.span(), DType::I32, {batch});
-    DecodeGraphDefinition definition;
-    definition.capture(cuda.stream(), [&] {
+    const auto run_large_align = [&] {
         ops::vocabulary_candidates(xt, 0, domain,
                                    static_cast<const ops::SamplingConfig*>(configs.data()), vt, dt,
                                    ops::CandidateFormat::Keys, kt, workspace, cuda);
         ops::accept_vocabulary_candidates(kt4,
                                           static_cast<const ops::SamplingConfig*>(configs.data()),
                                           dt, nt, pt, ot, ct, {}, cuda);
-    });
+    };
+    DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
-    graph.instantiate(definition);
-    graph.launch(cuda.stream());
+    if (decode_graphs_supported()) {
+        definition.capture(cuda.stream(), run_large_align);
+        graph.instantiate(definition);
+        graph.launch(cuda.stream());
+    } else {
+        run_large_align();
+    }
     cuda_synchronize(cuda.stream());
     int failures = 0;
     failures += verify_exact("large odd-row acceptance",

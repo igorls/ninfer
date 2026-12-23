@@ -1,9 +1,12 @@
 #include "core/device.h"
 #include "core/state_image.h"
+#include "core/transfer.h"
 #include "models/common/context/directory.h"
 #include "models/common/context/transfer.h"
 
-#include <cuda_runtime.h>
+#if NINFER_BACKEND_CUDA
+#    include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -13,6 +16,7 @@
 #include <exception>
 #include <iostream>
 #include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -33,9 +37,11 @@ void expect(bool condition, std::string_view message) {
     std::cerr << "FAIL: " << message << '\n';
 }
 
+#if NINFER_BACKEND_CUDA
 bool cuda_unavailable(cudaError_t error) {
     return error == cudaErrorNoDevice || error == cudaErrorInsufficientDriver;
 }
+#endif
 
 void test_release_set_equality() {
     store::ContextReleaseSet planned{.records   = {{{0, store::ContextMemory::Device}, {0, 5, 1}},
@@ -569,8 +575,10 @@ void test_state_store(ninfer::DeviceContext& device) {
         const auto source_slot = images.physical_offset(*shared);
         const std::array<std::uint16_t, 8> content{1, 3, 5, 7, 9, 11, 13, 15};
         const auto hidden = hidden_slot(source_slot);
-        CUDA_CHECK(cudaMemcpyAsync(hidden.data, content.data(), sizeof(content),
-                                   cudaMemcpyHostToDevice, device.stream()));
+        ninfer::copy_bytes(ninfer::MemorySpan{hidden.data, sizeof(content), device.device()},
+                           ninfer::ConstMemorySpan{content.data(), sizeof(content),
+                                                   ninfer::Device::cpu()},
+                           device.execution_view());
         images.freeze(*shared);
         images.retain_checkpoint_reference(*shared); // Cache checkpoint.
         images.retain_checkpoint_reference(*shared); // Paused request snapshot.
@@ -591,8 +599,11 @@ void test_state_store(ninfer::DeviceContext& device) {
         physical.copy(source_slot, images.physical_offset(*last_reader), device.execution_view());
         std::array<std::uint16_t, 8> observed{};
         const auto last_hidden = hidden_slot(images.physical_offset(*last_reader));
-        CUDA_CHECK(cudaMemcpyAsync(observed.data(), last_hidden.data, sizeof(observed),
-                                   cudaMemcpyDeviceToHost, device.stream()));
+        ninfer::copy_bytes(ninfer::MemorySpan{observed.data(), sizeof(observed),
+                                              ninfer::Device::cpu()},
+                           ninfer::ConstMemorySpan{last_hidden.data, sizeof(observed),
+                                                   device.device()},
+                           device.execution_view());
         device.synchronize();
         expect(observed == content, "remaining State reader retains the exact source content");
         if (cancel_last_reader) {
@@ -638,7 +649,7 @@ void test_state_store(ninfer::DeviceContext& device) {
         expect(transfer && images.host_occupied() == 1 &&
                    images.release_checkpoint_owner(*shared) && images.valid(*shared),
                "submitted State transfer retains a retired checkpoint source");
-        CUDA_CHECK(cudaStreamSynchronize(device.transfer_stream()));
+        device.synchronize_transfer();
         if (cancel_transfer) {
             transfer.reset();
         } else {
@@ -696,7 +707,7 @@ void test_state_store(ninfer::DeviceContext& device) {
     expect(d2h.has_value() && images.host_occupied() == 1 &&
                images.residency(*host_source) == store::StateResidency::DeviceOnly,
            "incomplete State D2H does not publish a Host replica");
-    CUDA_CHECK(cudaStreamSynchronize(device.transfer_stream()));
+    device.synchronize_transfer();
     d2h->publish(true);
     expect(images.residency(*host_source) == store::StateResidency::Both &&
                images.host_occupied() == 1 &&
@@ -730,7 +741,7 @@ void test_state_store(ninfer::DeviceContext& device) {
     if (h2d_source) enqueue(*h2d_source);
     expect(h2d_source && images.source_pins(*host_source) == 3,
            "Host replica remains shared while restoring its own Device replica");
-    CUDA_CHECK(cudaStreamSynchronize(device.transfer_stream()));
+    device.synchronize_transfer();
     bool rejected = false;
     try {
         h2d_source->publish(false);
@@ -780,16 +791,19 @@ void test_migration_state_fields(ninfer::DeviceContext& device) {
     const auto source = states.reserve_destination().value();
     std::vector<std::byte> words(storage.image_bytes());
     for (std::size_t i = 0; i < words.size(); ++i) words[i] = std::byte((i * 29 + 13) & 0xff);
-    CUDA_CHECK(cudaMemcpy(storage.image(states.physical_offset(source)).data, words.data(),
-                          words.size(), cudaMemcpyHostToDevice));
+    copy_bytes(MemorySpan{storage.image(states.physical_offset(source)).data, words.size(),
+                          device.device()},
+               ConstMemorySpan{words.data(), words.size(), Device::cpu()},
+               device.execution_view());
     states.complete_initialization(source);
     states.freeze(source);
     for (bool clear : {false, true}) {
         const auto destination = states.reserve_destination().value();
         std::vector<std::byte> expected(words.size(), std::byte{0x55});
         const auto image = storage.image(states.physical_offset(destination));
-        CUDA_CHECK(
-            cudaMemcpy(image.data, expected.data(), expected.size(), cudaMemcpyHostToDevice));
+        copy_bytes(MemorySpan{image.data, expected.size(), device.device()},
+                   ConstMemorySpan{expected.data(), expected.size(), Device::cpu()},
+                   device.execution_view());
         device.synchronize();
         store::ContextTransaction migration(directory);
         migration.own_state(destination);
@@ -808,8 +822,9 @@ void test_migration_state_fields(ninfer::DeviceContext& device) {
         migration.publish();
         executor.finish();
         std::vector<std::byte> observed(words.size());
-        CUDA_CHECK(
-            cudaMemcpy(observed.data(), image.data, observed.size(), cudaMemcpyDeviceToHost));
+        copy_bytes(MemorySpan{observed.data(), observed.size(), Device::cpu()},
+                   ConstMemorySpan{image.data, observed.size(), device.device()},
+                   device.execution_view());
         expect(observed == expected,
                "migration changed bytes outside its State field group or clear extent");
     }
@@ -820,6 +835,7 @@ void test_migration_state_fields(ninfer::DeviceContext& device) {
 } // namespace
 
 int main() {
+#if NINFER_BACKEND_CUDA
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
     if (cuda_unavailable(count_err) || count == 0) {
@@ -827,9 +843,21 @@ int main() {
         return 77;
     }
     CUDA_CHECK(count_err);
+#endif
 
     try {
+#if NINFER_BACKEND_CUDA
         ninfer::DeviceContext device(0);
+#else
+        std::optional<ninfer::DeviceContext> maybe_device;
+        try {
+            maybe_device.emplace(0);
+        } catch (const std::exception&) {
+            std::cout << "SKIP: no usable SYCL GPU device\n";
+            return 77;
+        }
+        ninfer::DeviceContext& device = *maybe_device;
+#endif
         test_release_set_equality();
         test_rank_local_placement();
         test_state_variants_and_metadata();

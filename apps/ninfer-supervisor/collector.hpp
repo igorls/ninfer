@@ -4,8 +4,10 @@
 #include "client_activity.hpp"
 #ifdef _WIN32
 #include "dxgi_query.hpp"
+#include "gpu_processes.hpp"
 #endif
 #include "insights.hpp"
+#include "level_zero_memory.hpp"
 #include "nvml_memory.hpp"
 #include "request_log_tail.hpp"
 
@@ -203,10 +205,16 @@ private:
     std::string last_admin_note_;
 #ifdef _WIN32
     DxgiSnapshot last_dxgi_;
+    GpuAdapterMemorySource adapter_memory_;
+    std::mutex nvidia_smi_mu_;
+    bool nvidia_smi_failed_ = false;
+    std::chrono::steady_clock::time_point nvidia_smi_failed_at_{};
+    std::string nvidia_smi_failure_;
 #endif
     nlohmann::json last_host_memory_;
     NvidiaMemory last_nvidia_;
     NvmlMemory nvml_;
+    LevelZeroMemory level_zero_;
     nlohmann::json last_gpu_processes_ = {{"ok", false}, {"apps", nlohmann::json::array()}};
     HealthObserver health_observer_;
     EngineStateProvider engine_state_provider_;

@@ -1622,6 +1622,115 @@ void test_tiny_suffix_and_marker_preservation() {
                           143U) != fx.instance.session->published_capture_frontiers.end(),
                 "substantial TurnClosure InputReplay frontier 143 was not captured on full cache");
     }
+
+    // 2d) Cold prompt (>= 100 uncached tokens) with strictly DefaultAutomatic mid-prompt capture
+    //     within a tiny tail (< 32 tokens, e.g. chat generation-header suffix at prompt - 6):
+    //     must NOT split into 2 prefill launches; prompt-end InputReplay still publishes.
+    {
+        EngineFixture fx([](MockSession& s) { s.device_capacity.store(64); });
+        MockPreparedPrompt p;
+        p.tokens = make_seq(200, 15);
+        p.advice.opportunities.push_back(
+            {PromptCacheMarkerKind::SharedStablePrefix, SharedCandidateEvidence::DefaultAutomatic,
+             194});
+        const auto res = fx.run(std::move(p), 2);
+        require(res.stats.reused_prompt_tokens == 0 && res.stats.computed_prefill_tokens == 200,
+                "cold prompt did not prefill all 200 tokens");
+        require(res.stats.engine_timing.prefill_units == 1,
+                "cold DefaultAutomatic tiny-tail capture split prefill into multiple units");
+        require(std::find(fx.instance.session->published_capture_frontiers.begin(),
+                          fx.instance.session->published_capture_frontiers.end(),
+                          194U) == fx.instance.session->published_capture_frontiers.end(),
+                "cold DefaultAutomatic tiny-tail frontier 194 should have been skipped");
+        require(std::find(fx.instance.session->published_capture_frontiers.begin(),
+                          fx.instance.session->published_capture_frontiers.end(),
+                          200U) != fx.instance.session->published_capture_frontiers.end(),
+                "prompt-end InputReplay frontier 200 was not published");
+    }
+
+    // 2e) Cold prompt with ExplicitBoundary, RequestedAutomatic, or EngineStructural within a
+    //     tiny tail (< 32 tokens) MUST still split and publish that exact frontier.
+    for (const auto evidence : {SharedCandidateEvidence::ExplicitBoundary,
+                                SharedCandidateEvidence::RequestedAutomatic,
+                                SharedCandidateEvidence::EngineStructural}) {
+        EngineFixture fx([](MockSession& s) { s.device_capacity.store(64); });
+        MockPreparedPrompt p;
+        p.tokens = make_seq(200, 16);
+        p.advice.opportunities.push_back(
+            {PromptCacheMarkerKind::SharedStablePrefix, evidence, 194});
+        const auto res = fx.run(std::move(p), 2);
+        require(res.stats.engine_timing.prefill_units == 2,
+                "protected tiny-tail shared marker was unexpectedly suppressed");
+        require(std::find(fx.instance.session->published_capture_frontiers.begin(),
+                          fx.instance.session->published_capture_frontiers.end(),
+                          194U) != fx.instance.session->published_capture_frontiers.end(),
+                "protected tiny-tail frontier 194 was not published");
+    }
+
+    // 2f) Cold prompt with DefaultAutomatic far from the prompt end (tail 50 >= 32) still captures
+    //     when headroom is free.
+    {
+        EngineFixture fx([](MockSession& s) { s.device_capacity.store(64); });
+        MockPreparedPrompt p;
+        p.tokens = make_seq(200, 17);
+        p.advice.opportunities.push_back(
+            {PromptCacheMarkerKind::SharedStablePrefix, SharedCandidateEvidence::DefaultAutomatic,
+             150});
+        const auto res = fx.run(std::move(p), 2);
+        require(res.stats.engine_timing.prefill_units == 2,
+                "substantial-tail DefaultAutomatic capture was unexpectedly suppressed");
+        require(std::find(fx.instance.session->published_capture_frontiers.begin(),
+                          fx.instance.session->published_capture_frontiers.end(),
+                          150U) != fx.instance.session->published_capture_frontiers.end(),
+                "substantial-tail DefaultAutomatic frontier 150 was not published");
+    }
+
+    // 2g) Continuation split-head pattern (automatic_checkpoints=false, InputReplay at prompt - 17,
+    //     SharedPrefix at prompt_tokens): suppresses the redundant tiny-tail InputReplay split and
+    //     publishes the prompt-end SharedPrefix in 1 unit; automatic_checkpoints=true keeps it.
+    {
+        EngineFixture fx([](MockSession& s) { s.device_capacity.store(64); });
+        const auto prompt = make_seq(338, 18);
+        MockPreparedPrompt box;
+        box.tokens                       = prompt;
+        box.input_replay_frontier        = 321;
+        box.advice.automatic_checkpoints = false;
+        box.advice.opportunities.push_back({PromptCacheMarkerKind::SharedStablePrefix,
+                                            SharedCandidateEvidence::RequestedAutomatic, 338});
+        const auto res = fx.run(std::move(box), 4);
+        require(res.stats.engine_timing.prefill_units == 1,
+                "explicit split-head continuation split on redundant tiny-tail InputReplay");
+        require(std::find(fx.instance.session->published_capture_frontiers.begin(),
+                          fx.instance.session->published_capture_frontiers.end(),
+                          321U) == fx.instance.session->published_capture_frontiers.end(),
+                "redundant tiny-tail InputReplay frontier 321 should have been skipped");
+        require(std::find(fx.instance.session->published_capture_frontiers.begin(),
+                          fx.instance.session->published_capture_frontiers.end(),
+                          338U) != fx.instance.session->published_capture_frontiers.end(),
+                "prompt-end SharedPrefix frontier 338 was not published");
+
+        auto followup = prompt;
+        followup.push_back(77);
+        const auto r2 = fx.run(MockPreparedPrompt{.tokens = followup}, 1, false);
+        require(r2.stats.reused_prompt_tokens == 338,
+                "follow-up continuation read did not reuse prompt-end SharedPrefix at 338");
+    }
+    {
+        EngineFixture fx([](MockSession& s) { s.device_capacity.store(64); });
+        MockPreparedPrompt auto_cont;
+        auto_cont.tokens                       = make_seq(338, 19);
+        auto_cont.input_replay_frontier        = 321;
+        auto_cont.advice.automatic_checkpoints = true;
+        auto_cont.advice.opportunities.push_back({PromptCacheMarkerKind::SharedStablePrefix,
+                                                  SharedCandidateEvidence::RequestedAutomatic,
+                                                  338});
+        const auto res = fx.run(std::move(auto_cont), 4);
+        require(res.stats.engine_timing.prefill_units == 2 &&
+                    std::find(fx.instance.session->published_capture_frontiers.begin(),
+                              fx.instance.session->published_capture_frontiers.end(),
+                              321U) != fx.instance.session->published_capture_frontiers.end(),
+                "automatic_checkpoints=true continuation unexpectedly suppressed InputReplay 321");
+    }
 }
 
 // 3) Optional capture decoupling on a full cache: schedule_prefill() skips pre-TTFT reclaim for

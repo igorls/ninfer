@@ -79,7 +79,7 @@ private:
     std::vector<CudaEventTimer> timers_;
     std::vector<Segment> segments_;
     std::vector<runtime::ContextTransferObservation> observations_;
-    cudaStream_t submitted_stream_ = nullptr;
+    GpuStreamHandle submitted_stream_ = nullptr;
     bool occupied_                 = false;
     bool fenced_                   = false;
 };

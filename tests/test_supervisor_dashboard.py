@@ -116,6 +116,36 @@ const bigger = C.project(base, draft({capacity: 12 * GiB, reserve: 16 * GiB}));
 assert.ok(bigger.fits && bigger.reserveMaxGiB >= 16, 'a smaller pool makes room for a larger reserve');
 const other = C.project(base, draft({formatChanged: true, changed: ['KV cache format']}));
 assert.strictEqual(other.tokens, null, 'token figures wait for a restart when the KV format changes');
+
+// Non-CUDA Intel Arc Pro B70 state: Level Zero device_memory and generic graph_rebuild_estimate_bytes.
+const intelState = {
+  engine: {state: 'Running'},
+  health: {status: 200},
+  dxgi: {ok: true, vendor_id: 0x8086, device_id: 0xE223, adapter_name: 'Intel(R) Arc(TM) Pro B70 Graphics', dedicated_video_memory_bytes: 32558 * 1048576},
+  device_memory: {ok: true, source: 'level_zero', name: 'Intel(R) Arc(TM) Pro B70 Graphics', total_bytes: 32558 * 1048576, used_bytes: 20 * GiB},
+  admin_vram: {
+    device: {total_bytes: 32558 * 1048576, free_bytes: 11 * GiB, used_bytes: 20 * GiB},
+    plan: {
+      runtime_reservation_bytes: 6 * GiB,
+      minimum_context_capacity_bytes: 2 * GiB,
+      context_capacity_bytes: 4 * GiB,
+      context_capacity_automatic: false,
+      headroom_bytes: GiB,
+      available_after_weights_bytes: 14 * GiB,
+      graph_rebuild_estimate_bytes: GiB,
+      effective_concurrency: 4,
+    },
+    resources: {allocations: {device_bytes: 22 * GiB, device_weights_bytes: 16 * GiB}},
+    context: {capacities: [{domain: 'device', capacity_bytes: 4 * GiB, block_bytes: 64 * 1048576}]},
+    desktop_reserve: {configured_bytes: 4 * GiB},
+  },
+  engine_start: null,
+};
+const intelBase = C.baseline(intelState);
+assert.ok(intelBase && intelBase.graphs === GiB, 'Intel SYCL plan reads generic graph_rebuild_estimate_bytes');
+const intelProj = C.project(intelBase, {auto: false, capacity: 4 * GiB, reserve: 4 * GiB, maxContext: 32768,
+  concurrency: 4, prefillChunk: 2048, draftTokens: 0, prefixReuse: true, changed: [], formatChanged: false});
+assert.strictEqual(intelProj.reserveMaxGiB, 6, 'Intel Arc B70 reserve limit matches reserve_budget.hpp');
 console.log('capacity arithmetic ok');
 """
 

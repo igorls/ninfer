@@ -73,9 +73,13 @@ inline std::vector<std::int32_t> evenly_spaced_indices(std::int32_t extent,
 // The caller completes Device work and separately checks any allocation guards.
 inline int verify_preserved(const void* device, std::span<const std::byte> expected,
                             std::string_view label) {
+#if NINFER_BACKEND_CUDA
     std::vector<std::byte> actual(expected.size());
     cuda_check(cudaMemcpy(actual.data(), device, actual.size(), cudaMemcpyDeviceToHost),
                "copy preserved linear input");
+#else
+    const auto actual = from_device<std::byte>(device, expected.size());
+#endif
     if (std::equal(actual.begin(), actual.end(), expected.begin(), expected.end())) { return 0; }
     std::cerr << label << ": input payload was modified\n";
     return 1;

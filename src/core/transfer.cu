@@ -70,6 +70,20 @@ void copy_bytes_async(MemorySpan destination, ConstMemorySpan source, CudaExecut
     enqueue(destination, source, kind, execution);
 }
 
+void fill_bytes_async(MemorySpan destination, std::uint8_t value, CudaExecutionView execution) {
+    validate_memory(destination);
+    if (destination.device != execution.device()) {
+        throw std::invalid_argument("asynchronous fill requires destination on execution device");
+    }
+    if (destination.bytes == 0) { return; }
+    CudaDeviceScope scope(execution.device());
+    const auto error =
+        cudaMemsetAsync(destination.data, static_cast<int>(value), destination.bytes, execution.stream());
+    if (error != cudaSuccess) {
+        throw std::runtime_error(std::string("CUDA fill: ") + cudaGetErrorString(error));
+    }
+}
+
 void copy_rows_async(MemorySpan destination, std::size_t destination_pitch, ConstMemorySpan source,
                      std::size_t source_pitch, std::size_t width, std::size_t rows,
                      CudaExecutionView execution) {

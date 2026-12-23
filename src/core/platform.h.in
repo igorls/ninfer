@@ -2,6 +2,9 @@
 
 #cmakedefine01 NINFER_TARGET_RTX5090
 #cmakedefine01 NINFER_TARGET_SPARK
+#cmakedefine01 NINFER_TARGET_ARC_B70
+#cmakedefine01 NINFER_BACKEND_CUDA
+#cmakedefine01 NINFER_BACKEND_SYCL
 
 // Capabilities belong to each target; consumers should use the capability they need.
 #if NINFER_TARGET_RTX5090
@@ -9,5 +12,8 @@
 #    define NINFER_EXPERT_OFFLOAD 1
 #elif NINFER_TARGET_SPARK
 #    define NINFER_SHARED_PHYSICAL_MEMORY 1
+#    define NINFER_EXPERT_OFFLOAD 0
+#elif NINFER_TARGET_ARC_B70
+#    define NINFER_SHARED_PHYSICAL_MEMORY 0
 #    define NINFER_EXPERT_OFFLOAD 0
 #endif

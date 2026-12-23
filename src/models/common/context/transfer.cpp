@@ -330,10 +330,7 @@ void ContextMigration::drain() {
         if (fenced_ && submitted_stream_)
             completed_.synchronize();
         else if (!fenced_ && submitted_stream_) {
-            const auto status = cudaStreamSynchronize(submitted_stream_);
-            if (status != cudaSuccess)
-                throw std::runtime_error(std::string("context action drain failed: ") +
-                                         cudaGetErrorString(status));
+            stream_synchronize(submitted_stream_);
         }
     } catch (...) { error = std::current_exception(); }
     occupied_ = false;

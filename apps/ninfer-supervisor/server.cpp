@@ -592,6 +592,9 @@ nlohmann::json DashboardServer::state_json() {
         {"ok", snap.dxgi.ok},
         {"error", snap.dxgi.error},
         {"adapter_name", snap.dxgi.adapter_name},
+        {"vendor_id", snap.dxgi.vendor_id},
+        {"device_id", snap.dxgi.device_id},
+        {"dedicated_video_memory_bytes", snap.dxgi.dedicated_video_memory_bytes},
         {"budget_bytes", snap.dxgi.budget_bytes},
         {"supervisor_usage_bytes", snap.dxgi.current_usage_bytes},
         {"supervisor_usage_note", "DXGI CurrentUsage of the supervisor process, not the engine"},
@@ -601,6 +604,7 @@ nlohmann::json DashboardServer::state_json() {
 #endif
     nlohmann::json nvidia = {{"ok", snap.nvidia.ok},
                              {"error", snap.nvidia.error},
+                             {"source", snap.nvidia.source},
                              {"index", snap.nvidia.index},
                              {"name", snap.nvidia.name},
                              {"used_bytes", snap.nvidia.ok ? nlohmann::json(mib_to_bytes(snap.nvidia.used_mib)) : nlohmann::json(nullptr)},

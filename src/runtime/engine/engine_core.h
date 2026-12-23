@@ -917,6 +917,7 @@ private:
     static constexpr std::chrono::milliseconds kDefaultActiveAdmissionReclaimBudget{12};
     static constexpr std::chrono::milliseconds kDefaultIdleAdmissionReclaimBudget{50};
     static constexpr std::uint32_t kTinySuffixCaptureThreshold = 100;
+    static constexpr std::uint32_t kTinyTailCaptureThreshold   = 32;
 
     enum class CaptureReclaimMode : std::uint8_t { All, EssentialOnly, None };
 

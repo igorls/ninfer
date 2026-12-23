@@ -76,8 +76,8 @@ ExecutionTableStorage::ExecutionTableStorage(MemorySpan backing,
     : spec_(layout.spec), page_offsets_(layout.page_offsets.bind(backing)),
       context_arena_(context_arena), record_bytes_(record_bytes) {
     validate_memory(context_arena_);
-    if (backing.device.type() != DeviceType::CUDA || backing.device != context_arena_.device) {
-        throw std::invalid_argument("Execution tables require their Context arena's CUDA device");
+    if (!backing.device.is_gpu() || backing.device != context_arena_.device) {
+        throw std::invalid_argument("Execution tables require their Context arena's GPU device");
     }
     if (record_bytes_ == 0 || record_bytes_ > context_arena_.bytes ||
         spec_.logical_page_capacity == 0 || spec_.logical_page_capacity > INT32_MAX ||
@@ -133,8 +133,8 @@ ContextStorage::ContextStorage(MemorySpan device_arena, MemorySpan host_arena,
       tables_(tables.begin(), tables.end()) {
     validate_memory(device_arena_);
     validate_memory(host_arena_);
-    if (device_arena_.device.type() != DeviceType::CUDA || device_arena_.bytes > INT64_MAX) {
-        throw std::invalid_argument("Context Device arena requires I64-addressable CUDA storage");
+    if (!device_arena_.device.is_gpu() || device_arena_.bytes > INT64_MAX) {
+        throw std::invalid_argument("Context Device arena requires I64-addressable GPU storage");
     }
     if (host_arena_.bytes && (host_arena_.device != Device::cpu() || !host_arena_.host_pinned ||
                               host_arena_.bytes > INT64_MAX)) {
@@ -296,9 +296,7 @@ std::size_t ContextStorage::execute(const ContextAction& action, MemorySpan stag
                 if (value.destination.memory == ContextMemory::Host) {
                     std::memset(destination.data, 0, destination.bytes);
                 } else {
-                    CudaDeviceScope scope(execution.device());
-                    CUDA_CHECK(cudaMemsetAsync(destination.data, 0, destination.bytes,
-                                               execution.stream()));
+                    fill_bytes_async(destination, 0, execution);
                 }
             } else if constexpr (std::is_same_v<T, RecordCopy>) {
                 if (value.source == value.destination || value.source.bytes == 0) return 0;

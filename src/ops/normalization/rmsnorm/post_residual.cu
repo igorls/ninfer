@@ -1,4 +1,5 @@
 #include "ninfer/ops/residual_add_rmsnorm.h"
+#include "ninfer/ops/rmsnorm.h"
 
 #include "core/device.h"
 #include "ops/common/cuda/memory.cuh"
@@ -1006,6 +1007,24 @@ void post_rmsnorm_residual_add_rmsnorm_subspace(
     else
         launch.template operator()<false, false>();
     CUDA_CHECK(cudaGetLastError());
+}
+
+void rmsnorm_linear(const Tensor& x, const Tensor& norm_weight, float epsilon, bool unit_offset,
+                    Tensor& norm_scratch, const Weight& weight, Tensor& out, LinearPolicy policy,
+                    MemoryArena& workspace, CudaExecutionView execution) {
+    rmsnorm(x, norm_weight, epsilon, unit_offset, norm_scratch, execution);
+    linear(norm_scratch, weight, out, policy, workspace, execution);
+}
+
+void post_rmsnorm_residual_add_rmsnorm_linear(
+    const Tensor& residual, const Tensor& branch, const Tensor& post_weight, float post_epsilon,
+    bool post_unit_offset, const Tensor& next_weight, float next_epsilon, bool next_unit_offset,
+    Tensor& residual_out, Tensor& norm_scratch, const Weight& weight, Tensor& out,
+    LinearPolicy policy, MemoryArena& workspace, CudaExecutionView execution) {
+    post_rmsnorm_residual_add_rmsnorm(residual, branch, post_weight, post_epsilon, post_unit_offset,
+                                      next_weight, next_epsilon, next_unit_offset, residual_out,
+                                      norm_scratch, execution);
+    linear(norm_scratch, weight, out, policy, workspace, execution);
 }
 
 } // namespace ninfer::ops

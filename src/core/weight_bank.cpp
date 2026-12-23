@@ -118,8 +118,8 @@ Weight matrix_weight(const WeightBankView& bank, std::uint32_t expert, float inp
 }
 
 ExpertMatrixDeviceView device_weight_bank(const WeightBankView& bank) {
-    if (!bank.parent || bank.parent->device.type() != DeviceType::CUDA) {
-        throw std::invalid_argument("device weight bank requires CUDA backing");
+    if (!bank.parent || !bank.parent->device.is_gpu()) {
+        throw std::invalid_argument("device weight bank requires GPU backing");
     }
     const auto& layout = bank.layout;
     ExpertMatrixDeviceView out;
@@ -170,7 +170,7 @@ ExpertMatrixDeviceView indexed_weight_matrix(const WeightParent& parent,
                                              const std::uint64_t* offsets,
                                              const float* matrix_scales, ConstMemorySpan storage) {
     const auto& g = parent.geometry;
-    if (!parent.data || parent.device.type() != DeviceType::CUDA || !offsets ||
+    if (!parent.data || !parent.device.is_gpu() || !offsets ||
         parent.device != storage.device || g.shape.size() != 2 || g.layout == QuantLayout::Csf32)
         throw std::invalid_argument("indexed expert matrix requires a resident encoded matrix");
     return {parent.data,

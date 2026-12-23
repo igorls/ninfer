@@ -27,7 +27,12 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
          (model_type == "qwen4_exp_text" || model_type == "qwen4_exp")) ||
         (architecture == "Qwen4MoeForCausalLM" &&
          (model_type == "qwen4_moe_text" || model_type == "qwen4_moe"))) {
+#if NINFER_ENABLE_QWEN4_EXP
         return Architecture::Qwen4Exp;
+#else
+        throw std::invalid_argument(
+            "Qwen4Exp architecture is disabled in this build (NINFER_ENABLE_QWEN4_EXP=OFF)");
+#endif
     }
     if (architecture == "MuseGlimmerForConditionalGeneration" && model_type == "muse_glimmer_text")
         return Architecture::MuseGlimmer;
@@ -40,7 +45,12 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
 #endif
     }
     if (architecture == "GemmaEmbedding2" && model_type == "gemma_embedding2") {
+#if NINFER_ENABLE_GEMMA_EMBEDDING2
         return Architecture::GemmaEmbedding2;
+#else
+        throw std::invalid_argument(
+            "GemmaEmbedding2 is disabled in this build (NINFER_ENABLE_GEMMA_EMBEDDING2=OFF)");
+#endif
     }
     throw std::invalid_argument("unsupported architecture/config pair " +
                                 std::string(architecture) + "/" + std::string(model_type));

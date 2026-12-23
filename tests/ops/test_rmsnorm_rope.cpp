@@ -157,11 +157,12 @@ int verify_profile(const std::string& label, const std::vector<double>& got,
 
 template <class Launch, class Reset>
 void execute(Launch launch, Reset reset, bool graph) {
-    if (!graph) {
+    if (!graph || !decode_graphs_supported()) {
         launch(cuda_environment().default_execution);
         cuda_synchronize();
         return;
     }
+#if NINFER_BACKEND_CUDA
     cudaStream_t stream = nullptr;
     cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
     const auto stream_execution = ninfer::test::cuda_environment().context.execution_view(stream);
@@ -177,6 +178,20 @@ void execute(Launch launch, Reset reset, bool graph) {
         }
     }
     cuda_check(cudaStreamDestroy(stream), "destroy stream");
+#else
+    CudaStream owned_stream(ninfer::test::cuda_environment().context);
+    const auto stream           = owned_stream.stream();
+    const auto stream_execution = ninfer::test::cuda_environment().context.execution_view(stream);
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable executable;
+    definition.capture(stream, [&] { launch(stream_execution); });
+    executable.instantiate(definition);
+    for (int i = 0; i < 2; ++i) {
+        reset(stream_execution);
+        executable.launch(stream);
+        stream_synchronize(stream);
+    }
+#endif
 }
 
 int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
@@ -214,6 +229,7 @@ int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
                               cuda);
         },
         [&](CudaExecutionView cuda) {
+#if NINFER_BACKEND_CUDA
             const auto stream = cuda.stream();
             cuda_check(cudaMemcpyAsync(q_device.data(), q_bits.data(), q_device.bytes(),
                                        cudaMemcpyHostToDevice, stream),
@@ -221,6 +237,11 @@ int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
             cuda_check(cudaMemcpyAsync(k_device.data(), k_bits.data(), k_device.bytes(),
                                        cudaMemcpyHostToDevice, stream),
                        "reset k");
+#else
+            (void)cuda;
+            q_device.copy_from_host(q_bits.data(), q_device.bytes());
+            k_device.copy_from_host(k_bits.data(), k_device.bytes());
+#endif
         },
         graph);
 
@@ -266,10 +287,15 @@ int run_single_case(int tokens, int first_position, std::uint32_t seed, bool gra
             ops::rmsnorm_rope(position_tensor, weight_tensor, static_cast<float>(kEpsilon), static_cast<float>(kTheta), input_tensor, cuda);
         },
         [&](CudaExecutionView cuda) {
+#if NINFER_BACKEND_CUDA
             const auto stream = cuda.stream();
             cuda_check(cudaMemcpyAsync(input_device.data(), input_bits.data(), input_device.bytes(),
                                        cudaMemcpyHostToDevice, stream),
                        "reset K");
+#else
+            (void)cuda;
+            input_device.copy_from_host(input_bits.data(), input_device.bytes());
+#endif
         },
         graph);
 
@@ -401,8 +427,12 @@ int run_gated_case(int tokens, int first_position, bool distinct_axes, std::uint
         },
         [&](CudaExecutionView cuda) {
             for (auto* buffer : outputs) {
+#if NINFER_BACKEND_CUDA
                 cuda_check(cudaMemsetAsync(buffer->data(), 0xff, buffer->bytes(), cuda.stream()),
                            "reset gated output");
+#else
+                fill_bytes_async(buffer->span(), 0xff, cuda);
+#endif
             }
         },
         graph);

@@ -1,7 +1,11 @@
 #include "core/device.h"
 
+#include <cuda_profiler_api.h>
+
 #include <cstdio>
 #include <cstdlib>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -84,7 +88,70 @@ void destroy_event(cudaEvent_t& event) noexcept {
     }
 }
 
+std::string format_cuda_version(int version) {
+    if (version <= 0) { return {}; }
+    return std::to_string(version / 1000) + '.' + std::to_string((version % 1000) / 10);
+}
+
+std::string format_cuda_uuid(const cudaUUID_t& uuid) {
+    std::ostringstream out;
+    out << "GPU-" << std::hex << std::setfill('0');
+    for (int i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) { out << '-'; }
+        out << std::setw(2) << static_cast<unsigned int>(static_cast<unsigned char>(uuid.bytes[i]));
+    }
+    return out.str();
+}
+
 } // namespace
+
+DeviceRuntimeInfo query_device_runtime_info(int device) {
+    DeviceRuntimeInfo info;
+    info.backend_name    = "cuda";
+    info.compile_version = format_cuda_version(CUDART_VERSION);
+
+    int runtime_version = 0;
+    if (cudaRuntimeGetVersion(&runtime_version) == cudaSuccess) {
+        info.runtime_version = format_cuda_version(runtime_version);
+    }
+    int driver_version = 0;
+    if (cudaDriverGetVersion(&driver_version) == cudaSuccess) {
+        info.driver_version = format_cuda_version(driver_version);
+    }
+    cudaDeviceProp properties{};
+    if (cudaGetDeviceProperties(&properties, device) == cudaSuccess) {
+        info.gpu_name                  = properties.name;
+        info.gpu_uuid                  = format_cuda_uuid(properties.uuid);
+        info.total_device_memory_bytes = properties.totalGlobalMem;
+        info.compute_capability_major  = properties.major;
+        info.compute_capability_minor  = properties.minor;
+    }
+    return info;
+}
+
+void stream_synchronize(GpuStreamHandle stream) {
+    const auto status = cudaStreamSynchronize(stream);
+    if (status != cudaSuccess) {
+        throw std::runtime_error(cuda_error_message("cudaStreamSynchronize failed", status));
+    }
+}
+
+void stream_synchronize_noexcept(GpuStreamHandle stream) noexcept {
+    (void)cudaStreamSynchronize(stream);
+}
+
+void stream_synchronize(CudaExecutionView execution) {
+    CudaDeviceScope scope(execution.device());
+    stream_synchronize(execution.stream());
+}
+
+void profiler_start() { CUDA_CHECK(cudaProfilerStart()); }
+
+void profiler_stop() { CUDA_CHECK(cudaProfilerStop()); }
+
+void profiler_stop_noexcept() noexcept { (void)cudaProfilerStop(); }
+
+bool decode_graphs_supported() noexcept { return true; }
 
 DeviceAllocationError::DeviceAllocationError(const char* operation, std::size_t requested_bytes)
     : std::runtime_error(std::string(operation) + ": insufficient Device memory"),
@@ -333,6 +400,10 @@ const char* DeviceContext::sync_mode() const {
 
 void DeviceContext::synchronize() const { CUDA_CHECK(cudaStreamSynchronize(stream_)); }
 
+void DeviceContext::synchronize_transfer() const {
+    CUDA_CHECK(cudaStreamSynchronize(transfer_stream_));
+}
+
 CudaEventTimer::CudaEventTimer(const DeviceContext& ctx) : CudaEventTimer(ctx, ctx.stream()) {}
 
 CudaEventTimer::CudaEventTimer(const DeviceContext& ctx, cudaStream_t stream) : stream_(stream) {
@@ -410,6 +481,14 @@ float CudaEventTimer::stop_ms() {
 
 CudaCompletionEvent::CudaCompletionEvent(const DeviceContext& ctx) {
     ctx.bind_to_current_thread();
+    const cudaError_t err = cudaEventCreateWithFlags(&event_, cudaEventDisableTiming);
+    if (err != cudaSuccess) {
+        throw std::runtime_error(cuda_error_message("cudaEventCreateWithFlags failed", err));
+    }
+}
+
+CudaCompletionEvent::CudaCompletionEvent(CudaExecutionView execution) {
+    CudaDeviceScope scope(execution.device());
     const cudaError_t err = cudaEventCreateWithFlags(&event_, cudaEventDisableTiming);
     if (err != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaEventCreateWithFlags failed", err));

@@ -1,16 +1,55 @@
 #pragma once
+#include "models/common/graph_preparation.h"
+#include "runtime/executor/contract.h"
+
+namespace ninfer::runtime {
+[[nodiscard]] SessionEpoch next_session_epoch() noexcept;
+}
+
 #include "runtime/engine/startup.inl"
 
 namespace ninfer::runtime::detail {
 
+struct LocalPreparedDeviceRuntime {
+    using DeviceHandle = std::unique_ptr<DeviceContext>;
+
+    static DeviceHandle create_device(int device_id) {
+        return std::make_unique<DeviceContext>(device_id);
+    }
+
+    static DeviceMemorySnapshot snapshot(const DeviceHandle& device) {
+        return device_memory_snapshot(device->device());
+    }
+
+    static void synchronize(DeviceHandle& device) { device->synchronize(); }
+
+    template <class Setup>
+    static BuiltModel<typename Setup::Types>
+    finish_instance(Setup& setup, DeviceHandle device,
+                    std::unique_ptr<RankModelInstance<typename Setup::Types>> instance,
+                    typename Setup::Types::Frontend frontend,
+                    typename Setup::Types::PreparedSession session, StartupMemorySummary memory,
+                    LoadSummary load, ContextMachineCostModel cost_model,
+                    std::uint32_t max_concurrency) {
+        using Types   = typename Setup::Types;
+        auto worker   = std::make_unique<RankWorker<Types>>(std::move(device), std::move(instance));
+        auto executor = std::make_unique<LocalExecutor<Types>>(
+            std::move(worker), next_session_epoch(), max_concurrency);
+        auto inference = std::make_unique<InferenceInstance<Types>>(
+            setup.definition(), std::move(frontend), std::move(executor), std::move(session),
+            std::move(memory));
+        return {std::move(inference), std::move(load), std::move(cost_model)};
+    }
+};
+
 // Native preparation owns weights, calibration and execution resources through activation.
 // The same preparation contract serves local and distributed rank ownership.
-template <class Setup>
-BuiltModel<typename Setup::Types>
-build_prepared_local_model(const artifact::Reader& reader, EngineOptions& options,
-                           std::chrono::steady_clock::time_point start) {
+template <class Setup, class DeviceRuntime = LocalPreparedDeviceRuntime,
+          class Reader = artifact::Reader>
+auto build_prepared_local_model(const Reader& reader, EngineOptions& options,
+                                std::chrono::steady_clock::time_point start) {
     using Types = typename Setup::Types;
-    std::unique_ptr<artifact::Reader> rank_reader;
+    std::unique_ptr<Reader> rank_reader;
     if (options.deployment && options.deployment->ranks.size() == 1) {
         const auto& node = options.deployment->nodes.front();
         for (const auto& [key, value] : node.environment) {
@@ -23,22 +62,26 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
                 throw std::system_error(error, std::generic_category(),
                                         "set local rank environment");
         }
-        rank_reader = std::make_unique<artifact::Reader>(node.artifact);
+        rank_reader = std::make_unique<Reader>(node.artifact);
     }
     const auto& local_reader = rank_reader ? *rank_reader : reader;
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
-    Setup setup(reader, local_reader, options, Device::cuda(options.device));
+    Setup setup(reader, local_reader, options, Device::gpu(options.device));
     auto device = [&] {
         StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaInitialize);
-        auto value = std::make_unique<DeviceContext>(options.device);
+        auto value = DeviceRuntime::create_device(options.device);
         phase.complete();
         return value;
     }();
     auto preparation       = setup.preparation(local_reader, options, *device);
     const auto requirement = preparation->memory();
-    const auto initial     = device_memory_snapshot(device->device());
-    StartupMemoryBudget budget(initial, device_budget(initial.available_bytes()),
-                               options.memory_headroom_bytes, requirement.host_reservation_bytes);
+    const auto initial     = DeviceRuntime::snapshot(device);
+    set_runtime_desktop_reserve_floor(0);
+    if (initial.available_bytes() <= options.desktop_reserve_bytes)
+        throw std::invalid_argument("Device memory cannot leave the requested desktop reserve");
+    const auto limit = device_budget(initial.available_bytes() - options.desktop_reserve_bytes);
+    StartupMemoryBudget budget(initial, limit, options.memory_headroom_bytes,
+                               requirement.host_reservation_bytes);
     const auto available = budget.planning_available(initial);
     if (requirement.weight_bytes > available ||
         (initial.shared_physical_memory &&
@@ -54,8 +97,8 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
         return value;
     }();
     preparation->materialize();
-    device->synchronize();
-    const auto after_weights = device_memory_snapshot(device->device());
+    DeviceRuntime::synchronize(device);
+    const auto after_weights = DeviceRuntime::snapshot(device);
     const auto calibrate = [&] {
         StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaGraphCalibration);
         preparation->prepare_probe();
@@ -70,7 +113,7 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
         narrow = false;
         preparation->release_resources();
         preparation->select_narrow_targets(false, baseline_graphs.value_or(GraphMemorySummary{}));
-        device->synchronize();
+        DeviceRuntime::synchronize(device);
         if (!baseline_graphs) calibrate();
     };
     if (preparation->report(budget.planning_available(after_weights)).preparation_required) {
@@ -107,7 +150,7 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
             calibrate();
             baseline_graphs = preparation->graph_memory();
         }
-        const auto snapshot = device_memory_snapshot(device->device());
+        const auto snapshot = DeviceRuntime::snapshot(device);
         const auto baseline = resolve(snapshot);
         preparation->select_narrow_targets(true, narrow_graphs);
         narrow = true;
@@ -121,8 +164,8 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
     const auto prepare_description = [&] {
         StartupPhaseScope phase(options.startup_observer, StartupPhase::ProgramInitialize);
         for (unsigned attempt = 0; attempt < 2; ++attempt) {
-            capacity = gated_capacity(device_memory_snapshot(device->device()));
-            const auto before = device_memory_snapshot(device->device());
+            capacity = gated_capacity(DeviceRuntime::snapshot(device));
+            const auto before = DeviceRuntime::snapshot(device);
             std::optional<DeviceMemorySnapshot> ready;
             std::exception_ptr allocation_error;
             try {
@@ -132,8 +175,8 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
                 auto described = preparation->describe();
                 session.emplace(
                     setup.session(described, options.context_cache.checkpoint_interval));
-                device->synchronize();
-                ready = device_memory_snapshot(device->device());
+                DeviceRuntime::synchronize(device);
+                ready = DeviceRuntime::snapshot(device);
                 if (budget.fits(*ready)) {
                     described.budget.limit_bytes            = budget.limit();
                     described.budget.headroom_bytes         = budget.headroom();
@@ -144,6 +187,9 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
                     described.budget.retained_bytes =
                         budget.retained(before, requirement.weight_bytes);
                     described.budget.planned_slack_bytes   = capacity.planned_slack_bytes;
+                    described.budget.desktop_reserve_bytes = options.desktop_reserve_bytes;
+                    described.budget.requested_concurrency = options.max_concurrency;
+                    described.budget.effective_concurrency = options.max_concurrency;
                     capacity.available_after_weights_bytes = after_weights.available_bytes();
                     capacity.available_after_startup_bytes = ready->available_bytes();
                     phase.complete();
@@ -161,7 +207,7 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
             }
             session.reset();
             preparation->release_resources();
-            device->synchronize();
+            DeviceRuntime::synchronize(device);
             if (allocation_error) std::rethrow_exception(allocation_error);
             if (attempt == 1 || options.context_capacity.mode == ContextCapacityMode::Explicit)
                 throw ContextBudgetError(failure);
@@ -214,13 +260,11 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
     memory.device_budget_bytes    = budget.limit();
     memory.startup_retained_bytes = description.budget.retained_bytes;
     memory.rank_budgets           = {description.budget};
-    auto worker   = std::make_unique<RankWorker<Types>>(std::move(device), std::move(instance));
-    auto executor  = std::make_unique<LocalExecutor<Types>>(std::move(worker), next_session_epoch(),
-                                                            options.max_concurrency);
-    auto inference = std::make_unique<InferenceInstance<Types>>(
-        setup.definition(), std::move(frontend), std::move(executor), std::move(*session),
-        std::move(memory));
-    return {std::move(inference), std::move(load), std::move(cost.model)};
+    auto built = DeviceRuntime::finish_instance(
+        setup, std::move(device), std::move(instance), std::move(frontend), std::move(*session),
+        std::move(memory), std::move(load), std::move(cost.model), options.max_concurrency);
+    set_runtime_desktop_reserve_floor(options.desktop_reserve_bytes);
+    return built;
 }
 
 } // namespace ninfer::runtime::detail

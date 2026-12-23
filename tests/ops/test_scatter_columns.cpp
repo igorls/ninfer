@@ -36,8 +36,10 @@ int run(DType type, int features, int tokens, int batch) {
     };
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
-    definition.capture(device.stream(), launch);
-    graph.instantiate(definition);
+    if (decode_graphs_supported()) {
+        definition.capture(device.stream(), launch);
+        graph.instantiate(definition);
+    }
     int failures = 0;
     for (int phase = 0; phase < tokens + 2; ++phase) {
         auto expected = initial;
@@ -48,19 +50,16 @@ int run(DType type, int features, int tokens, int batch) {
                 std::copy_n(values.begin() + (b * tokens + columns[b]) * features, features,
                             expected.begin() + selected[b] * stride);
         }
-        CUDA_CHECK(cudaMemcpyAsync(output.data(), initial.data(), output.bytes(),
-                                   cudaMemcpyHostToDevice, device.stream()));
-        CUDA_CHECK(cudaMemcpyAsync(dc.data(), columns.data(), dc.size(), cudaMemcpyHostToDevice,
-                                   device.stream()));
+        output.copy_from_host(initial.data(), output.bytes());
+        dc.copy_from_host(columns.data(), dc.size());
         std::vector<std::int64_t> offsets(batch);
         for (int row = 0; row < batch; ++row)
             offsets[row] =
                 columns[row] < 0 ? kInvalidRecordOffset : records.byte_offset(selected[row]);
         device.synchronize();
         records.upload();
-        CUDA_CHECK(cudaMemcpyAsync(ds.data(), offsets.data(), ds.size(), cudaMemcpyHostToDevice,
-                                   device.stream()));
-        if (phase % 2)
+        ds.copy_from_host(offsets.data(), ds.size());
+        if ((phase % 2) && graph.ready())
             graph.launch(device.stream());
         else
             launch();
@@ -102,14 +101,16 @@ int run_ragged(DType type, int features, std::vector<int> lengths) {
     DecodeGraphDefinition definition;
     DecodeGraphKernelSlice slice;
     DecodeGraphExecutable graph;
-    definition.capture(device.stream(), [&] { slice.capture(device.stream(), launch); });
     int failures = 0;
-    if (slice.size() != 1) {
-        std::cerr << "scatter_ragged_last_columns: expected 1 captured kernel, got "
-                  << slice.size() << '\n';
-        ++failures;
+    if (decode_graphs_supported()) {
+        definition.capture(device.stream(), [&] { slice.capture(device.stream(), launch); });
+        if (slice.size() != 1) {
+            std::cerr << "scatter_ragged_last_columns: expected 1 captured kernel, got "
+                      << slice.size() << '\n';
+            ++failures;
+        }
+        graph.instantiate(definition);
     }
-    graph.instantiate(definition);
     for (int phase = 0; phase < 3; ++phase) {
         auto expected = initial;
         std::vector<std::int64_t> offsets(segments);
@@ -120,13 +121,11 @@ int run_ragged(DType type, int features, std::vector<int> lengths) {
             std::copy_n(values.begin() + static_cast<std::size_t>(last) * features, features,
                         expected.begin() + static_cast<std::size_t>(slot) * stride);
         }
-        CUDA_CHECK(cudaMemcpyAsync(output.data(), initial.data(), output.bytes(),
-                                   cudaMemcpyHostToDevice, device.stream()));
+        output.copy_from_host(initial.data(), output.bytes());
         device.synchronize();
         records.upload();
-        CUDA_CHECK(cudaMemcpyAsync(ds.data(), offsets.data(), ds.size(), cudaMemcpyHostToDevice,
-                                   device.stream()));
-        if (phase % 2)
+        ds.copy_from_host(offsets.data(), ds.size());
+        if ((phase % 2) && graph.ready())
             graph.launch(device.stream());
         else
             launch();

@@ -115,7 +115,8 @@ HBITMAP make_status_dot(TrayStatus status) {
 std::wstring memory_line(const NvidiaMemory& m) {
     if (!m.ok || m.total_mib == 0) { return L"GPU memory unavailable"; }
     wchar_t buf[128];
-    const double freeg = static_cast<double>(m.total_mib - m.used_mib) / 1024.0;
+    const std::uint64_t free_mib = m.total_mib >= m.used_mib ? (m.total_mib - m.used_mib) : 0;
+    const double freeg = static_cast<double>(free_mib) / 1024.0;
     const double tot   = static_cast<double>(m.total_mib) / 1024.0;
     _snwprintf_s(buf, _TRUNCATE, L"%.1f GB free of %.0f GB", freeg, tot);
     return buf;

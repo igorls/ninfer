@@ -525,8 +525,8 @@ struct OverlayRegistry::State {
           num_layers(static_cast<std::uint32_t>(config.text.layers.size())), device(dev.device()),
           subspace_dev(dev.device(),
                        sizeof(ops::SubspaceOverlayDeviceSlot) * ops::kMaxOverlaySlots) {
-        CUDA_CHECK(cudaMemsetAsync(subspace_dev.data(), 0, subspace_dev.size(), dev.stream()));
-        CUDA_CHECK(cudaStreamSynchronize(dev.stream()));
+        fill_bytes_async(subspace_dev.span(), 0, dev.execution_view());
+        dev.synchronize();
     }
 };
 
@@ -668,7 +668,7 @@ OverlaySlotInfo OverlayRegistry::load_overlay(std::string_view id, const std::st
                    {&state_->subspace_host[slot_idx], sizeof(ops::SubspaceOverlayDeviceSlot),
                     Device::cpu()},
                    transfer);
-        CUDA_CHECK(cudaStreamSynchronize(transfer.stream()));
+        stream_synchronize(transfer);
         State::MountedEntry mounted;
         mounted.info           = info;
         mounted.sha256_bytes   = parsed.sha256_bytes;
@@ -702,7 +702,7 @@ void OverlayRegistry::unload_overlay(std::string_view id, CudaExecutionView tran
                    {&state_->subspace_host[slot_idx], sizeof(ops::SubspaceOverlayDeviceSlot),
                     Device::cpu()},
                    transfer);
-        CUDA_CHECK(cudaStreamSynchronize(transfer.stream()));
+        stream_synchronize(transfer);
         retired_storage = std::move(it->second.device_storage);
         state_->entries.erase(it);
     }

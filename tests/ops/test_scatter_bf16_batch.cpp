@@ -95,11 +95,15 @@ int run_case(int d, int width, int batch, bool padded, int mode, bool replay, in
                     from_device<std::uint16_t>(destination.data(), expected.size()), expected);
             }
         } else {
-            if (phase == 1) {
-                definition.capture(device.stream(), capture);
-                graph.instantiate(definition);
+            if (decode_graphs_supported()) {
+                if (phase == 1) {
+                    definition.capture(device.stream(), capture);
+                    graph.instantiate(definition);
+                }
+                graph.launch(device.stream());
+            } else {
+                capture();
             }
-            graph.launch(device.stream());
             cuda_synchronize(device.stream());
             for (int slice = 0; slice < features; ++slice) oracle(slice);
             failures += verify_exact(

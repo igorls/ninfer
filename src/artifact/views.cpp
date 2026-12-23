@@ -8,7 +8,7 @@ WeightView bind_view(const ParameterReference& reference, const MaterializedArti
     out.shape             = reference.shape;
     std::uint64_t covered = 0;
     for (const auto& part : reference.binding.parts) {
-        const auto& parent = device.type() == DeviceType::CUDA
+        const auto& parent = device.is_gpu()
                                  ? materialized.device_parent(part.object)
                                  : materialized.host_parent(part.object);
         if (parent.device != device) { throw ArtifactError("weight backing device differs"); }

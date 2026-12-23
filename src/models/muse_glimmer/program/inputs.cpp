@@ -429,8 +429,9 @@ void RankProgramImpl::upload_sampling(bool pre_ingress) {
                 [&](std::size_t start_pos, std::size_t count) {
                     auto dst_dev =
                         dst.slice(1, static_cast<int>(start_pos), static_cast<int>(count));
-                    CUDA_CHECK(cudaMemsetAsync(
-                        dst_dev.data, 0xFF, count * words * sizeof(std::uint32_t), cuda.stream()));
+                    fill_bytes_async(
+                        {dst_dev.data, count * words * sizeof(std::uint32_t), cuda.device()},
+                        0xFF, cuda);
                 });
             f.row_mask_modes[b] = applied.mode;
             if (target_configs) target_configs[b].mask = applied.mask;

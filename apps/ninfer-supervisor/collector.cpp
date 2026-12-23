@@ -258,25 +258,127 @@ void Collector::poll_admin(Collected& out) {
     }
 }
 
-// Device-wide memory: NVML in process (one session for the supervisor's lifetime), with
-// nvidia-smi only when NVML cannot load.
+// Device-wide memory: routes by the bound DXGI adapter and optional gpu_vendor.
+// - Intel GPUs: Level Zero Sysman in process (one session for the supervisor's
+//   lifetime), falling back to Windows WDDM PDH adapter counters. Never invokes
+//   NVML or nvidia-smi on Intel-only hosts.
+// - NVIDIA GPUs: NVML in process, with rate-limited nvidia-smi fallback only when
+//   NVML cannot load on an NVIDIA adapter.
 void Collector::poll_device_memory(Collected& out) {
-    out.nvidia = nvml_.query(spec_.device);
+    const std::uint32_t preferred_vendor = parse_gpu_vendor_filter(spec_.gpu_vendor).value_or(0);
 #ifdef _WIN32
-    if (out.nvidia.ok || nvml_.available()) { return; }
+    const bool dxgi_ok              = out.dxgi.ok;
+    const std::uint32_t dxgi_vendor = out.dxgi.vendor_id;
+    const std::uint32_t dxgi_dev_id = out.dxgi.device_id;
+#else
+    const bool dxgi_ok              = false;
+    const std::uint32_t dxgi_vendor = 0;
+    const std::uint32_t dxgi_dev_id = 0;
+#endif
+    const DeviceMemoryBackend backend =
+        choose_device_memory_backend(dxgi_vendor, dxgi_ok, preferred_vendor);
+
+    if (backend == DeviceMemoryBackend::LevelZero) {
+        out.nvidia = level_zero_.query(spec_.device, dxgi_dev_id);
+#ifdef _WIN32
+        if (out.nvidia.ok) {
+            if (out.dxgi.ok) {
+                out.nvidia.name = prefer_gpu_display_name(out.nvidia.name, out.dxgi.adapter_name);
+            }
+            return;
+        }
+        if (out.dxgi.ok) {
+            NvidiaMemory pdh = adapter_memory_.sample(out.dxgi, spec_.device);
+            if (pdh.ok) {
+                out.nvidia = std::move(pdh);
+                return;
+            }
+            if (out.nvidia.error.empty()) { out.nvidia.error = std::move(pdh.error); }
+        }
+#endif
+        return;
+    }
+
+#ifdef _WIN32
+    if (backend == DeviceMemoryBackend::WddmPdh) {
+        out.nvidia = adapter_memory_.sample(out.dxgi, spec_.device);
+        return;
+    }
+#endif
+
+    out.nvidia = nvml_.query(spec_.device);
+    if (out.nvidia.ok) {
+#ifdef _WIN32
+        if (out.dxgi.ok) {
+            out.nvidia.name = prefer_gpu_display_name(out.nvidia.name, out.dxgi.adapter_name);
+        }
+#endif
+        return;
+    }
+
+    if (preferred_vendor == 0 && !nvml_.available() &&
+        (!dxgi_ok || dxgi_vendor != kGpuVendorNvidia)) {
+        NvidiaMemory lz = level_zero_.query(spec_.device, dxgi_dev_id);
+        if (lz.ok) {
+#ifdef _WIN32
+            if (out.dxgi.ok) {
+                lz.name = prefer_gpu_display_name(lz.name, out.dxgi.adapter_name);
+            }
+#endif
+            out.nvidia = std::move(lz);
+            return;
+        }
+    }
+
+#ifdef _WIN32
+    if (nvml_.available() || !should_try_nvidia_smi(dxgi_vendor, dxgi_ok, preferred_vendor)) {
+        return;
+    }
+    constexpr auto kNvidiaSmiRetry = std::chrono::seconds(60);
+    const auto now                 = std::chrono::steady_clock::now();
+    {
+        std::lock_guard lock(nvidia_smi_mu_);
+        if (nvidia_smi_failed_ && now - nvidia_smi_failed_at_ < kNvidiaSmiRetry) {
+            out.nvidia.error = nvidia_smi_failure_;
+            return;
+        }
+    }
     std::string csv;
     int rc = 0;
     if (!run_hidden_capture("nvidia-smi --query-gpu=index,memory.used,memory.total "
                             "--format=csv,noheader,nounits",
                             csv, rc)) {
         out.nvidia.error = "nvidia-smi not found";
+        std::lock_guard lock(nvidia_smi_mu_);
+        nvidia_smi_failed_    = true;
+        nvidia_smi_failed_at_ = now;
+        nvidia_smi_failure_   = out.nvidia.error;
         return;
     }
     if (rc != 0 && csv.empty()) {
         out.nvidia.error = "nvidia-smi exited " + std::to_string(rc);
+        std::lock_guard lock(nvidia_smi_mu_);
+        nvidia_smi_failed_    = true;
+        nvidia_smi_failed_at_ = now;
+        nvidia_smi_failure_   = out.nvidia.error;
         return;
     }
     out.nvidia = parse_nvidia_smi_memory_csv(csv, spec_.device);
+    if (!out.nvidia.ok) {
+        std::lock_guard lock(nvidia_smi_mu_);
+        nvidia_smi_failed_    = true;
+        nvidia_smi_failed_at_ = now;
+        nvidia_smi_failure_   = out.nvidia.error;
+        return;
+    }
+    {
+        std::lock_guard lock(nvidia_smi_mu_);
+        nvidia_smi_failed_ = false;
+        nvidia_smi_failure_.clear();
+    }
+    if (out.dxgi.ok) {
+        out.nvidia.name = prefer_gpu_display_name(out.nvidia.name, out.dxgi.adapter_name);
+    }
 #endif
 }
 
@@ -696,23 +798,32 @@ void Collector::series_loop() {
 #endif
     nlohmann::json host_memory;
     nlohmann::json process_last;
+    const std::uint32_t preferred_vendor = parse_gpu_vendor_filter(spec_.gpu_vendor).value_or(0);
     while (series_run_.load()) {
         const auto t0 = std::chrono::steady_clock::now();
         try {
             VramSample sample;
             sample.t_ms = now_ms();
 #ifdef _WIN32
-            DxgiSnapshot dxgi = query_dxgi_local(spec_.device);
+            DxgiSnapshot dxgi = query_dxgi_local(spec_.device, preferred_vendor);
             if (dxgi.ok) sample.budget_bytes = dxgi.budget_bytes;
 #endif
             if (nvidia_tick == 0) {
                 Collected nv;
+#ifdef _WIN32
+                nv.dxgi = dxgi;
+#endif
                 poll_device_memory(nv);
                 nvidia_last = nv.nvidia;
 #ifdef _WIN32
                 process_last = dxgi.ok ? process_source.sample(dxgi) : nlohmann::json{{"ok", false}, {"error", "Graphics card unavailable."}};
 #else
-                process_last = nvml_.processes(spec_.device);
+                if (nvidia_last.source == "level_zero" ||
+                    (!nvml_.available() && level_zero_.available())) {
+                    process_last = level_zero_.processes(spec_.device);
+                } else {
+                    process_last = nvml_.processes(spec_.device);
+                }
                 host_memory = linux_host_memory();
 #endif
             }
@@ -1041,7 +1152,8 @@ Collected Collector::snapshot() {
     poll_health(out);
     poll_admin(out);
 #ifdef _WIN32
-    out.dxgi = query_dxgi_local(spec_.device);
+    out.dxgi = query_dxgi_local(spec_.device,
+                                parse_gpu_vendor_filter(spec_.gpu_vendor).value_or(0));
 #else
     out.host_memory = linux_host_memory();
 #endif

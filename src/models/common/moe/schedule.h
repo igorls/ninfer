@@ -77,8 +77,8 @@ class LayerGraphExecutable {
 public:
     virtual ~LayerGraphExecutable()                                             = default;
     virtual void update_mixer_slice(std::size_t, const DecodeGraphKernelPatch&) = 0;
-    virtual void upload_mixer(cudaStream_t)                                     = 0;
-    virtual void upload(cudaStream_t)                                           = 0;
+    virtual void upload_mixer(GpuStreamHandle)                                  = 0;
+    virtual void upload(GpuStreamHandle)                                        = 0;
     // start accepts one invocation. True means its complete output chain was submitted;
     // false retains it until poll succeeds. Tensor backing and callback captures stay live.
     [[nodiscard]] virtual bool start(Tensor&, CudaExecutionView,

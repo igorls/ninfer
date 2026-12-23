@@ -36,7 +36,9 @@ inline nlohmann::json model_reserve_budget(const nlohmann::json& admin,
         const double available = plan.at("available_after_weights_bytes").get<double>();
         const double configured = reserve.at("configured_bytes").get<double>();
         const double free = admin.at("device").at("free_bytes").get<double>();
-        const double graphs = plan.at("cuda_graph_rebuild_estimate_bytes").get<double>();
+        const double graphs = plan.contains("cuda_graph_rebuild_estimate_bytes")
+            ? plan.at("cuda_graph_rebuild_estimate_bytes").get<double>()
+            : plan.value("graph_rebuild_estimate_bytes", 0.0);
         // Startup headroom applies to both explicit and automatic byte budgets.
         const bool automatic = planned ? planned->automatic : plan.at("context_capacity_automatic").get<bool>();
         const double slack = plan.at("headroom_bytes").get<double>();

@@ -1,4 +1,5 @@
 #include "models/common/parallel_execution.h"
+#include "core/transfer.h"
 #include "distributed/communication.h"
 #include "ninfer/ops/collective.h"
 
@@ -33,7 +34,7 @@ void TokenPartition::clear_padding(const Tensor& value, int axis, CudaExecutionV
     auto tail = value.slice(axis, columns, padded - columns);
     if (!tail.is_contiguous() || tail.device != cuda.device())
         throw std::invalid_argument("token padding requires contiguous device columns");
-    CUDA_CHECK(cudaMemsetAsync(tail.data, 0, tail.bytes(), cuda.stream()));
+    fill_bytes_async({tail.data, tail.bytes(), cuda.device()}, 0, cuda);
 }
 
 TokenPartition SequenceParallelPolicy::partition(std::int32_t columns, std::uint32_t rank) const {

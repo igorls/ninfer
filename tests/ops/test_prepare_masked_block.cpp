@@ -92,15 +92,16 @@ int run_batch_case(int width, int batch, bool dense) {
     Tensor v(device_valid.span(), DType::I32, {batch});
     Tensor out(ids.span(), DType::I32, {width, batch});
     Tensor pos(positions.span(), DType::I32, {width, batch});
-    cudaStream_t stream;
-    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CudaStream extra_stream(ninfer::test::cuda_environment().context);
+    const auto stream           = extra_stream.stream();
     const auto stream_execution = ninfer::test::cuda_environment().context.execution_view(stream);
     cuda_synchronize();
     const auto launch = [&] {
         ops::prepare_masked_block(a, l, v, mask, out, pos, stream_execution);
     };
     launch();
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cuda_synchronize(stream);
+#if NINFER_BACKEND_CUDA
     if (width == 16 && (batch == 8 || batch == 17)) {
         cudaGraph_t graph;
         cudaGraphExec_t executable;
@@ -126,7 +127,20 @@ int run_batch_case(int width, int batch, bool dense) {
         CUDA_CHECK(cudaGraphExecDestroy(executable));
         CUDA_CHECK(cudaGraphDestroy(graph));
     }
-    CUDA_CHECK(cudaStreamDestroy(stream));
+#else
+    if (width == 16 && (batch == 8 || batch == 17)) {
+        for (int b = 0; b < batch; ++b) {
+            anchors[b] += 11;
+            lengths[b] += 7;
+            valid[b] = (valid[b] + 1) % (width + 1);
+        }
+        device_anchors.copy_from_host(anchors.data(), device_anchors.size());
+        device_lengths.copy_from_host(lengths.data(), device_lengths.size());
+        device_valid.copy_from_host(valid.data(), device_valid.size());
+        launch();
+        cuda_synchronize(stream);
+    }
+#endif
     std::vector<std::int32_t> expected_ids(width * batch), expected_positions(width * batch);
     for (int b = 0; b < batch; ++b)
         for (int j = 0; j < width; ++j) {

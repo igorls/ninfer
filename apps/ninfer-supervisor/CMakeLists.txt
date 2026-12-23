@@ -8,7 +8,10 @@ add_executable(ninfer-supervisor WIN32
   collector.cpp server.cpp frontend_server.cpp engine_proxy.cpp)
 target_include_directories(ninfer-supervisor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_BINARY_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(ninfer-supervisor PRIVATE ninfer::httplib ninfer::json ninfer_product_config CUDA::cudart)
+target_link_libraries(ninfer-supervisor PRIVATE ninfer::httplib ninfer::json ninfer_product_config)
+if(TARGET CUDA::cudart)
+  target_link_libraries(ninfer-supervisor PRIVATE CUDA::cudart)
+endif()
 if(WIN32)
   target_sources(ninfer-supervisor PRIVATE tray.cpp)
   target_link_options(ninfer-supervisor PRIVATE "LINKER:/ENTRY:mainCRTStartup")

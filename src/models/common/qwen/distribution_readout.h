@@ -17,6 +17,7 @@ struct DistributionReadoutLayout {
     std::size_t round_floats = 0;
     std::size_t host_bytes = 0;
     std::size_t prompt_offset = 0, feature_offset = 0;
+    std::size_t candidate_h2d_offset = 0, prompt_h2d_offset = 0;
     std::int32_t columns = 0, rows = 0, hidden = 0;
 };
 
@@ -45,7 +46,7 @@ public:
 private:
     void enqueue(std::int32_t row, const Tensor& logits, const Tensor& sampled,
                   const Tensor* allowed, std::int32_t domain, const TokenLogprobOptions&,
-                  void* destination, CudaExecutionView);
+                  std::size_t host_offset, CudaExecutionView);
     DistributionReadoutLayout layout_;
     Tensor candidates_, round_, prompt_ids_;
     PinnedHostBuffer host_;

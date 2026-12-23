@@ -7,7 +7,11 @@
 #include "ops/op_tester.h"
 #include "ops/softmax_attention/oracle.h"
 
-#include <cuda_fp16.h>
+#if NINFER_BACKEND_CUDA
+#    include <cuda_fp16.h>
+#else
+#    include "ops/float_codec.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -41,10 +45,15 @@ std::vector<std::uint16_t> bf16_bits(const std::vector<float>& v) {
 std::vector<std::uint16_t> fp16_bits(std::vector<float>& v) {
     std::vector<std::uint16_t> bits(v.size());
     for (std::size_t i = 0; i < v.size(); ++i) {
+#if NINFER_BACKEND_CUDA
         const __half h = __float2half_rn(v[i]);
         std::memcpy(&bits[i], &h, sizeof(h));
         // Persistent V is represented FP16, independently of its producer's earlier BF16 value.
         v[i] = __half2float(h);
+#else
+        bits[i] = float_codec::f32_to_f16_bits(v[i]);
+        v[i]    = float_codec::f16_bits_to_f32(bits[i]);
+#endif
     }
     return bits;
 }
@@ -235,6 +244,7 @@ int run_case(Cache& cache, int width, int batch, int base_context, int envelope_
         ops::sliding_window_attention(tq, tk, tv, tp, tvalid, Geometry, cache.window, Scale,
                                       context, bucket, workspace, to, device.execution_view());
     };
+    const bool use_graph = replay && decode_graphs_supported();
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
     int failures = 0;
@@ -276,11 +286,11 @@ int run_case(Cache& cache, int width, int batch, int base_context, int envelope_
         output.fill(0xff);
         scratch.fill(0xa7);
         cuda_synchronize();
-        if (replay && phase == 0) {
+        if (use_graph && phase == 0) {
             definition.capture(device.stream(), launch);
             graph.instantiate(definition);
         }
-        if (replay)
+        if (use_graph)
             graph.launch(device.stream());
         else
             launch();

@@ -2,6 +2,7 @@
 #include "artifact/fixture.h"
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
+#include "core/transfer.h"
 
 #include <bit>
 #include <cstring>
@@ -191,8 +192,15 @@ void check_csf(std::uint64_t rows, std::uint64_t k, std::optional<CudaExecutionV
             "CSF matrix multiplier domain changed");
     if (execution) {
         std::vector<std::byte> gpu(parent.geometry.bytes);
+#if NINFER_BACKEND_CUDA
         CUDA_CHECK(cudaMemcpy(gpu.data(), output.parent(id, execution->device()).data, gpu.size(),
                               cudaMemcpyDeviceToHost));
+#else
+        copy_bytes(MemorySpan{gpu.data(), gpu.size(), Device::cpu()},
+                   ConstMemorySpan{output.parent(id, execution->device()).data, gpu.size(),
+                                   execution->device()},
+                   *execution);
+#endif
         require(std::memcmp(gpu.data(), parent.data, gpu.size()) == 0,
                 "CSF Host/device payload differs");
     }

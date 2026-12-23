@@ -1,9 +1,12 @@
 #include "artifact/binder.h"
 #include "artifact/materializer.h"
 #include "artifact/fixture.h"
+#include "core/transfer.h"
 #include "symbol_interpose.h"
 
-#include <cuda_runtime.h>
+#if NINFER_BACKEND_CUDA
+#    include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -61,7 +64,7 @@ struct AlignmentScope {
 // Link-time wrappers affect only this test executable. The production path has no fault hooks.
 // They need GNU ld's --wrap; the MSVC linker has no equivalent, so Windows runs only the
 // recovery check below.
-#if !defined(_WIN32)
+#if NINFER_BACKEND_CUDA && !defined(_WIN32)
 extern "C" {
 
 int statx(int descriptor, const char* path, int flags, unsigned mask,
@@ -188,7 +191,7 @@ void materialization_alignment_checks(std::optional<CudaExecutionView> execution
         require(std::equal(backing.host_parent(divisors).data,
                            backing.host_parent(divisors).data + 8, fixture.payload.begin() + 1024),
                 "aligned loading changed a neighboring tensor");
-#if !defined(_WIN32)
+#if NINFER_BACKEND_CUDA && !defined(_WIN32)
         require(backing.stats().read_bytes ==
                     std::filesystem::file_size(fixture.entry) +
                         std::filesystem::file_size(fixture.directory / "weights-second.bin"),
@@ -196,11 +199,18 @@ void materialization_alignment_checks(std::optional<CudaExecutionView> execution
 #endif
         if (execution) {
             std::array<std::byte, 528> actual{};
+#if NINFER_BACKEND_CUDA
             CUDA_CHECK(cudaMemcpy(actual.data(), backing.device_parent(matrix).data, actual.size(),
                                   cudaMemcpyDeviceToHost));
+#else
+            copy_bytes(MemorySpan{actual.data(), actual.size(), Device::cpu()},
+                       ConstMemorySpan{backing.device_parent(matrix).data, actual.size(),
+                                       execution->device()},
+                       *execution);
+#endif
             require(std::equal(actual.begin(), actual.end(), fixture.payload.begin() + 256),
                     "aligned fanout upload changed weight bytes");
-#if !defined(_WIN32)
+#if NINFER_BACKEND_CUDA && !defined(_WIN32)
             require(pinned_bytes == backing.stats().peak_staging_bytes && pinned_views.empty(),
                     "staging accounting or aligned pinned ownership is incorrect");
 #endif
@@ -242,8 +252,8 @@ void materialization_cuda_errors(DeviceContext& device) {
     using namespace artifact_fixture;
     Fixture fixture;
     fixture.write();
-#if defined(_WIN32)
-    std::cerr << "CUDA fault injection skipped: it needs GNU ld --wrap\n";
+#if !NINFER_BACKEND_CUDA || defined(_WIN32)
+    std::cerr << "CUDA fault injection skipped: it needs Linux CUDA + GNU ld --wrap\n";
 #else
     AlignmentScope scope(8192, 128 * 1024, true);
     for (const auto failure : {Failure::EventCreation, Failure::EventRecord}) {
@@ -284,8 +294,15 @@ void materialization_cuda_errors(DeviceContext& device) {
                         std::move(binder).finish()),
                     device.transfer_view());
     std::array<std::byte, 528> received{};
+#if NINFER_BACKEND_CUDA
     CUDA_CHECK(cudaMemcpy(received.data(), recovered.device_parent(reader.find("q5")).data,
                           received.size(), cudaMemcpyDeviceToHost));
+#else
+    copy_bytes(MemorySpan{received.data(), received.size(), Device::cpu()},
+               ConstMemorySpan{recovered.device_parent(reader.find("q5")).data, received.size(),
+                               device.device()},
+               device.transfer_view());
+#endif
     require(std::equal(received.begin(), received.end(), fixture.payload.begin() + 256),
             "successful loading after CUDA failure changed weight bytes");
 }

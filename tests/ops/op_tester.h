@@ -18,12 +18,16 @@
 //                                op_bf16_criterion());
 
 #include "core/buffer.h"
+#include "core/platform.h"
+#include "core/transfer.h"
 #include "cuda_fixture.h"
 #include "core/arena.h"
 #include "core/tensor.h" // ninfer::DType, ninfer::Tensor (for op call sites)
 #include "ops/op_check.h"
 
-#include <cuda_runtime.h>
+#if NINFER_BACKEND_CUDA
+#    include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -45,6 +49,7 @@
 namespace ninfer::test {
 
 // --- environment ------------------------------------------------------------
+#if NINFER_BACKEND_CUDA
 inline void cuda_check(cudaError_t status, const char* operation) {
     if (status == cudaSuccess) return;
     throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
@@ -67,6 +72,18 @@ inline bool cuda_unavailable() {
     if (e == cudaErrorNoDevice || e == cudaErrorInsufficientDriver) { return true; }
     throw std::runtime_error(std::string("cudaGetDeviceCount: ") + cudaGetErrorString(e));
 }
+#else
+inline void cuda_synchronize() { cuda_environment().context.synchronize(); }
+
+inline void cuda_synchronize(GpuStreamHandle stream) { stream_synchronize(stream); }
+
+inline bool cuda_unavailable() {
+    try {
+        (void)cuda_environment();
+        return false;
+    } catch (...) { return true; }
+}
+#endif
 
 // --- bf16 <-> f32 (round-to-nearest-even) -----------------------------------
 inline float bf16_to_f32(std::uint16_t h) {
@@ -146,8 +163,14 @@ inline std::vector<T> from_device(const void* device, std::size_t n) {
     static_assert(std::is_trivially_copyable_v<T>);
     std::vector<T> out(n);
     if (n != 0) {
+#if NINFER_BACKEND_CUDA
         cuda_check(cudaMemcpy(out.data(), device, n * sizeof(T), cudaMemcpyDeviceToHost),
                    "cudaMemcpy device-to-host");
+#else
+        copy_bytes(MemorySpan{out.data(), n * sizeof(T), Device::cpu()},
+                   ConstMemorySpan{device, n * sizeof(T), cuda_environment().context.device()},
+                   cuda_environment().default_execution);
+#endif
     }
     return out;
 }
@@ -303,10 +326,16 @@ public:
 
     void fill(int byte_value = 0) {
         if (payload_bytes_ != 0) {
+#if NINFER_BACKEND_CUDA
             CudaDeviceScope scope(storage_.device());
             cuda_check(cudaMemset(data(), byte_value, payload_bytes_),
                        "cudaMemset guarded payload");
             cuda_check(cudaStreamSynchronize(nullptr), "guarded payload initialization");
+#else
+            fill_bytes_async(span(), static_cast<std::uint8_t>(byte_value),
+                             cuda_environment().default_execution);
+            cuda_synchronize();
+#endif
         }
     }
 

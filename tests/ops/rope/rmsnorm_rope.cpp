@@ -171,12 +171,18 @@ int verify_profile(const std::string& label, const std::vector<double>& got,
 
 template <class Launch, class Reset, class Check>
 int execute(Launch launch, Reset reset, Check check, bool graph) {
-    if (!graph) {
-        reset(cuda_environment().default_execution, 0);
-        launch(cuda_environment().default_execution);
-        cuda_synchronize();
-        return check();
+    if (!graph || !decode_graphs_supported()) {
+        int failures   = 0;
+        const int runs = graph ? 2 : 1;
+        for (int i = 0; i < runs; ++i) {
+            reset(cuda_environment().default_execution, i);
+            launch(cuda_environment().default_execution);
+            cuda_synchronize();
+            failures += check();
+        }
+        return failures;
     }
+#if NINFER_BACKEND_CUDA
     cudaStream_t stream = nullptr;
     cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
     const auto stream_execution = ninfer::test::cuda_environment().context.execution_view(stream);
@@ -195,6 +201,23 @@ int execute(Launch launch, Reset reset, Check check, bool graph) {
     }
     cuda_check(cudaStreamDestroy(stream), "destroy stream");
     return failures;
+#else
+    CudaStream owned_stream(ninfer::test::cuda_environment().context);
+    const auto stream           = owned_stream.stream();
+    const auto stream_execution = ninfer::test::cuda_environment().context.execution_view(stream);
+    int failures                = 0;
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable executable;
+    definition.capture(stream, [&] { launch(stream_execution); });
+    executable.instantiate(definition);
+    for (int i = 0; i < 2; ++i) {
+        reset(stream_execution, i);
+        executable.launch(stream);
+        stream_synchronize(stream);
+        failures += check();
+    }
+    return failures;
+#endif
 }
 
 int run_pair_case(int width, int batch, int first_position, std::uint32_t seed, bool graph = false,
@@ -240,7 +263,6 @@ int run_pair_case(int width, int batch, int first_position, std::uint32_t seed, 
                               profile.theta, q_tensor, k_tensor, cuda);
         },
         [&](CudaExecutionView cuda, int replay) {
-            const auto stream = cuda.stream();
             for (int b = 0; b < batch; ++b)
                 for (int i = 0; i < width; ++i)
                     positions[b * width + i] = (b % 2 ? 17 : first_position) + i + replay * 123;
@@ -254,6 +276,8 @@ int run_pair_case(int width, int batch, int first_position, std::uint32_t seed, 
                 q_bits = bf16_bits(q);
                 k_bits = bf16_bits(k);
             }
+#if NINFER_BACKEND_CUDA
+            const auto stream = cuda.stream();
             cuda_check(cudaMemcpyAsync(position_device.data(), positions.data(),
                                        positions.size() * sizeof(std::int32_t),
                                        cudaMemcpyHostToDevice, stream),
@@ -264,6 +288,13 @@ int run_pair_case(int width, int batch, int first_position, std::uint32_t seed, 
             cuda_check(cudaMemcpyAsync(k_device.data(), k_bits.data(), k_device.bytes(),
                                        cudaMemcpyHostToDevice, stream),
                        "reset k");
+#else
+            (void)cuda;
+            position_device.copy_from_host(positions.data(),
+                                           positions.size() * sizeof(std::int32_t));
+            q_device.copy_from_host(q_bits.data(), q_device.bytes());
+            k_device.copy_from_host(k_bits.data(), k_device.bytes());
+#endif
         },
         [&] {
             return verify_profile(
@@ -315,8 +346,9 @@ int run_single_case(int tokens, int first_position, std::uint32_t seed, bool gra
                               input_tensor, cuda);
         },
         [&](CudaExecutionView cuda, int replay) {
+            positions = make_positions(tokens, first_position + replay * 123);
+#if NINFER_BACKEND_CUDA
             const auto stream = cuda.stream();
-            positions         = make_positions(tokens, first_position + replay * 123);
             cuda_check(cudaMemcpyAsync(position_device.data(), positions.data(),
                                        positions.size() * sizeof(std::int32_t),
                                        cudaMemcpyHostToDevice, stream),
@@ -324,6 +356,12 @@ int run_single_case(int tokens, int first_position, std::uint32_t seed, bool gra
             cuda_check(cudaMemcpyAsync(input_device.data(), input_bits.data(), input_device.bytes(),
                                        cudaMemcpyHostToDevice, stream),
                        "reset K");
+#else
+            (void)cuda;
+            position_device.copy_from_host(positions.data(),
+                                           positions.size() * sizeof(std::int32_t));
+            input_device.copy_from_host(input_bits.data(), input_device.bytes());
+#endif
         },
         [&] {
             return verify_profile(

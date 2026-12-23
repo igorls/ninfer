@@ -1,4 +1,6 @@
+#if NINFER_ENABLE_QWEN4_EXP
 #include "models/qwen4_exp/overlays.h"
+#endif
 #include "serve/kb_cartridge.h"
 #include "serve/ninfer_overlays.h"
 #include "serve/openai_common.h"
@@ -279,6 +281,7 @@ int test_model_alias_and_spec_routing() {
     return failures;
 }
 
+#if NINFER_ENABLE_QWEN4_EXP
 int test_overlay_signature_and_parser() {
     using namespace ninfer::models::qwen4_exp;
     int failures = 0;
@@ -623,6 +626,7 @@ int test_overlay_signature_and_parser() {
     std::filesystem::remove(lora_path, ec);
     return failures;
 }
+#endif
 
 int test_models_list_overlay_aliases() {
     int failures = 0;
@@ -943,7 +947,9 @@ int main() {
     failures += test_parse_valid();
     failures += test_parse_invalid();
     failures += test_model_alias_and_spec_routing();
+#if NINFER_ENABLE_QWEN4_EXP
     failures += test_overlay_signature_and_parser();
+#endif
     failures += test_models_list_overlay_aliases();
     failures += test_kb_cartridge_v1();
     if (failures != 0) {

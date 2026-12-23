@@ -1,11 +1,13 @@
 #pragma once
 
+#include "core/platform.h"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace ninfer {
 
-enum class DeviceType : std::uint8_t { None, CPU, CUDA };
+enum class DeviceType : std::uint8_t { None, CPU, CUDA, SYCL };
 
 class Device {
 public:
@@ -15,7 +17,15 @@ public:
 
     [[nodiscard]] static Device cuda(int ordinal);
 
+    [[nodiscard]] static Device sycl(int ordinal);
+
+    [[nodiscard]] static Device gpu(int ordinal);
+
     [[nodiscard]] constexpr DeviceType type() const noexcept { return type_; }
+
+    [[nodiscard]] constexpr bool is_gpu() const noexcept {
+        return type_ == DeviceType::CUDA || type_ == DeviceType::SYCL;
+    }
 
     [[nodiscard]] constexpr int index() const noexcept { return index_; }
 

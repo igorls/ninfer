@@ -109,10 +109,9 @@ MemorySpan StateImageStorage::image(std::int64_t byte_offset) const {
 void StateImageStorage::clear(std::int64_t byte_offset, CudaExecutionView execution) const {
     const auto memory = image(byte_offset);
     if (memory.device != execution.device()) {
-        throw std::invalid_argument("StateImage clearing requires its CUDA execution device");
+        throw std::invalid_argument("StateImage clearing requires its execution device");
     }
-    CudaDeviceScope scope(execution.device());
-    CUDA_CHECK(cudaMemsetAsync(memory.data, 0, memory.bytes, execution.stream()));
+    fill_bytes_async(memory, 0, execution);
 }
 
 void StateImageStorage::copy(std::int64_t source, std::int64_t destination,

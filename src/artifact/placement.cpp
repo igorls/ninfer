@@ -124,10 +124,10 @@ MaterializationPlan plan_materialization(const Reader& reader,
             registered[id.index] =
                 registered[id.index] || request.host_access == HostAccess::CudaTransfer;
         } else {
-            if (request.device.type() != DeviceType::CUDA ||
+            if (!request.device.is_gpu() ||
                 (has_device && request.device != out.device) ||
                 request.host_access != HostAccess::CpuOnly)
-                throw ArtifactError("materialization requires one CUDA device");
+                throw ArtifactError("materialization requires one GPU device");
             out.device       = request.device;
             has_device       = true;
             device[id.index] = true;

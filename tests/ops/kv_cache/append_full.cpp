@@ -11,7 +11,9 @@
 #include "core/decode_graph.h"
 #include "core/device.h"
 
-#include <cuda_runtime.h>
+#if NINFER_BACKEND_CUDA
+#    include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -727,6 +729,7 @@ EncodedVector encode_prefix_vector(std::span<const std::uint16_t, kFullHeadDim> 
 
 int full_prefix_case(int kv_heads, KvCacheStorage storage, int width, int batch, bool captured,
                      bool full_entry = false) {
+    captured                 = captured && decode_graphs_supported();
     const auto layout        = test_cache_layout(storage);
     const int logical_pages  = (width + 70 + kPage - 1) / kPage;
     const int table_rows     = batch + 1;
@@ -913,6 +916,7 @@ int full_batched_rejections() {
 
 int full_ragged_case(int kv_heads, KvCacheStorage storage, std::vector<int> lengths,
                      bool captured) {
+    captured                 = captured && decode_graphs_supported();
     const auto layout        = test_cache_layout(storage);
     RaggedFixture ragged(std::move(lengths));
     const int tokens         = ragged.tokens();

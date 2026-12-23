@@ -155,6 +155,8 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
             capture->evidence, SharedCandidateEvidence::ExplicitBoundary);
         const bool is_requested = has_shared_candidate_evidence(
             capture->evidence, SharedCandidateEvidence::RequestedAutomatic);
+        const bool is_default_automatic = has_shared_candidate_evidence(
+            capture->evidence, SharedCandidateEvidence::DefaultAutomatic);
         const bool is_structural =
             instance_.session->capture_is_discovered_prefix(*request->sequence);
         const bool is_input   = instance_.session->capture_is_input(*request->sequence);
@@ -177,12 +179,35 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
             request->admitted_begin ? request->admitted_begin->reused_prompt_tokens : 0U;
         const std::uint32_t uncached_suffix =
             prompt_tokens > reused_tokens ? prompt_tokens - reused_tokens : 0U;
-        // Suppress mid-suffix capture splitting on tiny uncached suffixes (< 100 tokens)
+        const std::uint32_t remaining_tail =
+            prompt_tokens > capture->frontier ? prompt_tokens - capture->frontier : 0U;
+        const bool protected_mid_prompt =
+            is_explicit || is_requested || is_structural || is_discovered || is_awaited;
+        const bool redundant_explicit_head_replay = [&] {
+            if (!is_input || !request->base_plan || remaining_tail >= kTinyTailCaptureThreshold) {
+                return false;
+            }
+            const auto& cc = request->base_plan->context_cache();
+            if (cc.automatic_checkpoints) return false;
+            return std::any_of(cc.opportunities.begin(), cc.opportunities.end(),
+                               [&](const auto& opp) {
+                                   return opp.kind != PromptCacheMarkerKind::PrivateLongAnchor &&
+                                          opp.frontier == prompt_tokens;
+                               });
+        }();
+        // Suppress mid-suffix capture splitting on:
+        // - tiny uncached suffixes (< 100 tokens),
+        // - strictly DefaultAutomatic non-InputReplay captures with a tiny remaining tail
+        //   (< 32 tokens, e.g. chat generation-header suffixes), or
+        // - pure InputReplay captures within a tiny tail (< 32 tokens) of a prompt-end shared
+        //   checkpoint when automatic checkpoints are disabled (e.g. System One Box split-head),
         // unless an explicit, requested, structural, discovered, or follower-awaited shared
         // prefix targets this exact frontier.
         if (reclaim_mode != CaptureReclaimMode::All && capture->frontier < prompt_tokens &&
-            uncached_suffix < kTinySuffixCaptureThreshold && !is_explicit && !is_requested &&
-            !is_structural && !is_discovered && !is_awaited) {
+            !protected_mid_prompt &&
+            (uncached_suffix < kTinySuffixCaptureThreshold ||
+             (is_default_automatic && !is_input && remaining_tail < kTinyTailCaptureThreshold) ||
+             redundant_explicit_head_replay)) {
             instance_.session->skip_capture(*request->sequence, CaptureSkip::Unavailable);
             eval_scope.reset();
             decision.reset();

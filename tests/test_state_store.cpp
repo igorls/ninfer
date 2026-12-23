@@ -3,12 +3,16 @@
 #include "core/device.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_storage.h"
+#include "core/transfer.h"
 
-#include <cuda_runtime.h>
+#if NINFER_BACKEND_CUDA
+#    include <cuda_runtime.h>
+#endif
 
 #include <array>
 #include <cstdint>
 #include <iostream>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -58,9 +62,27 @@ int check_shape(const ninfer::Tensor& tensor, const std::int32_t (&expected)[4],
     return failures;
 }
 
-int expect_device_byte(const ninfer::Tensor& tensor, unsigned char expected, const char* label) {
+void fill_tensor_async(const ninfer::Tensor& tensor, std::uint8_t value,
+                       ninfer::DeviceContext& device) {
+#if NINFER_BACKEND_CUDA
+    CUDA_CHECK(cudaMemsetAsync(tensor.data, value, tensor.bytes(), device.stream()));
+#else
+    ninfer::fill_bytes_async(ninfer::MemorySpan{tensor.data, tensor.bytes(), tensor.device}, value,
+                             device.execution_view());
+#endif
+}
+
+int expect_device_byte(const ninfer::Tensor& tensor, unsigned char expected, const char* label,
+                       ninfer::DeviceContext& device) {
     std::vector<unsigned char> host(tensor.bytes());
+#if NINFER_BACKEND_CUDA
+    (void)device;
     CUDA_CHECK(cudaMemcpy(host.data(), tensor.data, host.size(), cudaMemcpyDeviceToHost));
+#else
+    ninfer::copy_bytes(ninfer::MemorySpan{host.data(), host.size(), ninfer::Device::cpu()},
+                       ninfer::ConstMemorySpan{tensor.data, host.size(), tensor.device},
+                       device.execution_view());
+#endif
     for (unsigned char value : host) {
         if (value == expected) continue;
         std::cerr << label << " expected byte " << int(expected) << ", got " << int(value) << '\n';
@@ -83,8 +105,8 @@ int mixed_image_case(ninfer::DeviceContext& device) {
     ninfer::StateImageStorage images(memory.span(), layout);
     for (auto offset : offsets) images.clear(offset, device.execution_view());
     const auto fill = [&](ninfer::StateField field, std::uint32_t layer, int value) {
-        const auto tensor = images.tensor(field, offsets[0], layer);
-        CUDA_CHECK(cudaMemsetAsync(tensor.data, value, tensor.bytes(), device.stream()));
+        fill_tensor_async(images.tensor(field, offsets[0], layer), static_cast<std::uint8_t>(value),
+                          device);
     };
     fill(tail, 0, 0x11);
     fill(coordinates, 0, 0x22);
@@ -95,12 +117,16 @@ int mixed_image_case(ninfer::DeviceContext& device) {
     images.copy_group(tail_group, offsets[0], offsets[1], device.execution_view());
     device.synchronize();
     int failures = 0;
-    failures += expect_device_byte(images.tensor(tail, offsets[1]), 0x11, "tail group");
-    failures += expect_device_byte(images.tensor(coordinates, offsets[1]), 0x22, "coordinates");
-    failures += expect_device_byte(images.tensor(ple, offsets[1], 0), 0, "local copy isolation");
-    failures += expect_device_byte(images.tensor(ple, offsets[2], 0), 0x33, "PLE first layer");
-    failures += expect_device_byte(images.tensor(ple, offsets[2], 1), 0x44, "PLE next layer");
-    failures += expect_device_byte(images.tensor(hidden, offsets[2]), 0x55, "hidden copy");
+    failures += expect_device_byte(images.tensor(tail, offsets[1]), 0x11, "tail group", device);
+    failures +=
+        expect_device_byte(images.tensor(coordinates, offsets[1]), 0x22, "coordinates", device);
+    failures +=
+        expect_device_byte(images.tensor(ple, offsets[1], 0), 0, "local copy isolation", device);
+    failures +=
+        expect_device_byte(images.tensor(ple, offsets[2], 0), 0x33, "PLE first layer", device);
+    failures +=
+        expect_device_byte(images.tensor(ple, offsets[2], 1), 0x44, "PLE next layer", device);
+    failures += expect_device_byte(images.tensor(hidden, offsets[2]), 0x55, "hidden copy", device);
     failures +=
         expect_size(images.tensor(coordinates, offsets[0]).bytes(), 3 * 4, "one image field bytes");
     bool rejected = false;
@@ -120,7 +146,7 @@ int mixed_image_case(ninfer::DeviceContext& device) {
 int recurrent_image_case(ninfer::DeviceContext& device) {
     auto plan = plan_state(3, 10, 3, 4, 5, 6);
     ninfer::DeviceBuffer backing(device.device(), plan.images.image_bytes);
-    CUDA_CHECK(cudaMemset(backing.data(), 0x4a, backing.size()));
+    backing.fill(0x4a);
     ninfer::StateImageStorage images(backing.span(), plan.images);
     ninfer::LinearAttentionStateView state(images, plan.layout);
     int failures = expect_size(state.layer_count(), 3, "layer count");
@@ -132,16 +158,16 @@ int recurrent_image_case(ninfer::DeviceContext& device) {
         if (conv.dtype != ninfer::DType::BF16 || recurrent.dtype != ninfer::DType::FP32)
             failures += fail("linear State field dtype changed");
         if (conv.data == recurrent.data) failures += fail("conv and recurrent fields alias");
-        failures += expect_device_byte(conv, 0x4a, "constructor-mutated conv");
-        failures += expect_device_byte(recurrent, 0x4a, "constructor-mutated recurrent");
+        failures += expect_device_byte(conv, 0x4a, "constructor-mutated conv", device);
+        failures += expect_device_byte(recurrent, 0x4a, "constructor-mutated recurrent", device);
     }
     if (state.conv_tensor(0, 0).data == state.conv_tensor(1, 0).data ||
         state.recurrent_tensor(0, 0).data == state.recurrent_tensor(1, 0).data)
         failures += fail("different layers alias");
     images.clear(0, device.execution_view());
     device.synchronize();
-    failures += expect_device_byte(state.conv_tensor(0, 0), 0, "zeroed conv");
-    failures += expect_device_byte(state.recurrent_tensor(1, 0), 0, "zeroed recurrent");
+    failures += expect_device_byte(state.conv_tensor(0, 0), 0, "zeroed conv", device);
+    failures += expect_device_byte(state.recurrent_tensor(1, 0), 0, "zeroed recurrent", device);
     return failures;
 }
 
@@ -150,12 +176,12 @@ int scattered_records(ninfer::DeviceContext& device) {
     const std::array<std::int64_t, 3> offsets{256, std::int64_t(plan.images.image_bytes * 2 + 768),
                                               std::int64_t(plan.images.image_bytes * 4 + 1024)};
     ninfer::DeviceBuffer backing(device.device(), offsets.back() + plan.images.image_bytes);
-    CUDA_CHECK(cudaMemset(backing.data(), 0x42, backing.size()));
+    backing.fill(0x42);
     ninfer::StateImageStorage images(backing.span(), plan.images);
     ninfer::LinearAttentionStateView state(images, plan.layout);
     for (auto offset : offsets) images.clear(offset, device.execution_view());
     const auto fill = [&](const ninfer::Tensor& tensor, int value) {
-        CUDA_CHECK(cudaMemsetAsync(tensor.data, value, tensor.bytes(), device.stream()));
+        fill_tensor_async(tensor, static_cast<std::uint8_t>(value), device);
     };
     fill(state.conv_tensor(0, offsets[0]), 0x7a);
     fill(state.conv_tensor(0, offsets[1]), 0x6b);
@@ -167,18 +193,20 @@ int scattered_records(ninfer::DeviceContext& device) {
     images.clear(offsets[0], device.execution_view());
     device.synchronize();
     int failures = 0;
-    failures += expect_device_byte(state.conv_tensor(0, offsets[0]), 0, "cleared source");
-    failures += expect_device_byte(state.recurrent_tensor(0, offsets[0]), 0, "cleared recurrent");
+    failures += expect_device_byte(state.conv_tensor(0, offsets[0]), 0, "cleared source", device);
+    failures +=
+        expect_device_byte(state.recurrent_tensor(0, offsets[0]), 0, "cleared recurrent", device);
     for (auto offset : {offsets[1], offsets[2]}) {
-        failures += expect_device_byte(state.conv_tensor(0, offset), 0x6b, "copied conv");
-        failures += expect_device_byte(state.recurrent_tensor(0, offset), 0x4d, "copied recurrent");
-        failures += expect_device_byte(state.conv_tensor(1, offset), 0x3c, "copied next conv");
+        failures += expect_device_byte(state.conv_tensor(0, offset), 0x6b, "copied conv", device);
         failures +=
-            expect_device_byte(state.recurrent_tensor(1, offset), 0x2d, "copied next recurrent");
+            expect_device_byte(state.recurrent_tensor(0, offset), 0x4d, "copied recurrent", device);
+        failures +=
+            expect_device_byte(state.conv_tensor(1, offset), 0x3c, "copied next conv", device);
+        failures += expect_device_byte(state.recurrent_tensor(1, offset), 0x2d,
+                                       "copied next recurrent", device);
     }
     std::array<unsigned char, 256> unrelated{};
-    CUDA_CHECK(
-        cudaMemcpy(unrelated.data(), backing.data(), unrelated.size(), cudaMemcpyDeviceToHost));
+    backing.copy_to_host(unrelated.data(), unrelated.size());
     for (auto value : unrelated)
         if (value != 0x42) {
             failures += fail("record clear/copy modified an unowned arena range");
@@ -249,14 +277,14 @@ int bf16_recurrent_case(ninfer::DeviceContext& device) {
         const auto rec = state.recurrent_tensor(layer, 0);
         if (rec.dtype != ninfer::DType::BF16) failures += fail("expected BF16 recurrent tensor");
         failures += expect_size(rec.bytes(), 128ULL * 128 * 8 * 2, "bf16 recurrent tensor bytes");
-        CUDA_CHECK(cudaMemsetAsync(rec.data, int(0x31 + layer), rec.bytes(), device.stream()));
+        fill_tensor_async(rec, static_cast<std::uint8_t>(0x31 + layer), device);
     }
     images.copy(0, dst_offset, device.execution_view());
     device.synchronize();
     for (std::uint32_t layer = 0; layer < 3; ++layer) {
         failures += expect_device_byte(state.recurrent_tensor(layer, dst_offset),
                                        static_cast<unsigned char>(0x31 + layer),
-                                       "copied bf16 recurrent");
+                                       "copied bf16 recurrent", device);
     }
     return failures;
 }
@@ -314,24 +342,20 @@ int kv_cache_fp8_d128_case(ninfer::DeviceContext& device) {
     const std::int64_t dst_off = static_cast<std::int64_t>(fp8_image.image_bytes);
     fp8_store.clear(0, device.execution_view());
     fp8_store.clear(dst_off, device.execution_view());
-    CUDA_CHECK(cudaMemsetAsync(fp8_store.tensor(fp8_layout.k, 0, 1).data, 0x2a,
-                               fp8_store.tensor(fp8_layout.k, 0, 1).bytes(), device.stream()));
-    CUDA_CHECK(cudaMemsetAsync(fp8_store.tensor(fp8_layout.v, 0, 1).data, 0x3b,
-                               fp8_store.tensor(fp8_layout.v, 0, 1).bytes(), device.stream()));
-    CUDA_CHECK(cudaMemsetAsync(fp8_store.tensor(fp8_layout.k_scales, 0, 1).data, 0x7f,
-                               fp8_store.tensor(fp8_layout.k_scales, 0, 1).bytes(),
-                               device.stream()));
-    CUDA_CHECK(cudaMemsetAsync(fp8_store.tensor(fp8_layout.v_scales, 0, 1).data, 0x80,
-                               fp8_store.tensor(fp8_layout.v_scales, 0, 1).bytes(),
-                               device.stream()));
+    fill_tensor_async(fp8_store.tensor(fp8_layout.k, 0, 1), 0x2a, device);
+    fill_tensor_async(fp8_store.tensor(fp8_layout.v, 0, 1), 0x3b, device);
+    fill_tensor_async(fp8_store.tensor(fp8_layout.k_scales, 0, 1), 0x7f, device);
+    fill_tensor_async(fp8_store.tensor(fp8_layout.v_scales, 0, 1), 0x80, device);
     fp8_store.copy_group(fp8_layout.group, 0, dst_off, device.execution_view());
     device.synchronize();
-    failures += expect_device_byte(fp8_store.tensor(fp8_layout.k, dst_off, 1), 0x2a, "fp8 cyclic k");
-    failures += expect_device_byte(fp8_store.tensor(fp8_layout.v, dst_off, 1), 0x3b, "fp8 cyclic v");
+    failures +=
+        expect_device_byte(fp8_store.tensor(fp8_layout.k, dst_off, 1), 0x2a, "fp8 cyclic k", device);
+    failures +=
+        expect_device_byte(fp8_store.tensor(fp8_layout.v, dst_off, 1), 0x3b, "fp8 cyclic v", device);
     failures += expect_device_byte(fp8_store.tensor(fp8_layout.k_scales, dst_off, 1), 0x7f,
-                                   "fp8 cyclic k_scales");
+                                   "fp8 cyclic k_scales", device);
     failures += expect_device_byte(fp8_store.tensor(fp8_layout.v_scales, dst_off, 1), 0x80,
-                                   "fp8 cyclic v_scales");
+                                   "fp8 cyclic v_scales", device);
 
     ninfer::DeviceBuffer offsets_buf(device.device(), sizeof(std::int64_t));
     ninfer::Tensor offsets(offsets_buf.span(), ninfer::DType::I64, {1});
@@ -413,16 +437,26 @@ int kv_cache_fp8_d128_case(ninfer::DeviceContext& device) {
 
 int main() {
     try {
+#if NINFER_BACKEND_CUDA
         int count        = 0;
         const auto error = cudaGetDeviceCount(&count);
         if (error == cudaErrorNoDevice || error == cudaErrorInsufficientDriver || count == 0)
             return 77;
         CUDA_CHECK(error);
+#endif
         ninfer::DeviceContext device(0);
         const auto failures = mixed_image_case(device) + recurrent_image_case(device) +
                               scattered_records(device) + bf16_recurrent_case(device) +
                               kv_cache_fp8_d128_case(device);
         return failures == 0 ? 0 : 1;
+    } catch (const std::runtime_error& error) {
+#if NINFER_BACKEND_SYCL
+        if (std::string_view(error.what()).find("no SYCL GPU devices available") !=
+            std::string_view::npos)
+            return 77;
+#endif
+        std::cerr << error.what() << '\n';
+        return 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -6,10 +6,99 @@
 #include <tlhelp32.h>
 #include <nlohmann/json.hpp>
 #include <map>
+#include <mutex>
 #include <vector>
 #include <cstdio>
 
 namespace ninfer::supervisor {
+
+// Device-wide dedicated VRAM usage from Windows WDDM PDH adapter counters, matched
+// by the DXGI adapter LUID and paired with DXGI DedicatedVideoMemory. Used as a
+// zero-dependency fallback when vendor APIs (e.g. Level Zero Sysman) are unavailable.
+class GpuAdapterMemorySource {
+public:
+    GpuAdapterMemorySource() = default;
+    ~GpuAdapterMemorySource() {
+        std::lock_guard lock(mu_);
+        if (query_) { PdhCloseQuery(query_); }
+    }
+    GpuAdapterMemorySource(const GpuAdapterMemorySource&)            = delete;
+    GpuAdapterMemorySource& operator=(const GpuAdapterMemorySource&) = delete;
+
+    [[nodiscard]] NvidiaMemory sample(const DxgiSnapshot& adapter, int device_index) {
+        NvidiaMemory out;
+        std::lock_guard lock(mu_);
+        if (!adapter.ok) {
+            out.error = "Graphics card identification unavailable.";
+            return out;
+        }
+        if (adapter.dedicated_video_memory_bytes == 0) {
+            out.error = "Graphics card reports zero dedicated video memory.";
+            return out;
+        }
+        if (!query_) {
+            if (PdhOpenQueryW(nullptr, 0, &query_) != ERROR_SUCCESS ||
+                PdhAddEnglishCounterW(query_, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0,
+                                      &counter_) != ERROR_SUCCESS) {
+                if (query_) { PdhCloseQuery(query_); }
+                query_   = nullptr;
+                counter_ = nullptr;
+                out.error = "Windows GPU adapter memory counters are unavailable.";
+                return out;
+            }
+        }
+        if (PdhCollectQueryData(query_) != ERROR_SUCCESS) {
+            out.error = "Windows GPU adapter memory sample unavailable.";
+            return out;
+        }
+        DWORD bytes = 0, count = 0;
+        const auto size_status =
+            PdhGetFormattedCounterArrayW(counter_, PDH_FMT_LARGE, &bytes, &count, nullptr);
+        if (size_status != PDH_MORE_DATA) {
+            out.error = "Waiting for Windows GPU adapter memory counters.";
+            return out;
+        }
+        std::vector<unsigned char> storage(bytes);
+        auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(storage.data());
+        if (PdhGetFormattedCounterArrayW(counter_, PDH_FMT_LARGE, &bytes, &count, items) !=
+            ERROR_SUCCESS) {
+            out.error = "GPU adapter memory counters changed; retrying.";
+            return out;
+        }
+        bool matched            = false;
+        std::uint64_t used_bytes = 0;
+        for (DWORD i = 0; i < count; ++i) {
+            unsigned high = 0, low = 0, physical = 0;
+            const auto& value = items[i].FmtValue;
+            if ((value.CStatus != PDH_CSTATUS_VALID_DATA &&
+                 value.CStatus != PDH_CSTATUS_NEW_DATA) ||
+                value.largeValue < 0 ||
+                swscanf_s(items[i].szName, L"luid_0x%x_0x%x_phys_%u", &high, &low, &physical) != 3 ||
+                high != static_cast<unsigned>(adapter.adapter_luid.HighPart) ||
+                low != adapter.adapter_luid.LowPart) {
+                continue;
+            }
+            matched = true;
+            used_bytes += static_cast<std::uint64_t>(value.largeValue);
+        }
+        if (!matched) {
+            out.error = "No WDDM adapter memory counter matched the active GPU.";
+            return out;
+        }
+        out.ok        = true;
+        out.index     = device_index;
+        out.name      = adapter.adapter_name;
+        out.source    = "dxgi_pdh";
+        out.used_mib  = used_bytes / (1024ull * 1024ull);
+        out.total_mib = adapter.dedicated_video_memory_bytes / (1024ull * 1024ull);
+        return out;
+    }
+
+private:
+    std::mutex mu_;
+    PDH_HQUERY query_     = nullptr;
+    PDH_HCOUNTER counter_ = nullptr;
+};
 
 // Windows owns per-process memory accounting under WDDM. Keep a PDH query
 // open instead of launching a command for each sample. Match the DXGI adapter

@@ -361,7 +361,7 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
         }
         rank_reader = std::make_unique<artifact::Reader>(node.artifact);
     }
-    Setup setup(reader, rank_reader ? *rank_reader : reader, options, Device::cuda(options.device));
+    Setup setup(reader, rank_reader ? *rank_reader : reader, options, Device::gpu(options.device));
     std::unique_ptr<DeviceContext> device_owner;
     {
         StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaInitialize);

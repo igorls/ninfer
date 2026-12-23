@@ -11,7 +11,38 @@
 #include <vector>
 #include <nlohmann/json.hpp>
 #endif
+#if defined(__has_include)
+#if __has_include(<nvml.h>)
+#define NINFER_SUPERVISOR_HAS_NVML_H 1
+#endif
+#endif
+
+#if defined(NINFER_SUPERVISOR_HAS_NVML_H)
 #include <nvml.h>
+#else
+// Minimal ABI-stable NVML C declarations so the supervisor builds on non-CUDA
+// toolchains (e.g. Intel SYCL hosts) while keeping runtime nvml.dll / libnvidia-ml
+// loading intact.
+typedef struct nvmlDevice_st* nvmlDevice_t;
+typedef enum nvmlReturn_enum {
+    NVML_SUCCESS                 = 0,
+    NVML_ERROR_NOT_SUPPORTED     = 3,
+    NVML_ERROR_INSUFFICIENT_SIZE = 7,
+} nvmlReturn_t;
+typedef struct nvmlMemory_st {
+    unsigned long long total;
+    unsigned long long free;
+    unsigned long long used;
+} nvmlMemory_t;
+typedef struct nvmlProcessInfo_st {
+    unsigned int pid;
+    unsigned long long usedGpuMemory;
+    unsigned int gpuInstanceId;
+    unsigned int computeInstanceId;
+} nvmlProcessInfo_t;
+inline constexpr unsigned int NVML_DEVICE_NAME_V2_BUFFER_SIZE = 96;
+inline constexpr unsigned long long NVML_VALUE_NOT_AVAILABLE  = ~0ULL;
+#endif
 
 #include <chrono>
 #include <mutex>
@@ -60,6 +91,7 @@ public:
         }
         out.ok        = true;
         out.index     = device;
+        out.source    = "nvml";
         out.used_mib  = memory.used / (1024ull * 1024ull);
         out.total_mib = memory.total / (1024ull * 1024ull);
         return out;
@@ -124,6 +156,7 @@ private:
     using FnInit      = nvmlReturn_t (*)();
     using FnHandle    = nvmlReturn_t (*)(unsigned int, nvmlDevice_t*);
     using FnMemory    = nvmlReturn_t (*)(nvmlDevice_t, nvmlMemory_t*);
+    using FnName      = nvmlReturn_t (*)(nvmlDevice_t, char*, unsigned int);
     using FnErrorText = const char* (*)(nvmlReturn_t);
 
 #ifdef _WIN32
@@ -133,7 +166,7 @@ private:
     void* library_ = nullptr;
     void* lookup(const char* name) const { return dlsym(library_, name); }
 #endif
-    decltype(&nvmlDeviceGetName) get_name_ = nullptr;
+    FnName get_name_ = nullptr;
     static constexpr auto kRetry = std::chrono::minutes(10); // every attempt opens a session
 
     bool ensure_session(std::string& error) {

@@ -1,6 +1,8 @@
 #include "runtime/contract/sampling.h"
 
+#if NINFER_ENABLE_QWEN3_5
 #include "models/qwen3_5/config.h"
+#endif
 
 #include <cmath>
 #include <iostream>
@@ -32,16 +34,17 @@ bool throws_invalid(const auto& operation) {
 } // namespace
 
 int main() {
-    using ninfer::models::Architecture;
-    using ninfer::models::qwen3_5::default_sampling;
     int failures     = 0;
-    const auto dense = default_sampling(Architecture::Qwen3_5);
-    const auto moe   = default_sampling(Architecture::Qwen3_5Moe);
-
     const ninfer::SamplingPreset dense_thinking{
         .temperature = 1.0F, .top_k = 20, .top_p = 0.95F, .min_p = 0.0F};
     const ninfer::SamplingPreset dense_non_thinking{
         .temperature = 0.7F, .top_k = 20, .top_p = 0.8F, .min_p = 0.0F};
+#if NINFER_ENABLE_QWEN3_5
+    using ninfer::models::Architecture;
+    using ninfer::models::qwen3_5::default_sampling;
+    const auto dense = default_sampling(Architecture::Qwen3_5);
+    const auto moe   = default_sampling(Architecture::Qwen3_5Moe);
+
     const ninfer::SamplingPreset moe_non_thinking{
         .temperature      = 0.7F,
         .top_k            = 20,
@@ -64,6 +67,11 @@ int main() {
     failures += check(same_preset(moe.thinking, moe_thinking) &&
                           same_preset(moe.non_thinking, moe_non_thinking),
                       "MoE mode defaults mismatch");
+#else
+    (void)&same_preset;
+    const ninfer::ModelSamplingDefaults dense{.thinking     = dense_thinking,
+                                              .non_thinking = dense_non_thinking};
+#endif
 
     const ninfer::ResolvedSamplingParameters thinking =
         ninfer::runtime::resolve_sampling(dense.thinking, ninfer::SamplingOverrides{});

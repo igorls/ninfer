@@ -7,7 +7,6 @@
 #include "core/tensor.h"
 #include "ninfer/ops/context_bucket.h"
 
-#include <cuda_runtime.h>
 #include <array>
 
 namespace ninfer::ops {

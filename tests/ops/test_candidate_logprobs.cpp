@@ -65,30 +65,45 @@ bool allowed_row(const Case& c, std::int32_t column, std::int32_t row) {
             1U) != 0U;
 }
 
-// Independent FP64 evaluation of both normalisations for one id.
-void oracle(const Case& c, std::int32_t column, std::int32_t id, double& raw, double& masked) {
+struct ColumnNorm {
+    double raw_max    = -std::numeric_limits<double>::infinity();
+    double masked_max = -std::numeric_limits<double>::infinity();
+    double raw_lse    = 0.0;
+    double masked_lse = 0.0;
+};
+
+ColumnNorm oracle_norm(const Case& c, std::int32_t column) {
     const std::size_t base = static_cast<std::size_t>(column) * c.physical_rows;
-    double raw_max         = -std::numeric_limits<double>::infinity();
-    double masked_max      = raw_max;
+    ColumnNorm n;
     for (std::int32_t row = 0; row < c.valid_rows; ++row) {
         const double value = bf16_to_f32(c.logits[base + row]);
-        raw_max            = std::max(raw_max, value);
-        if (allowed_row(c, column, row)) { masked_max = std::max(masked_max, value); }
+        n.raw_max          = std::max(n.raw_max, value);
+        if (allowed_row(c, column, row)) { n.masked_max = std::max(n.masked_max, value); }
     }
     double raw_sum = 0.0, masked_sum = 0.0;
     for (std::int32_t row = 0; row < c.valid_rows; ++row) {
         const double value = bf16_to_f32(c.logits[base + row]);
-        raw_sum += std::exp(value - raw_max);
-        if (allowed_row(c, column, row)) { masked_sum += std::exp(value - masked_max); }
+        raw_sum += std::exp(value - n.raw_max);
+        if (allowed_row(c, column, row)) { masked_sum += std::exp(value - n.masked_max); }
     }
-    const double value = bf16_to_f32(c.logits[base + id]);
-    raw                = value - raw_max - std::log(raw_sum);
-    masked             = allowed_row(c, column, id) ? value - masked_max - std::log(masked_sum)
-                                                    : -std::numeric_limits<double>::infinity();
+    n.raw_lse    = n.raw_max + std::log(raw_sum);
+    n.masked_lse = n.masked_max + std::log(masked_sum);
+    return n;
 }
 
-void oracle_top(const Case& c, std::int32_t column, std::vector<std::int32_t>& ids,
-                std::vector<double>& raw, std::vector<double>& masked) {
+// Independent FP64 evaluation of both normalisations for one id.
+void oracle(const Case& c, std::int32_t column, const ColumnNorm& norm, std::int32_t id,
+            double& raw, double& masked) {
+    const std::size_t base = static_cast<std::size_t>(column) * c.physical_rows;
+    const double value     = bf16_to_f32(c.logits[base + id]);
+    raw                    = value - norm.raw_lse;
+    masked                 = allowed_row(c, column, id) ? value - norm.masked_lse
+                                                        : -std::numeric_limits<double>::infinity();
+}
+
+void oracle_top(const Case& c, std::int32_t column, const ColumnNorm& norm,
+                std::vector<std::int32_t>& ids, std::vector<double>& raw,
+                std::vector<double>& masked) {
     const std::size_t base = static_cast<std::size_t>(column) * c.physical_rows;
     struct Candidate {
         std::int32_t id;
@@ -114,7 +129,7 @@ void oracle_top(const Case& c, std::int32_t column, std::vector<std::int32_t>& i
     masked.assign(static_cast<std::size_t>(c.top), -std::numeric_limits<double>::infinity());
     for (std::size_t k = 0; k < count; ++k) {
         ids[k] = allowed_candidates[k].id;
-        oracle(c, column, ids[k], raw[k], masked[k]);
+        oracle(c, column, norm, ids[k], raw[k], masked[k]);
     }
 }
 
@@ -155,11 +170,12 @@ int run_case(const Case& c) {
     std::vector<std::int32_t> expected_top_ids(top * columns, -1);
     std::vector<double> expected_top(2 * top * columns, -std::numeric_limits<double>::infinity());
     for (std::int32_t column = 0; column < c.columns; ++column) {
-        oracle(c, column, c.sampled[static_cast<std::size_t>(column)],
+        const ColumnNorm norm = oracle_norm(c, column);
+        oracle(c, column, norm, c.sampled[static_cast<std::size_t>(column)],
                expected_sampled[static_cast<std::size_t>(column)],
                expected_sampled[columns + static_cast<std::size_t>(column)]);
         for (std::size_t n = 0; n < candidates; ++n) {
-            oracle(c, column, c.candidates[n],
+            oracle(c, column, norm, c.candidates[n],
                    expected_candidates[n * columns + static_cast<std::size_t>(column)],
                    expected_candidates[candidates * columns + n * columns +
                                        static_cast<std::size_t>(column)]);
@@ -167,7 +183,7 @@ int run_case(const Case& c) {
         if (top != 0) {
             std::vector<std::int32_t> col_ids;
             std::vector<double> col_raw, col_masked;
-            oracle_top(c, column, col_ids, col_raw, col_masked);
+            oracle_top(c, column, norm, col_ids, col_raw, col_masked);
             for (std::size_t k = 0; k < top; ++k) {
                 expected_top_ids[k * columns + static_cast<std::size_t>(column)] = col_ids[k];
                 expected_top[k * columns + static_cast<std::size_t>(column)]     = col_raw[k];
@@ -388,6 +404,8 @@ int main() try {
         run_case(make_case("vocabulary top-5 unconstrained", 248320, 248077, 6, 0, false, 6, 5));
     failures +=
         run_case(make_case("vocabulary top-20 masked", 248320, 248077, 6, 4, true, 7, 20));
+    failures += run_case(make_case("muse glimmer systemone 1024-candidate box", 202112, 202048, 2,
+                                   1024, true, 23, 20));
     for (const auto rows : {50, 248077}) {
         Case c            = make_case("per-column grammar", rows + 7, rows, 6, 20, false, 17, 5);
         c.per_column_mask = true;

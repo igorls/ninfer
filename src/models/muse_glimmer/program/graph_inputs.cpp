@@ -49,7 +49,7 @@ void GraphInputs::prepare() {
         allocations_.push_back(id);
         const auto binding = records_->resolve(id);
         const auto span    = r.context_backing().subspan(binding.offset, binding.bytes);
-        CUDA_CHECK(cudaMemsetAsync(span.data, 0, span.bytes, p.cuda.stream()));
+        fill_bytes_async(span, 0, p.cuda);
         return std::int64_t(binding.offset);
     };
 
@@ -78,7 +78,7 @@ void GraphInputs::prepare() {
 }
 
 GraphInputs::~GraphInputs() {
-    (void)cudaStreamSynchronize(owner_.cuda.stream());
+    stream_synchronize_noexcept(owner_.cuda.stream());
     for (auto id : allocations_) records_->release(id);
 }
 

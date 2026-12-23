@@ -132,7 +132,7 @@ int continuation_case(int width, int batch) {
     d_destination.copy_from_host(initial.data(), d_destination.bytes());
     RecordStateFixture records(dst, 1);
     const auto offsets = records.record_offsets(lanes);
-    CUDA_CHECK(cudaMemcpy(d_lanes.data(), offsets.data(), d_lanes.size(), cudaMemcpyHostToDevice));
+    d_lanes.copy_from_host(offsets.data(), d_lanes.size());
     Tensor indices(d_lanes.span(), DType::I64, {batch}),
         sel(d_selectors.span(), DType::I32, {batch});
     DeviceContext context;
@@ -143,7 +143,7 @@ int continuation_case(int width, int batch) {
     };
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
-    if (width == 16 && batch == 8) {
+    if (width == 16 && batch == 8 && decode_graphs_supported()) {
         definition.capture(context.stream(), launch);
         graph.instantiate(definition);
     }
@@ -155,10 +155,8 @@ int continuation_case(int width, int batch) {
             std::copy_n(hidden.begin() + static_cast<std::size_t>(b * width + selectors[b]) * rows,
                         rows, expected.begin() + static_cast<std::size_t>(lanes[b]) * rows);
         }
-        CUDA_CHECK(cudaMemcpyAsync(d_selectors.data(), selectors.data(), d_selectors.size(),
-                                   cudaMemcpyHostToDevice, context.stream()));
-        CUDA_CHECK(cudaMemcpyAsync(d_destination.data(), initial.data(), d_destination.bytes(),
-                                   cudaMemcpyHostToDevice, context.stream()));
+        d_selectors.copy_from_host(selectors.data(), d_selectors.size());
+        d_destination.copy_from_host(initial.data(), d_destination.bytes());
         context.synchronize();
         records.upload();
         if (graph.ready())
@@ -192,20 +190,23 @@ int shared_image_case() {
     StateImageStorage images(memory.span(), layout);
     Tensor source    = images.tensor(source_field, 0);
     const auto input = bit_pattern(32, 17);
-    CUDA_CHECK(cudaMemcpy(source.data, input.data(), input.size() * 2, cudaMemcpyHostToDevice));
+    const auto exec  = cuda_environment().default_execution;
+    copy_bytes(MemorySpan{source.data, input.size() * 2, source.device},
+               ConstMemorySpan{input.data(), input.size() * 2, Device::cpu()}, exec);
     DeviceBuffer selectors = to_device<std::int64_t>({std::int64_t(3 * layout.image_bytes), 0});
     const Tensor offsets(selectors.span(), DType::I64, {2});
-    ops::scatter(source.slice(1, 0, 2), images.field(destination_field, offsets), {},
-                 cuda_environment().default_execution);
+    ops::scatter(source.slice(1, 0, 2), images.field(destination_field, offsets), {}, exec);
     cuda_synchronize();
     std::vector<std::uint16_t> actual(32), preserved(32), expected(32, 0x5a5a);
     std::copy_n(input.begin(), 8, expected.begin() + 24);
     std::copy_n(input.begin() + 8, 8, expected.begin());
-    for (int record = 0; record < 4; ++record)
-        CUDA_CHECK(cudaMemcpy(actual.data() + record * 8,
-                              images.tensor(destination_field, record * layout.image_bytes).data,
-                              16, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(preserved.data(), source.data, input.size() * 2, cudaMemcpyDeviceToHost));
+    for (int record = 0; record < 4; ++record) {
+        const auto dst_t = images.tensor(destination_field, record * layout.image_bytes);
+        copy_bytes(MemorySpan{actual.data() + record * 8, 16, Device::cpu()},
+                   ConstMemorySpan{dst_t.data, 16, dst_t.device}, exec);
+    }
+    copy_bytes(MemorySpan{preserved.data(), input.size() * 2, Device::cpu()},
+               ConstMemorySpan{source.data, input.size() * 2, source.device}, exec);
     int failures = verify_exact("shared image destination", actual, expected) +
                    verify_exact("shared image source", preserved, input);
     DeviceBuffer columns = to_device<std::int32_t>({3, 0});
@@ -230,13 +231,16 @@ int masked_state_case(int rows, int batch) {
     Tensor live(mask.span(), DType::I32, {batch}), selected(offsets.span(), DType::I64, {batch});
     RecordStateFixture records(output, 1);
     auto& device = cuda_environment().context;
+    const auto launch = [&] {
+        ops::scatter(source, records.view(selected), live, device.execution_view());
+    };
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
     cuda_synchronize();
-    definition.capture(device.stream(), [&] {
-        ops::scatter(source, records.view(selected), live, device.execution_view());
-    });
-    graph.instantiate(definition);
+    if (decode_graphs_supported()) {
+        definition.capture(device.stream(), launch);
+        graph.instantiate(definition);
+    }
     int failures = 0;
     for (int phase = 0; phase < 2; ++phase) {
         auto expected = initial;
@@ -255,7 +259,10 @@ int masked_state_case(int rows, int batch) {
         mask.copy_from_host(active.data(), mask.size());
         offsets.copy_from_host(addresses.data(), offsets.size());
         cuda_synchronize();
-        graph.launch(device.stream());
+        if (graph.ready())
+            graph.launch(device.stream());
+        else
+            launch();
         device.synchronize();
         records.copy_back();
         failures +=

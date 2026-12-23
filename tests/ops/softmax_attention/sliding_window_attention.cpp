@@ -7,11 +7,14 @@
 
 #include "core/decode_graph.h"
 #include "core/device.h"
-#include "ops/graph_patch_check.h"
 #include "ops/op_tester.h"
 #include "ops/softmax_attention/oracle.h"
-
-#include <cuda_fp16.h>
+#if NINFER_BACKEND_CUDA
+#    include "ops/graph_patch_check.h"
+#    include <cuda_fp16.h>
+#else
+#    include "ops/float_codec.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -46,10 +49,15 @@ std::vector<std::uint16_t> bf16_bits(const std::vector<float>& v) {
 std::vector<std::uint16_t> fp16_bits(std::vector<float>& v) {
     std::vector<std::uint16_t> bits(v.size());
     for (std::size_t i = 0; i < v.size(); ++i) {
+#if NINFER_BACKEND_CUDA
         const __half h = __float2half_rn(v[i]);
         std::memcpy(&bits[i], &h, sizeof(h));
         // Persistent V is represented FP16, independently of its producer's earlier BF16 value.
         v[i] = __half2float(h);
+#else
+        bits[i] = float_codec::f32_to_f16_bits(v[i]);
+        v[i]    = float_codec::f16_bits_to_f32(bits[i]);
+#endif
     }
     return bits;
 }
@@ -290,10 +298,13 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
         attention(tq, tk, tv, tp, tvalid, geometry, cache.window, Scale, context, bucket, workspace,
                      to, cuda);
     };
+    const bool use_graph = replay && decode_graphs_supported();
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
+#if NINFER_BACKEND_CUDA
     std::vector<CapturedKernelSequence> captures;
     std::optional<FlatGraphPatchHarness> patched, updated;
+#endif
     constexpr std::array steps{ContextBucket::K2, ContextBucket::K8, ContextBucket::K64,
                                ContextBucket::M1, ContextBucket::K2};
     int failures = 0;
@@ -340,8 +351,10 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
             }
             workspace.reset_peak();
             if (failures) return failures;
-            definition.capture(device.stream(), [&] { launch(ContextBucket::K2, execution); });
-            graph.instantiate(definition);
+            if (use_graph) {
+                definition.capture(device.stream(), [&] { launch(ContextBucket::K2, execution); });
+                graph.instantiate(definition);
+            }
         }
         const auto profile = [&](ContextBucket bucket) {
             const auto query = cache.block()    ? ops::block_sliding_window_attention_graph_profile
@@ -352,6 +365,7 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
         const auto first  = profile(ContextBucket::K2);
         const auto second = profile(ContextBucket::K8);
         failures += (first == second) != (cache.window <= 2048);
+#if NINFER_BACKEND_CUDA
         for (const auto bucket : ops::kAllContextBuckets) {
             const std::size_t index = captures.size();
             captures.emplace_back(execution, [&](auto cuda) { launch(bucket, cuda); });
@@ -368,6 +382,9 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
         if (failures) return failures;
         patched.emplace(captures.front());
         updated.emplace(captures.front());
+#else
+        if (failures) return failures;
+#endif
     }
     const int phases = cross_bucket ? static_cast<int>(steps.size()) : replay ? 2 : 1;
     std::vector<std::uint16_t> original_output;
@@ -426,7 +443,7 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
         output.fill(0xff);
         scratch.fill(0xa7);
         cuda_synchronize();
-        if (!cross_bucket && replay && phase == 0) {
+        if (!cross_bucket && use_graph && phase == 0) {
             definition.capture(device.stream(), [&] { launch(bucket, execution); });
             graph.instantiate(definition);
         }
@@ -494,6 +511,7 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
             failures += output.verify_guards(check) + scratch.verify_guards(check + " scratch");
         };
         if (cross_bucket) {
+#if NINFER_BACKEND_CUDA
             if (cache.causal()) {
                 graph.launch(device.stream());
                 verify("reused K2 capture");
@@ -507,14 +525,26 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
             scratch.fill(0xa7);
             updated->update_whole_graph_and_launch(target, execution);
             verify("whole-graph update");
-        } else if (replay) {
+#else
+            workspace.reset_peak();
+            launch(bucket, execution);
+            verify("eager");
+#endif
+        } else if (use_graph) {
             graph.launch(device.stream());
             verify("graph");
         } else {
             launch(bucket, execution);
             verify("eager");
         }
-        if (workspace.used() != 0 || workspace.peak_used() != capacity) {
+        const auto expected_peak =
+#if NINFER_BACKEND_CUDA
+            capacity;
+#else
+            cross_bucket ? capacity_query(geometry, cache.window, bucket, batch, width, width)
+                         : capacity;
+#endif
+        if (workspace.used() != 0 || workspace.peak_used() != expected_peak) {
             std::cerr << label << ": workspace query/scope mismatch\n";
             ++failures;
         }

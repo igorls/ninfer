@@ -25,12 +25,8 @@ endif()
 add_library(ninfer_core ${NINFER_LIBRARY_TYPE}
   arena.cpp
   buffer.cpp
-  buffer.cu
   memory.cpp
   transfer.cpp
-  transfer.cu
-  device.cu
-  device_memory.cpp
   dtype.cpp
   nf4.cpp
   u4z8.cpp
@@ -47,14 +43,35 @@ add_library(ninfer_core ${NINFER_LIBRARY_TYPE}
   tensor.cpp
   weight_view.cpp
   weight_bank.cpp
-  expert_cache.cpp
-  decode_graph.cpp
-  decode_graph.cu
 )
 ninfer_internal_includes(ninfer_core)
-ninfer_cuda_library(ninfer_core)
-target_link_libraries(ninfer_core PUBLIC ninfer_cpu CUDA::cudart CUDA::nvtx3 Threads::Threads)
-# NVML is loaded at run time (device_memory.cpp), so a machine without it falls back to CUDA.
+if(NINFER_BACKEND_CUDA)
+  target_sources(ninfer_core PRIVATE
+    buffer.cu
+    transfer.cu
+    device.cu
+    device_memory.cpp
+    expert_cache.cpp
+    decode_graph.cpp
+    decode_graph.cu
+  )
+  ninfer_cuda_library(ninfer_core)
+  target_link_libraries(ninfer_core PUBLIC ninfer_cpu CUDA::cudart CUDA::nvtx3 Threads::Threads)
+elseif(NINFER_BACKEND_SYCL)
+  target_sources(ninfer_core PRIVATE
+    sycl/buffer.cpp
+    sycl/transfer.cpp
+    sycl/device.cpp
+    sycl/device_memory.cpp
+    sycl/decode_graph.cpp
+  )
+  ninfer_sycl_library(ninfer_core)
+  target_link_libraries(ninfer_core PUBLIC ninfer_cpu Threads::Threads)
+  if(WIN32)
+    target_link_libraries(ninfer_core PRIVATE dxgi)
+  endif()
+endif()
+# NVML (CUDA) / Level Zero Sysman (SYCL) are loaded at run time so fallback works cleanly.
 target_link_libraries(ninfer_core PRIVATE ${CMAKE_DL_LIBS})
 if(NOT WIN32)
   target_link_libraries(ninfer_core PRIVATE PkgConfig::URING)

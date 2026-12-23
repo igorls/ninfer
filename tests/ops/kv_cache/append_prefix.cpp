@@ -10,7 +10,9 @@
 #include "core/decode_graph.h"
 #include "core/device.h"
 
-#include <cuda_runtime.h>
+#if NINFER_BACKEND_CUDA
+#    include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -294,6 +296,8 @@ int cyclic_graph_replay_case(int capacity, int tokens) {
     CyclicFixture fixture(cache_k, cache_v, capacity, 1, std::array<std::int32_t, 1>{0});
     auto cache = fixture.view();
 
+    const ops::KVCacheAppendPrefixExecutionEnvelope envelope{0, static_cast<std::uint32_t>(tokens)};
+#if NINFER_BACKEND_CUDA
     cudaStream_t stream        = nullptr;
     cudaGraph_t graph          = nullptr;
     cudaGraphExec_t executable = nullptr;
@@ -301,12 +305,12 @@ int cyclic_graph_replay_case(int capacity, int tokens) {
     const auto stream_execution = ninfer::test::cuda_environment().context.execution_view(stream);
     cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
                "begin kv append capture");
-    const ops::KVCacheAppendPrefixExecutionEnvelope envelope{0, static_cast<std::uint32_t>(tokens)};
     ops::kv_cache_append_prefix(k, v, position_tensor, count_tensor, envelope, cache,
                                 stream_execution);
     cuda_check(cudaStreamEndCapture(stream, &graph), "end kv append capture");
     cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0),
                "instantiate kv append graph");
+#endif
 
     int failures = 0;
     for (const int commit_count : std::array{0, 7, tokens}) {
@@ -314,8 +318,14 @@ int cyclic_graph_replay_case(int capacity, int tokens) {
         cache_v.copy_from_host(initial_v.data(), cache_v.bytes());
         fixture.upload();
         d_count.copy_from_host(&commit_count, sizeof(commit_count));
+#if NINFER_BACKEND_CUDA
         cuda_check(cudaGraphLaunch(executable, stream), "launch kv append graph");
         cuda_synchronize(stream);
+#else
+        ops::kv_cache_append_prefix(k, v, position_tensor, count_tensor, envelope, cache,
+                                    ninfer::test::cuda_environment().default_execution);
+        cuda_synchronize();
+#endif
         fixture.copy_back();
         failures += !fixture.guards_intact();
 
@@ -336,9 +346,11 @@ int cyclic_graph_replay_case(int capacity, int tokens) {
                                  from_device<std::int32_t>(d_count, 1), {commit_count});
     }
 
+#if NINFER_BACKEND_CUDA
     cudaGraphExecDestroy(executable);
     cudaGraphDestroy(graph);
     cudaStreamDestroy(stream);
+#endif
     failures += verify_exact("kv append graph input k unchanged",
                              from_device<std::uint16_t>(d_k, input_count), host_k);
     failures += verify_exact("kv append graph input v unchanged",
@@ -378,6 +390,7 @@ int paged_graph_replay_case() {
     PagedFixture fixture(cache_k, cache_v, std::array<std::int32_t, 3>{0, 1, 2});
     auto cache = fixture.view();
 
+#if NINFER_BACKEND_CUDA
     cudaStream_t stream        = nullptr;
     cudaGraph_t graph          = nullptr;
     cudaGraphExec_t executable = nullptr;
@@ -390,6 +403,7 @@ int paged_graph_replay_case() {
     cuda_check(cudaStreamEndCapture(stream, &graph), "end paged kv append capture");
     cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0),
                "instantiate paged kv append graph");
+#endif
 
     const std::array<int, 3> counts{0, 7, tokens};
     const std::array<std::array<std::int32_t, kLogicalPages>, 3> mappings{
@@ -406,8 +420,14 @@ int paged_graph_replay_case() {
         d_count.copy_from_host(&commit_count, sizeof(commit_count));
         fixture.remap(mapping);
         fixture.upload();
+#if NINFER_BACKEND_CUDA
         cuda_check(cudaGraphLaunch(executable, stream), "launch paged kv append graph");
         cuda_synchronize(stream);
+#else
+        ops::kv_cache_append_prefix(k, v, position_tensor, count_tensor, row_tensor, {0, tokens},
+                                    cache, ninfer::test::cuda_environment().default_execution);
+        cuda_synchronize();
+#endif
         fixture.copy_back();
         failures += !fixture.guards_intact();
 
@@ -425,9 +445,11 @@ int paged_graph_replay_case() {
                          from_device<std::uint16_t>(cache_v.data(), cache_count), expected_v);
     }
 
+#if NINFER_BACKEND_CUDA
     cudaGraphExecDestroy(executable);
     cudaGraphDestroy(graph);
     cudaStreamDestroy(stream);
+#endif
     failures += cache_k.verify_guards("paged kv append graph cache k guards");
     failures += cache_v.verify_guards("paged kv append graph cache v guards");
     return failures;
@@ -647,6 +669,7 @@ public:
         const ops::KVCacheAppendPrefixExecutionEnvelope envelope{0,
                                                                  static_cast<std::uint32_t>(upper)};
         DeviceContext device;
+        const bool use_graph = replay && decode_graphs_supported();
         DecodeGraphDefinition definition;
         DecodeGraphExecutable graph;
         const auto launch = [&] {
@@ -703,11 +726,11 @@ public:
             dc.copy_from_host(counts.data(), batch * 4);
             fixture.select(lanes);
             cuda_synchronize();
-            if (replay && phase == 0) {
+            if (use_graph && phase == 0) {
                 definition.capture(device.stream(), launch);
                 graph.instantiate(definition);
             }
-            if (replay)
+            if (use_graph)
                 graph.launch(device.stream());
             else
                 launch();
@@ -742,6 +765,7 @@ public:
 };
 
 int ragged_d128_case(std::vector<int> lengths, bool cyclic, int capacity, bool captured) {
+    captured = captured && decode_graphs_supported();
     RaggedFixture ragged(std::move(lengths));
     const int tokens   = ragged.tokens();
     const int segments = ragged.segments();

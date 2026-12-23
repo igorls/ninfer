@@ -1,4 +1,6 @@
 #include "core/device_memory.h"
+#include "core/memory.h"
+#include "core/platform.h"
 
 #include <cassert>
 #include <iostream>
@@ -31,10 +33,17 @@ int main() {
         .free_bytes  = 24ULL * 1024ULL * 1024ULL * 1024ULL,
         .total_bytes = 96ULL * 1024ULL * 1024ULL * 1024ULL,
         .used_bytes  = 72ULL * 1024ULL * 1024ULL * 1024ULL,
+#if NINFER_BACKEND_CUDA
         .is_nvml     = true,
         .device_name = "NVIDIA RTX PRO 6000 Blackwell",
         .pci_bus_id  = "00000000:01:00.0",
-        .warning     = "",
+#else
+        .is_nvml          = false,
+        .telemetry_source = "ze_sysman",
+        .device_name      = "Intel(R) Arc(TM) Pro B70 Graphics",
+        .pci_bus_id       = "0000:03:00.0",
+#endif
+        .warning = "",
         .compute_processes =
             {
                 ninfer::ProcessMemoryInfo{.pid        = 14788,
@@ -62,17 +71,19 @@ int main() {
                       "error message reports exact deficit");
     failures += check(err_msg.find("PID 14788") != std::string::npos,
                       "error message reports competing PID");
+#if NINFER_BACKEND_CUDA
     failures += check(err_msg.find("NVML device-wide query") != std::string::npos,
                       "error message reports NVML telemetry source");
+#else
+    failures += check(err_msg.find("Telemetry source: ze_sysman") != std::string::npos,
+                      "error message reports SYCL telemetry source");
+#endif
 
     std::cout << "[test_device_memory] Querying live device memory on device 0...\n";
     ninfer::DeviceMemorySnapshot live_snap = ninfer::query_device_memory(0);
     std::cout << "  Device name:  " << live_snap.device_name << '\n';
     std::cout << "  PCI bus ID:   " << live_snap.pci_bus_id << '\n';
-    std::cout << "  Is NVML:      "
-              << (live_snap.is_nvml ? "YES (NVML device-wide truth)"
-                                    : "NO (cudaMemGetInfo fallback)")
-              << '\n';
+    std::cout << "  Source:       " << live_snap.telemetry_source << '\n';
     std::cout << "  Total VRAM:   " << ninfer::format_device_memory_bytes(live_snap.total_bytes)
               << '\n';
     std::cout << "  Free VRAM:    " << ninfer::format_device_memory_bytes(live_snap.free_bytes)
@@ -86,7 +97,21 @@ int main() {
     }
 
     failures += check(live_snap.total_bytes > 0, "total VRAM > 0");
+    failures += check(live_snap.free_bytes <= live_snap.total_bytes, "free VRAM <= total VRAM");
+#if NINFER_BACKEND_CUDA
     failures += check(live_snap.is_nvml, "live query resolved via NVML");
+#else
+    failures += check(!live_snap.device_name.empty(), "device_name populated");
+    failures += check(live_snap.telemetry_source == "ze_sysman" ||
+                          live_snap.telemetry_source == "dxgi" ||
+                          live_snap.telemetry_source == "sycl",
+                      "live query resolved via Level Zero Sysman, DXGI, or SYCL fallback");
+    const auto phys = ninfer::physical_memory_snapshot(ninfer::Device::sycl(0));
+    failures += check(phys.cuda_total_bytes == live_snap.total_bytes &&
+                          phys.system_total_bytes > 0 && phys.system_available_bytes > 0 &&
+                          !phys.shared_physical_memory,
+                      "physical_memory_snapshot populated GPU and host memory");
+#endif
 
     if (failures == 0) {
         std::cout << "\nALL TESTS PASSED.\n";

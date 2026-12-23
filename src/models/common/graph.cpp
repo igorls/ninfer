@@ -21,7 +21,7 @@ void GraphSegment::launch(CudaExecutionView cuda, ParallelExecution* parallel,
     if (parallel) parallel->replayed(replay_work ? *replay_work : communication);
 }
 
-void MtpGraphSteps::capture_step(cudaStream_t stream, ParallelExecution* parallel,
+void MtpGraphSteps::capture_step(GpuStreamHandle stream, ParallelExecution* parallel,
                                  const std::function<void()>& body) {
     if (work_.empty())
         body();

@@ -5,7 +5,9 @@
 #include "core/transfer.h"
 #include "ninfer/types.h"
 
-#include <cuda_runtime.h>
+#if NINFER_BACKEND_CUDA
+#    include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -24,6 +26,16 @@ namespace {
 using namespace ninfer;
 using namespace ninfer::artifact;
 using namespace ninfer::test::artifact_fixture;
+
+void copy_device_to_host(void* dst, const void* src, std::size_t bytes, DeviceContext& device) {
+#if NINFER_BACKEND_CUDA
+    (void)device;
+    CUDA_CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost));
+#else
+    copy_bytes(MemorySpan{dst, bytes, Device::cpu()},
+               ConstMemorySpan{src, bytes, device.device()}, device.transfer_view());
+#endif
+}
 
 void cpu_materialization() {
     Fixture fixture;
@@ -111,20 +123,21 @@ void materialization(DeviceContext& device) {
                 native.payload == backing->device_parent(quantized).data,
             "row view no longer refers to its owning parent");
     std::vector<std::byte> downloaded(528);
-    CUDA_CHECK(cudaMemcpy(downloaded.data(), backing->device_parent(quantized).data,
-                          downloaded.size(), cudaMemcpyDeviceToHost));
+    copy_device_to_host(downloaded.data(), backing->device_parent(quantized).data,
+                        downloaded.size(), device);
     require(std::equal(downloaded.begin(), downloaded.end(), fixture.payload.begin() + 256),
             "cross-file upload changed encoded parent bytes");
     std::array<std::byte, 8> values{};
-    CUDA_CHECK(cudaMemcpy(values.data(), backing->device_parent(divisors).data, values.size(),
-                          cudaMemcpyDeviceToHost));
+    copy_device_to_host(values.data(), backing->device_parent(divisors).data, values.size(),
+                        device);
     require(std::equal(values.begin(), values.end(), backing->host_bytes(divisors).begin()),
             "Host/device demand did not retain identical bytes");
     std::array<std::byte, 1> code{};
-    CUDA_CHECK(cudaMemcpy(code.data(), native.qdata, 1, cudaMemcpyDeviceToHost));
+    copy_device_to_host(code.data(), native.qdata, 1, device);
     require(code[0] == std::byte{0x52}, "native row pointer addressed a different row");
 }
 
+#if NINFER_BACKEND_CUDA
 void registered_materialization(DeviceContext& device) {
     Fixture fixture;
     fixture.write();
@@ -174,6 +187,7 @@ void registered_materialization(DeviceContext& device) {
         require(received == expected, "registered parent mapping used the wrong backing offset");
     }
 }
+#endif
 
 void failure_and_host_only(DeviceContext& device) {
     Fixture fixture;
@@ -274,8 +288,8 @@ void file_roundtrip(DeviceContext& device, const std::filesystem::path& path, bo
     }
     for (const auto& [index, bytes] : expected) {
         std::vector<std::byte> actual(bytes.size());
-        CUDA_CHECK(cudaMemcpy(actual.data(), storage->device_parent({index}).data, actual.size(),
-                              cudaMemcpyDeviceToHost));
+        copy_device_to_host(actual.data(), storage->device_parent({index}).data, actual.size(),
+                            device);
         require(actual == bytes, "small artifact upload differs from source bytes");
     }
     for (const auto& parameter : parameters) {
@@ -337,7 +351,7 @@ void staging_reuse(DeviceContext& device) {
     std::vector<std::byte> chunk(1024 * 1024);
     for (std::size_t offset = 0; offset < bytes; offset += chunk.size()) {
         const auto count = std::min(chunk.size(), bytes - offset);
-        CUDA_CHECK(cudaMemcpy(chunk.data(), base + offset, count, cudaMemcpyDeviceToHost));
+        copy_device_to_host(chunk.data(), base + offset, count, device);
         require(std::memcmp(chunk.data(), backing.host_bytes(reader.find("large")).data() + offset,
                             count) == 0,
                 "CPU/GPU fanout differs");
@@ -360,6 +374,7 @@ int main(int argc, char** argv) {
             std::cout << "CPU-only tensor and resource materialization passed\n";
             return 0;
         }
+#if NINFER_BACKEND_CUDA
         int count         = 0;
         const auto result = cudaGetDeviceCount(&count);
         if (result == cudaErrorNoDevice || result == cudaErrorInsufficientDriver ||
@@ -367,6 +382,7 @@ int main(int argc, char** argv) {
             return 77;
         }
         CUDA_CHECK(result);
+#endif
         DeviceContext device;
         if (argc == 3 && (std::string_view(argv[1]) == "--artifact" ||
                           std::string_view(argv[1]) == "--writer-fixture")) {
@@ -379,12 +395,23 @@ int main(int argc, char** argv) {
         materialization(device);
         ninfer::test::materialization_alignment_checks(device.transfer_view());
         ninfer::test::encoded_slice_checks(device.transfer_view());
+#if NINFER_BACKEND_CUDA
         registered_materialization(device);
+#endif
         failure_and_host_only(device);
         ninfer::test::materialization_cuda_errors(device);
         staging_reuse(device);
         std::cout << "artifact materialization checks passed\n";
         return 0;
+    } catch (const std::runtime_error& error) {
+#if NINFER_BACKEND_SYCL
+        if (std::string_view(error.what()).find("no SYCL GPU devices available") !=
+            std::string_view::npos) {
+            return 77;
+        }
+#endif
+        std::cerr << error.what() << '\n';
+        return 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

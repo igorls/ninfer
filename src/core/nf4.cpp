@@ -52,7 +52,7 @@ std::uint16_t rounded_ratio(std::uint64_t numerator, std::uint64_t denominator, 
 }
 
 #if (defined(__x86_64__) && !defined(_MSC_VER)) || (defined(_MSC_VER) && defined(_M_X64))
-#    if defined(_MSC_VER)
+#    if defined(_MSC_VER) && !defined(__clang__)
 #        define NINFER_NF4_AVX512_ATTR __declspec(noinline)
 #        define NINFER_NF4_AVX2_ATTR   __declspec(noinline)
 #    else

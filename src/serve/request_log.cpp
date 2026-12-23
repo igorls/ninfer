@@ -1,4 +1,5 @@
 #include "serve/request_log.h"
+#include "core/device.h"
 #include "core/platform.h"
 #include "product/statistics.h"
 #include "product/constraint_observation.h"
@@ -7,7 +8,6 @@
 
 #include <spdlog/logger.h>
 
-#include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -42,21 +42,6 @@ std::string new_server_instance_id() {
     const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
     return "serve-" + std::to_string(ninfer::current_process_id()) + '-' +
            std::to_string(micros);
-}
-
-std::string cuda_version_string(int version) {
-    if (version <= 0) { return {}; }
-    return std::to_string(version / 1000) + '.' + std::to_string((version % 1000) / 10);
-}
-
-std::string cuda_uuid_string(const cudaUUID_t& uuid) {
-    std::ostringstream out;
-    out << "GPU-" << std::hex << std::setfill('0');
-    for (int i = 0; i < 16; ++i) {
-        if (i == 4 || i == 6 || i == 8 || i == 10) { out << '-'; }
-        out << std::setw(2) << static_cast<unsigned int>(static_cast<unsigned char>(uuid.bytes[i]));
-    }
-    return out.str();
 }
 
 const char* finish_reason_name(ninfer::FinishReason reason) {
@@ -955,25 +940,16 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
 
 ServerLogEnvironment query_server_log_environment(int device) {
     ServerLogEnvironment environment;
-    environment.device               = device;
-    environment.cuda_compile_version = cuda_version_string(CUDART_VERSION);
-
-    int runtime_version = 0;
-    if (cudaRuntimeGetVersion(&runtime_version) == cudaSuccess) {
-        environment.cuda_runtime_version = cuda_version_string(runtime_version);
-    }
-    int driver_version = 0;
-    if (cudaDriverGetVersion(&driver_version) == cudaSuccess) {
-        environment.cuda_driver_version = cuda_version_string(driver_version);
-    }
-    cudaDeviceProp properties{};
-    if (cudaGetDeviceProperties(&properties, device) == cudaSuccess) {
-        environment.gpu_name                  = properties.name;
-        environment.gpu_uuid                  = cuda_uuid_string(properties.uuid);
-        environment.total_device_memory_bytes = properties.totalGlobalMem;
-        environment.compute_capability_major  = properties.major;
-        environment.compute_capability_minor  = properties.minor;
-    }
+    environment.device                    = device;
+    const auto info                       = ninfer::query_device_runtime_info(device);
+    environment.cuda_compile_version      = info.compile_version;
+    environment.cuda_runtime_version      = info.runtime_version;
+    environment.cuda_driver_version       = info.driver_version;
+    environment.gpu_name                  = info.gpu_name;
+    environment.gpu_uuid                  = info.gpu_uuid;
+    environment.total_device_memory_bytes = info.total_device_memory_bytes;
+    environment.compute_capability_major  = info.compute_capability_major;
+    environment.compute_capability_minor  = info.compute_capability_minor;
     return environment;
 }
 

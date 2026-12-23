@@ -30,6 +30,7 @@ struct DeviceMemorySnapshot {
     std::size_t total_bytes = 0;
     std::size_t used_bytes  = 0;
     bool is_nvml            = false;
+    std::string telemetry_source;
     std::string device_name;
     std::string pci_bus_id;
     std::string warning;

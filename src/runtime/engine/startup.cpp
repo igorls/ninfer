@@ -1,20 +1,24 @@
 #include "runtime/engine/startup.h"
 #include "runtime/engine/startup.inl"
-#include "models/gemma_embedding2/definition.h"
-#include "models/gemma_embedding2/frontend.h"
-#include "models/gemma_embedding2/load.h"
-#include "models/gemma_embedding2/program.h"
+#if NINFER_ENABLE_GEMMA_EMBEDDING2
+#    include "models/gemma_embedding2/definition.h"
+#    include "models/gemma_embedding2/frontend.h"
+#    include "models/gemma_embedding2/load.h"
+#    include "models/gemma_embedding2/program.h"
+#endif
 #if NINFER_ENABLE_QWEN3_5
 #    include "models/qwen3_5/startup.h"
 #    include "models/qwen3_5/measurement.h"
 #endif
-#include "models/qwen4_exp/startup.h"
+#if NINFER_ENABLE_QWEN4_EXP
+#    include "models/qwen4_exp/startup.h"
+#endif
 #include "models/muse_glimmer/startup.h"
 #if NINFER_ENABLE_INKLING2
 #    include "models/inkling2/startup.h"
 #endif
 #include "runtime/engine/prepared_startup.inl"
-#if NINFER_ENABLE_DISTRIBUTED
+#if NINFER_ENABLE_DISTRIBUTED && NINFER_ENABLE_QWEN4_EXP
 #    include "runtime/engine/distributed_startup.inl"
 #    include "models/qwen4_exp/parallel/startup.h"
 #endif
@@ -51,6 +55,7 @@ void validate_options(const EngineOptions& options) {
     }
 }
 
+#if NINFER_ENABLE_GEMMA_EMBEDDING2
 std::string format_artifact_id_hex(const artifact::ArtifactId& id) {
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
@@ -111,7 +116,7 @@ ConstructedModel build_embedding_model(const artifact::Reader& reader, EngineOpt
     }
 
     auto load_plan =
-        models::gemma_embedding2::resolve_load(reader, definition, Device::cuda(options.device));
+        models::gemma_embedding2::resolve_load(reader, definition, Device::gpu(options.device));
     plan_phase.complete();
 
     std::unique_ptr<DeviceContext> device_owner;
@@ -229,6 +234,7 @@ ConstructedModel build_embedding_model(const artifact::Reader& reader, EngineOpt
             std::move(rank_budgets), std::move(artifact_hex));
     return {std::move(instance), std::move(summary), {}};
 }
+#endif
 
 } // namespace
 
@@ -267,6 +273,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
 
     if (!options.context_cache.checkpoint_interval)
         throw std::invalid_argument("checkpoint interval must be positive");
+    if (!decode_graphs_supported()) { options.use_cuda_graph = false; }
     return options;
 }
 
@@ -293,7 +300,12 @@ ConstructedModel construct_model(EngineOptions& options) {
         throw std::invalid_argument("max_concurrency exceeds the architecture's resident limit");
     }
     if (arch == models::Architecture::GemmaEmbedding2) {
+#if NINFER_ENABLE_GEMMA_EMBEDDING2
         return build_embedding_model(reader, options, start);
+#else
+        throw std::invalid_argument(
+            "GemmaEmbedding2 is disabled in this build (NINFER_ENABLE_GEMMA_EMBEDDING2=OFF)");
+#endif
     }
     if (options.purpose == EnginePurpose::Embedding) {
         throw std::invalid_argument(
@@ -301,7 +313,12 @@ ConstructedModel construct_model(EngineOptions& options) {
     }
     switch (arch) {
     case models::Architecture::GemmaEmbedding2:
+#if NINFER_ENABLE_GEMMA_EMBEDDING2
         return build_embedding_model(reader, options, start);
+#else
+        throw std::invalid_argument(
+            "GemmaEmbedding2 is disabled in this build (NINFER_ENABLE_GEMMA_EMBEDDING2=OFF)");
+#endif
     case models::Architecture::MuseGlimmer: {
         auto built =
             detail::build_prepared_local_model<models::muse_glimmer::Startup>(reader, options, start);
@@ -318,16 +335,21 @@ ConstructedModel construct_model(EngineOptions& options) {
 #endif
     }
     case models::Architecture::Qwen4Exp: {
-#if NINFER_ENABLE_DISTRIBUTED
+#if NINFER_ENABLE_QWEN4_EXP
+#    if NINFER_ENABLE_DISTRIBUTED
         if (options.deployment && options.deployment->ranks.size() > 1) {
             auto built = detail::build_distributed_model<models::qwen4_exp::ParallelStartup>(
                 reader, options, start);
             return {std::move(built.instance), std::move(built.load),
                     std::move(built.context_cost)};
         }
-#endif
+#    endif
         auto built = detail::build_local_model<models::qwen4_exp::Startup>(reader, options, start);
         return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
+#else
+        throw std::invalid_argument(
+            "Qwen4Exp architecture is disabled in this build (NINFER_ENABLE_QWEN4_EXP=OFF)");
+#endif
     }
     case models::Architecture::Qwen3_5:
     case models::Architecture::Qwen3_5Moe: {

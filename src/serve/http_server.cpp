@@ -988,7 +988,9 @@ void HttpServer::handle_admin_vram(const httplib::Request&, httplib::Response& r
           {"total_bytes", device.total_bytes},
           {"free_bytes", device.free_bytes},
           {"used_bytes", device.used_bytes},
-          {"source", device.is_nvml ? "nvml" : "cudaMemGetInfo"},
+          {"source", !device.telemetry_source.empty()
+                         ? device.telemetry_source
+                         : std::string(device.is_nvml ? "nvml" : "cudaMemGetInfo")},
           // How old this reading is. Non-zero means it was served from cache
           // while a refresh was in flight or still fresh; a caller deciding
           // anything on free memory should know it is not reading the driver.

@@ -57,7 +57,7 @@ int prepare_verify_case(int k, int width, int batch) {
     };
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
-    if (k == 15 && batch == 8) {
+    if (k == 15 && batch == 8 && decode_graphs_supported()) {
         definition.capture(context.stream(), launch);
         graph.instantiate(definition);
     }
@@ -68,8 +68,7 @@ int prepare_verify_case(int k, int width, int batch) {
             extents.front() = -1;
             extents.back()  = limit + 3;
         }
-        CUDA_CHECK(cudaMemcpyAsync(d_extents.data(), extents.data(), d_extents.size(),
-                                   cudaMemcpyHostToDevice, context.stream()));
+        d_extents.copy_from_host(extents.data(), d_extents.size());
         if (graph.ready())
             graph.launch(context.stream());
         else

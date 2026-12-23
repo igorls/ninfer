@@ -9,6 +9,19 @@ Device Device::cuda(int ordinal) {
     return {DeviceType::CUDA, ordinal};
 }
 
+Device Device::sycl(int ordinal) {
+    if (ordinal < 0) { throw std::invalid_argument("SYCL device ordinal must be nonnegative"); }
+    return {DeviceType::SYCL, ordinal};
+}
+
+Device Device::gpu(int ordinal) {
+#if NINFER_BACKEND_SYCL
+    return sycl(ordinal);
+#else
+    return cuda(ordinal);
+#endif
+}
+
 void validate_memory(ConstMemorySpan memory) {
     if (memory.bytes != 0 && memory.data == nullptr) {
         throw std::invalid_argument("memory span has no backing");

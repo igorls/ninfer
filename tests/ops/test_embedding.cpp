@@ -572,16 +572,17 @@ int run_quantized_case(const char* label, Table& table, const std::vector<std::i
     DecodeGraphExecutable graph;
     const auto launch = [&] { ops::embedding(input, weight, result, device.execution_view()); };
     int failures      = 0;
+    const bool use_graph = replay && decode_graphs_supported();
     for (int phase = 0; phase < (replay ? 2 : 1); ++phase) {
         const auto selected = phase == 0 ? ids : dflash2_ids(ids.size(), true);
         device_ids.copy_from_host(selected.data(), selected.size() * 4);
         output.fill(0x7d);
         cuda_synchronize();
-        if (replay && phase == 0) {
+        if (use_graph && phase == 0) {
             definition.capture(device.stream(), launch);
             graph.instantiate(definition);
         }
-        if (replay)
+        if (use_graph)
             graph.launch(device.stream());
         else
             launch();

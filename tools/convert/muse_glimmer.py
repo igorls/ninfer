@@ -8,8 +8,9 @@ import torch
 
 from .config import positive_float, positive_integer
 from .dflash import add_draft, draft_config
-from .methods import import_encoded
+from .methods import cast_direct, grouped_mse, import_encoded
 from .model import Model, Parameter
+from .recipe import default_layout
 from .resources import TEXT_RESOURCES, load_resources
 from .sources.logical import EncodedRows, LogicalSource
 from .sources.modelopt import ModelOptSource
@@ -467,3 +468,93 @@ def configure(model, recipe, sources):
             prefix = f"dflash2/layers/{i}/attention/"
             for role in ("key", "value"):
                 recipe.share(prefix + "context_" + role, prefix + role)
+
+
+_Q4 = "q4_g64_fp16"
+_Q8 = "q8_g32_fp16"
+_VISION_BF16 = frozenset(
+    (
+        "vision/patch",
+        "vision/adapter/fc1",
+        "vision/adapter/fc2",
+        "vision/projection",
+    )
+)
+_DFLASH2_BF16_SUFFIXES = (
+    "/attention_conv/kernel_projection",
+    "/mlp_conv/kernel_projection",
+    "/candidate_selector/hidden_projection",
+)
+
+
+def configure_arc_b70(model, recipe, sources):
+    """Intel Arc Pro B70 (Xe2) native integer recipe: Q4_G64 text, Q8_G32 head/Vision/DFlash2.
+
+    Works on the official BF16 Muse Glimmer 1.5 30B checkpoint (recommended) and also accepts
+    pre-quantized ModelOpt NVFP4/MXFP8 checkpoints via decoded floating-point values.
+    """
+    _expect(model.config, architectures=[ARCHITECTURE])
+    recipe.provenance.update(
+        mapping="muse_glimmer_arc_b70_v1",
+        vocab_padding="zero_to_128",
+        text_projections=_Q4,
+        output_head=_Q8,
+    )
+    if "vision" in model.components:
+        recipe.provenance["vision_layers"] = _Q8
+    if "dflash2" in model.components:
+        recipe.provenance["dflash2_projections"] = _Q8
+    for index, component in enumerate(model.components):
+        recipe.place(component + "/*", (index,))
+
+    def assign(name, fmt, *, policy=None):
+        parameter = model.parameters[name]
+        layout = (
+            default_layout(fmt, len(parameter.shape))
+            if parameter.source.native_planes is not None
+            else None
+        )
+        method = grouped_mse if fmt in (_Q4, _Q8) else cast_direct
+        recipe.assign(
+            name,
+            format=fmt,
+            layout=layout,
+            method=method,
+            activation_policy=policy,
+        )
+
+    for name, parameter in model.parameters.items():
+        if name == "text/token_embedding":
+            assign(name, "bf16")
+            continue
+        if name == "text/output_head":
+            assign(name, _Q8, policy="AllowA8")
+            continue
+        if not parameter.projection:
+            continue
+        if name.startswith("text/layers/"):
+            assign(name, _Q4, policy="AllowA8")
+        elif name.startswith("vision/"):
+            if name in _VISION_BF16:
+                assign(name, "bf16", policy="A16Only")
+            else:
+                assign(name, _Q8, policy="AllowA8")
+        elif name.startswith("dflash2/"):
+            if name.endswith(("/attention/context_key", "/attention/context_value")):
+                continue
+            if name.endswith(_DFLASH2_BF16_SUFFIXES):
+                assign(name, "bf16", policy="A16Only")
+            else:
+                assign(name, _Q8, policy="AllowA8")
+
+    if "dflash2" in model.components:
+        for i in range(model.components["dflash2"]["config"]["num_hidden_layers"]):
+            prefix = f"dflash2/layers/{i}/attention/"
+            for role in ("key", "value"):
+                context_name = prefix + "context_" + role
+                recipe.share(context_name, prefix + role)
+                recipe.use(
+                    context_name,
+                    "dflash2/context_input",
+                    activation_policy="AllowA8",
+                )

@@ -6,8 +6,7 @@
 #include "core/buffer.h"
 #include "core/cpu/system.h"
 #include "core/startup.h"
-
-#include <cuda_runtime.h>
+#include "core/transfer.h"
 
 #include <algorithm>
 #include <bit>
@@ -58,47 +57,56 @@ void populate_host_pages(MemorySpan storage) {
     cpu_detail::join_workers(threads);
 }
 
-void check_cuda(cudaError_t status, const char* operation) {
-    if (status != cudaSuccess) {
-        throw ArtifactError(std::string(operation) + ": " + cudaGetErrorName(status) + ": " +
-                            cudaGetErrorString(status));
-    }
-}
-
 class Slot {
 public:
-    static std::size_t allocation_bytes(std::size_t bytes, std::size_t alignment, bool cuda) {
-        return cuda ? checked_add(bytes, alignment - 1, "aligned weight staging") : bytes;
+    static std::size_t allocation_bytes(std::size_t bytes, std::size_t alignment, bool device) {
+        return device ? checked_add(bytes, alignment - 1, "aligned weight staging") : bytes;
     }
 
-    Slot(std::size_t bytes, std::size_t alignment, bool cuda) {
-        if (!cuda) {
+    Slot(std::size_t bytes, std::size_t alignment, std::optional<CudaExecutionView> execution) {
+        if (!execution) {
             host_ = HostBuffer(bytes, alignment);
             data_ = static_cast<std::byte*>(host_.data());
             return;
         }
-        pinned_            = PinnedHostBuffer(allocation_bytes(bytes, alignment, cuda));
+        pinned_            = PinnedHostBuffer(allocation_bytes(bytes, alignment, true));
         const auto address = reinterpret_cast<std::uintptr_t>(pinned_.data());
         const auto padding = (alignment - address % alignment) % alignment;
         data_              = static_cast<std::byte*>(pinned_.data()) + padding;
-        check_cuda(cudaEventCreateWithFlags(&event_, cudaEventDisableTiming),
-                   "create weight staging completion event");
+        try {
+            event_.emplace(*execution);
+        } catch (const std::exception& error) {
+            throw ArtifactError(std::string("create weight staging completion event: ") +
+                                error.what());
+        }
     }
 
     ~Slot() {
-        if (pending_) { (void)cudaEventSynchronize(event_); }
-        if (event_) { (void)cudaEventDestroy(event_); }
+        if (pending_ && event_) {
+            try {
+                event_->synchronize();
+            } catch (...) {}
+        }
     }
 
     void wait() {
-        if (pending_) {
-            check_cuda(cudaEventSynchronize(event_), "wait for weight staging transfer");
+        if (pending_ && event_) {
+            try {
+                event_->synchronize();
+            } catch (const std::exception& error) {
+                throw ArtifactError(std::string("wait for weight staging transfer: ") +
+                                    error.what());
+            }
             pending_ = false;
         }
     }
 
-    void record(cudaStream_t stream) {
-        check_cuda(cudaEventRecord(event_, stream), "record weight staging completion");
+    void record(GpuStreamHandle stream) {
+        try {
+            event_->record(stream);
+        } catch (const std::exception& error) {
+            throw ArtifactError(std::string("record weight staging completion: ") + error.what());
+        }
         pending_ = true;
     }
 
@@ -107,22 +115,26 @@ public:
 private:
     HostBuffer host_;
     PinnedHostBuffer pinned_;
-    std::byte* data_   = nullptr;
-    cudaEvent_t event_ = nullptr;
-    bool pending_      = false;
+    std::byte* data_ = nullptr;
+    std::optional<CudaCompletionEvent> event_;
+    bool pending_ = false;
 };
 
 // Also covers failure between a queued copy and its event record. Destruct before slots.
 struct TransferCompletion {
-    cudaStream_t stream;
-    bool pending = true;
+    GpuStreamHandle stream = nullptr;
+    bool pending           = true;
 
     ~TransferCompletion() {
-        if (pending) { (void)cudaStreamSynchronize(stream); }
+        if (pending) { stream_synchronize_noexcept(stream); }
     }
 
     void finish() {
-        check_cuda(cudaStreamSynchronize(stream), "complete weight upload");
+        try {
+            stream_synchronize(stream);
+        } catch (const std::exception& error) {
+            throw ArtifactError(std::string("complete weight upload: ") + error.what());
+        }
         pending = false;
     }
 };
@@ -378,11 +390,16 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             parent = WeightParent{g, bytes.device, static_cast<const std::byte*>(bytes.data), {}};
             if (!on_device) { out.stats_.retained_host_bytes += g.bytes; }
             if (!tensor.whole_object) {
-                if (on_device)
-                    check_cuda(cudaMemsetAsync(bytes.data, 0, bytes.bytes, stream),
-                               "initialize encoded padding");
-                else
+                if (on_device) {
+                    try {
+                        fill_bytes_async(bytes, 0, *execution);
+                    } catch (const std::exception& error) {
+                        throw ArtifactError(std::string("initialize encoded padding: ") +
+                                            error.what());
+                    }
+                } else {
                     std::memset(bytes.data, 0, bytes.bytes);
+                }
             }
         }
         if (layout.finish(alignment) != backing.bytes) {
@@ -460,7 +477,8 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                           out.stats_.peak_staging_bytes);
     }
     for (std::size_t i = 0; i < slot_count; ++i) {
-        slots.push_back(std::make_unique<Slot>(slot_bytes, slot_alignment, cuda));
+        slots.push_back(std::make_unique<Slot>(
+            slot_bytes, slot_alignment, cuda ? execution : std::optional<CudaExecutionView>{}));
     }
     if (pin_phase) { pin_phase->complete(); }
     TransferCompletion completion{stream, cuda};
@@ -544,16 +562,26 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                         copied += width * count;
                     }
                     if (range.device) {
-                        if (count == 1)
-                            check_cuda(cudaMemcpyAsync(range.device + offset, bytes, width,
-                                                       cudaMemcpyHostToDevice, stream),
-                                       "upload weight bytes");
-                        else
-                            check_cuda(cudaMemcpy2DAsync(range.device + offset,
-                                                         range.destination_stride, bytes,
-                                                         range.source_stride, width, count,
-                                                         cudaMemcpyHostToDevice, stream),
-                                       "upload weight rows");
+                        try {
+                            if (count == 1) {
+                                copy_bytes_async(
+                                    {range.device + offset, width, plan.device},
+                                    {bytes, width, Device::cpu(), true}, *execution);
+                            } else {
+                                const auto dst_span_bytes =
+                                    (count - 1) * range.destination_stride + width;
+                                const auto src_span_bytes =
+                                    (count - 1) * range.source_stride + width;
+                                copy_rows_async(
+                                    {range.device + offset, dst_span_bytes, plan.device},
+                                    range.destination_stride,
+                                    {bytes, src_span_bytes, Device::cpu(), true},
+                                    range.source_stride, width, count, *execution);
+                            }
+                        } catch (const std::exception& error) {
+                            throw ArtifactError(std::string("upload weight bytes: ") +
+                                                error.what());
+                        }
                         uploaded = true;
                         copied += width * count;
                         uploaded_bytes += width * count;
@@ -591,10 +619,15 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                         slot.wait();
                         const auto count = std::min(slot_bytes, bytes.size() - begin);
                         std::memcpy(slot.data(), bytes.data() + begin, count);
-                        check_cuda(cudaMemcpyAsync(
-                                       const_cast<std::byte*>(object.device->data) + offset + begin,
-                                       slot.data(), count, cudaMemcpyHostToDevice, stream),
-                                   "upload compressed CSF scales");
+                        try {
+                            copy_bytes_async(
+                                {const_cast<std::byte*>(object.device->data) + offset + begin,
+                                 count, plan.device},
+                                {slot.data(), count, Device::cpu(), true}, *execution);
+                        } catch (const std::exception& error) {
+                            throw ArtifactError(std::string("upload compressed CSF scales: ") +
+                                                error.what());
+                        }
                         slot.record(stream);
                         copied += count;
                         uploaded_bytes += count;

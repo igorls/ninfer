@@ -77,7 +77,7 @@ SlotPatchSite::SlotPatchSite(CudaExecutionView cuda, const Capture& capture) {
         definitions_[slot].capture(cuda.stream(), [&] { capture(slot, cuda); });
 }
 
-void SlotPatchSite::append(cudaStream_t stream) {
+void SlotPatchSite::append(GpuStreamHandle stream) {
     if (appended()) throw std::logic_error("slot patch site is already appended");
     child_ = definitions_.front().append_to(stream);
 }

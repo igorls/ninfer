@@ -37,6 +37,38 @@
         "NINFER_BUILD_ENGINE": "OFF",
         "NINFER_BUILD_APPS": "OFF"
       }
+    },
+    {
+      "name": "arc-b70-release",
+      "displayName": "Intel Arc Pro B70 (SYCL/Level Zero) release product binaries",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-b70",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "NINFER_TARGET": "arc_b70",
+        "NINFER_BUILD_ENGINE": "ON",
+        "NINFER_BUILD_APPS": "ON",
+        "BUILD_TESTING": "OFF",
+        "NINFER_BUILD_BENCHMARKS": "OFF"
+      }
+    },
+    {
+      "name": "arc-b70-dev",
+      "displayName": "Intel Arc Pro B70 (SYCL/Level Zero) products, tests and benchmarks",
+      "inherits": "arc-b70-release",
+      "cacheVariables": {
+        "BUILD_TESTING": "ON",
+        "NINFER_BUILD_BENCHMARKS": "ON"
+      }
+    },
+    {
+      "name": "arc-b70-ops",
+      "displayName": "Intel Arc Pro B70 (SYCL/Level Zero) Core, Artifact and Ops development",
+      "inherits": "arc-b70-dev",
+      "cacheVariables": {
+        "NINFER_BUILD_ENGINE": "OFF",
+        "NINFER_BUILD_APPS": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -51,6 +83,18 @@
     {
       "name": "ops",
       "configurePreset": "ops"
+    },
+    {
+      "name": "arc-b70-release",
+      "configurePreset": "arc-b70-release"
+    },
+    {
+      "name": "arc-b70-dev",
+      "configurePreset": "arc-b70-dev"
+    },
+    {
+      "name": "arc-b70-ops",
+      "configurePreset": "arc-b70-ops"
     }
   ],
   "testPresets": [
@@ -64,6 +108,20 @@
     {
       "name": "ops",
       "configurePreset": "ops",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "arc-b70-dev",
+      "configurePreset": "arc-b70-dev",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "arc-b70-ops",
+      "configurePreset": "arc-b70-ops",
       "output": {
         "outputOnFailure": true
       }

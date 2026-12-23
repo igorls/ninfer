@@ -130,7 +130,7 @@ int run(int d, int b, int mode, int accepted, F::Pattern pattern, bool graph, in
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     cuda_synchronize();
-    if (graph) {
+    if (graph && decode_graphs_supported()) {
         definition.capture(e.stream(), launch);
         executable.instantiate(definition);
     }
@@ -172,7 +172,7 @@ int run(int d, int b, int mode, int accepted, F::Pattern pattern, bool graph, in
         ob.fill(0xff);
         cb.fill(0xff);
         cuda_synchronize();
-        if (graph)
+        if (executable.ready())
             executable.launch(e.stream());
         else
             launch();

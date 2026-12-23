@@ -1,4 +1,6 @@
+#if NINFER_ENABLE_QWEN3_5 || NINFER_ENABLE_QWEN4_EXP
 #include "models/common/qwen/frontend/tool_call_parser.h"
+#endif
 #include "serve/anthropic_messages.h"
 #include "serve/generation_service.h"
 #include "serve/openai_chat.h"
@@ -14,12 +16,15 @@ namespace {
 using Json = nlohmann::ordered_json;
 using namespace ninfer;
 using namespace ninfer::serve;
+#if NINFER_ENABLE_QWEN3_5 || NINFER_ENABLE_QWEN4_EXP
 namespace fi = ninfer::models::qwen::frontend;
+#endif
 
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+#if NINFER_ENABLE_QWEN3_5 || NINFER_ENABLE_QWEN4_EXP
 std::shared_ptr<const fi::ToolCallOutputContract> contract(bool strict, bool constrained) {
     Json definition{{"type", "function"},
                     {"function",
@@ -234,6 +239,7 @@ void interruption_and_continuation() {
                 Json::parse(observed.calls[0].arguments_json)["content"] == "hello",
             "continuation duplicated or lost seeded arguments");
 }
+#endif
 
 Json event_json(const std::string& wire) {
     const auto pos = wire.find("data: ");
@@ -241,6 +247,7 @@ Json event_json(const std::string& wire) {
     return Json::parse(wire.substr(pos + 6));
 }
 
+#if NINFER_ENABLE_QWEN3_5 || NINFER_ENABLE_QWEN4_EXP
 template <class Stream>
 std::vector<std::string> deliver(Stream& stream, const OutputEvent& event) {
     return std::visit(
@@ -370,6 +377,7 @@ void protocols() {
                 response["output"][2]["arguments"] == "{\"content\":\"partial",
             "failed Responses snapshot lost previously published output");
 }
+#endif
 
 void protocol_terminal_states() {
     for (const auto reason :
@@ -437,12 +445,14 @@ void protocol_terminal_states() {
 
 int main() {
     try {
+#if NINFER_ENABLE_QWEN3_5 || NINFER_ENABLE_QWEN4_EXP
         long_arguments();
         json_parameters_and_errors();
         buffered_normalization();
         strict_constant_whitespace();
         interruption_and_continuation();
         protocols();
+#endif
         protocol_terminal_states();
         std::cout << "ok\n";
         return 0;

@@ -156,7 +156,8 @@ int run_case(CudaExecutionView execution, Gate kind, const char* description, co
                               std::to_string(c.shape.d) + "," + std::to_string(c.shape.heads) +
                               "," + std::to_string(c.shape.tokens) + "," +
                               std::to_string(c.shape.batch) + "]";
-    int failures = 0;
+    const bool use_graph = c.graph && decode_graphs_supported();
+    int failures         = 0;
     for (int phase = 0; phase < (c.graph ? 2 : 1); ++phase) {
         if (phase) {
             for (std::size_t i = 0; i < input.size(); ++i)
@@ -167,8 +168,7 @@ int run_case(CudaExecutionView execution, Gate kind, const char* description, co
             const auto update = [&](DeviceInput& device, const std::vector<float>& values) {
                 for (std::size_t i = 0; i < values.size(); ++i)
                     device.expected[i + leading / 2] = f32_to_bf16(values[i]);
-                CUDA_CHECK(cudaMemcpy(device.storage.data(), device.expected.data(),
-                                      device.storage.size(), cudaMemcpyHostToDevice));
+                device.storage.copy_from_host(device.expected.data(), device.storage.size());
             };
             update(device_input, input);
             update(device_weight, weight);
@@ -176,7 +176,7 @@ int run_case(CudaExecutionView execution, Gate kind, const char* description, co
         }
         output.fill(0xff);
         cuda_synchronize();
-        if (c.graph) {
+        if (use_graph) {
             if (phase == 0) {
                 definition.capture(execution.stream(), launch);
                 graph.instantiate(definition);
@@ -255,7 +255,7 @@ int run_validation(CudaExecutionView execution, Gate kind) {
                       std::numeric_limits<float>::quiet_NaN()})
         failures +=
             rejects<std::invalid_argument>(name + " invalid eps", [&] { call(tensors, eps); });
-    for (const auto device : {Device::cpu(), Device::cuda(execution.device().index() + 1)}) {
+    for (const auto device : {Device::cpu(), Device::gpu(execution.device().index() + 1)}) {
         t           = tensors;
         t[0].device = device;
         failures += rejects<std::invalid_argument>(name + " operand device", [&] { call(t); });

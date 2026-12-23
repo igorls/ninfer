@@ -127,7 +127,8 @@ int run(int n, float cap, bool alias, bool natural, bool graph, bool exhaustive 
     auto launch = [&] { ops::logit_softcap(src, cap, out, execution); };
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
-    int failures = 0;
+    const bool use_graph = graph && decode_graphs_supported();
+    int failures         = 0;
     for (int phase = 0; phase < (graph ? 2 : 1); ++phase) {
         if (phase) {
             for (auto& word : input) word ^= Word(Word(1) << (sizeof(Word) * 8 - 1));
@@ -135,7 +136,7 @@ int run(int n, float cap, bool alias, bool natural, bool graph, bool exhaustive 
         x.fill(0x5a);
         y.fill(0x5a);
         x.copy_from_host(input.data(), bytes, leading);
-        if (graph) {
+        if (use_graph) {
             if (phase == 0) {
                 definition.capture(context.stream(), launch);
                 executable.instantiate(definition);
@@ -194,6 +195,7 @@ int contract() {
 
     Tensor empty      = Tensor::metadata(DType::FP32, {17, 1, 2});
     empty.ne[1]       = 0;
+#if NINFER_BACKEND_CUDA
     cudaGraph_t graph = nullptr;
     CUDA_CHECK(cudaStreamBeginCapture(context.stream(), cudaStreamCaptureModeThreadLocal));
     ops::logit_softcap(empty, 30.f, empty, execution);
@@ -202,6 +204,11 @@ int contract() {
     CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &nodes));
     CUDA_CHECK(cudaGraphDestroy(graph));
     return failures + (nodes != 0);
+#else
+    ops::logit_softcap(empty, 30.f, empty, execution);
+    cuda_synchronize(context.stream());
+    return failures;
+#endif
 }
 } // namespace
 

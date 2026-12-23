@@ -24,8 +24,20 @@ if(WIN32)
     target_sources(${app} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/windows/app.rc")
   endforeach()
   set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM")
+    # CMake's InstallRequiredSystemLibraries probes removed classic ICC DLLs
+    # (cilkrts20.dll, libchkp.dll, etc.) whenever the compiler ID matches Intel*.
+    set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_NO_WARNINGS TRUE)
+  endif()
   include(InstallRequiredSystemLibraries)
   get_filename_component(ninfer_linker_dir "${CMAKE_LINKER}" DIRECTORY)
+  find_program(NINFER_DUMPBIN_EXECUTABLE
+    NAMES dumpbin
+    HINTS "${ninfer_linker_dir}" ENV VCToolsInstallDir
+    PATH_SUFFIXES bin/Hostx64/x64)
+  if(NOT NINFER_DUMPBIN_EXECUTABLE)
+    set(NINFER_DUMPBIN_EXECUTABLE "${ninfer_linker_dir}/dumpbin.exe")
+  endif()
   file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/windows-package-$<CONFIG>.cmake" CONTENT
 "set(NINFER_EXECUTABLES [==[$<TARGET_FILE:ninfer-supervisor>;$<TARGET_FILE:ninfer-serve>;$<TARGET_FILE:ninfer>]==])
 set(NINFER_RUNTIME_DIRS [==[${NINFER_RUNTIME_DLL_DIRS}]==])
@@ -34,7 +46,7 @@ set(NINFER_JPEG_NOTICES [==[${JPEG_LICENSE_FILE};${JPEG_IJG_NOTICE_FILE}]==])
 set(NINFER_MSVC_RUNTIME [==[${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}]==])
 set(CMAKE_GET_RUNTIME_DEPENDENCIES_PLATFORM windows+pe)
 set(CMAKE_GET_RUNTIME_DEPENDENCIES_TOOL dumpbin)
-set(CMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND [==[${ninfer_linker_dir}/dumpbin.exe]==])
+set(CMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND [==[${NINFER_DUMPBIN_EXECUTABLE}]==])
 include([==[${PROJECT_SOURCE_DIR}/scripts/windows/package.cmake]==])
 ")
 endif()

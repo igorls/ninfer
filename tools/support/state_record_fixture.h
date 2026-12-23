@@ -3,12 +3,16 @@
 #include "core/buffer.h"
 #include "core/device.h"
 #include "core/state_image.h"
+#include "core/transfer.h"
 
-#include <cuda_runtime_api.h>
+#if NINFER_BACKEND_CUDA
+#    include <cuda_runtime_api.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <vector>
 
@@ -108,6 +112,7 @@ private:
     }
 
     void copy(bool upload) const {
+#if NINFER_BACKEND_CUDA
         for (std::size_t index = 0; index < dense_.size(); ++index) {
             const auto& dense = dense_[index];
             for (int record = 0; record < dense.ne[axis_]; ++record) {
@@ -119,6 +124,25 @@ private:
             }
         }
         CUDA_CHECK(cudaStreamSynchronize(nullptr));
+#else
+        DeviceContext ctx(backing_.device().is_gpu() ? backing_.device().index() : 0);
+        const auto exec = ctx.execution_view();
+        for (std::size_t index = 0; index < dense_.size(); ++index) {
+            const auto& dense = dense_[index];
+            for (int record = 0; record < dense.ne[axis_]; ++record) {
+                const auto selected = field_tensor(index, record);
+                auto* value = static_cast<std::byte*>(dense.data) + record * dense.nb[axis_];
+                const MemorySpan sel_span{selected.data, selected.bytes(), selected.device};
+                const MemorySpan val_span{value, selected.bytes(), dense.device};
+                if (sel_span.device == Device::cpu() && val_span.device == Device::cpu()) {
+                    std::memcpy(upload ? selected.data : value, upload ? value : selected.data,
+                                selected.bytes());
+                } else {
+                    copy_bytes(upload ? sel_span : val_span, upload ? val_span : sel_span, exec);
+                }
+            }
+        }
+#endif
     }
 
     std::vector<Tensor> dense_;

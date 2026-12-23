@@ -348,6 +348,7 @@ int test_mixed_batch_dense_and_ragged() {
 //   if norm_input: x /= sqrt(dot(x, x) + 1e-6)
 //   z[k] = act(dot(A[k, :], x) + (bias ? bias[k] : 0))
 //   out = fp64(output_col) + scale * sum_k z[k] * B_col[k, :]
+#if NINFER_ENABLE_QWEN4_EXP
 std::vector<double> lora_column_fp64(const float* in_col, const float* out_col, int hidden,
                                      int rank, const float* a_rows, const float* b_cols,
                                      const float* bias, ops::LoraActivation act, bool norm_input,
@@ -1358,6 +1359,8 @@ int test_lora_moe_down_combine(int H, int I, int E, int K) {
     return failures;
 }
 
+#endif // NINFER_ENABLE_QWEN4_EXP
+
 int test_h6656_subspace_paths() {
     int failures    = 0;
     auto& env       = cuda_environment();
@@ -1641,6 +1644,47 @@ int test_h6656_fused_post_residual_subspace() {
     GuardedDeviceBuffer dev_bd(bd.size() * sizeof(ops::RowOverlayBinding));
     dev_bd.copy_from_host(bd.data(), dev_bd.bytes());
 
+    // Independent FP64 oracle for post_rmsnorm(subspace_project(branch)) + residual -> next_rmsnorm,
+    // preserving all three public BF16 semantic boundaries.
+    const auto fused_post_oracle = [&](const float* res_col, const float* br_col, int row,
+                                       ops::SubspaceTarget tgt, bool post_off, bool next_off,
+                                       std::vector<double>& exp_res,
+                                       std::vector<double>& exp_norm) {
+        const auto& b = bd[row];
+        std::vector<double> proj(H);
+        if (b.subspace_slot >= 0 && b.subspace_scale != 0.0F) {
+            const auto& ld = slots[b.subspace_slot].layers[Layer];
+            const float* w = (tgt == ops::SubspaceTarget::AttnOut) ? ld.w_attn : ld.w_shared_mlp;
+            const float* d_dev = (tgt == ops::SubspaceTarget::AttnOut)
+                                     ? ld.attn_row_norm_scale
+                                     : ld.shared_mlp_row_norm_scale;
+            const float* d = d_dev ? d_scale.data() : nullptr;
+            const auto p   = project_column_fp64(br_col, H, ld.rank, q_r3.data(), w, d,
+                                                 b.subspace_scale);
+            for (int i = 0; i < H; ++i) proj[i] = bf16_to_f32(f32_to_bf16(static_cast<float>(p[i])));
+        } else {
+            for (int i = 0; i < H; ++i) proj[i] = static_cast<double>(br_col[i]);
+        }
+        double s1 = 0.0;
+        for (int i = 0; i < H; ++i) s1 += proj[i] * proj[i];
+        const double inv1 = 1.0 / std::sqrt(s1 / double(H) + 1e-5);
+        std::vector<double> rnew(H);
+        double s2 = 0.0;
+        for (int i = 0; i < H; ++i) {
+            const double g1 = post_off ? (double(pw[i]) + 1.0) : double(pw[i]);
+            const double n1 = bf16_to_f32(f32_to_bf16(static_cast<float>(proj[i] * inv1 * g1)));
+            const double rn = bf16_to_f32(f32_to_bf16(static_cast<float>(double(res_col[i]) + n1)));
+            rnew[i]         = rn;
+            exp_res[i]      = rn;
+            s2 += rn * rn;
+        }
+        const double inv2 = 1.0 / std::sqrt(s2 / double(H) + 1e-5);
+        for (int i = 0; i < H; ++i) {
+            const double g2 = next_off ? (double(nw[i]) + 1.0) : double(nw[i]);
+            exp_norm[i]     = bf16_to_f32(f32_to_bf16(static_cast<float>(rnew[i] * inv2 * g2)));
+        }
+    };
+
     const auto* d_sl = static_cast<const ops::SubspaceOverlayDeviceSlot*>(dev_slots.data());
     const auto* d_bd = static_cast<const ops::RowOverlayBinding*>(dev_bd.data());
     std::vector<std::uint16_t> col0_res, col0_norm;
@@ -1648,11 +1692,12 @@ int test_h6656_fused_post_residual_subspace() {
         const std::size_t elems = std::size_t(H) * t;
         dev_res.copy_from_host(res_bits.data(), elems * 2);
         dev_br.copy_from_host(br_bits.data(), elems * 2);
-        dev_res_ref.copy_from_host(res_bits.data(), elems * 2);
-        dev_br_ref.copy_from_host(br_bits.data(), elems * 2);
         Tensor tr(dev_res.span(), DType::BF16, {H, t});
         Tensor tb(dev_br.span(), DType::BF16, {H, t});
         Tensor tn(dev_norm.span(), DType::BF16, {H, t});
+#if NINFER_BACKEND_CUDA
+        dev_res_ref.copy_from_host(res_bits.data(), elems * 2);
+        dev_br_ref.copy_from_host(br_bits.data(), elems * 2);
         Tensor trr(dev_res_ref.span(), DType::BF16, {H, t});
         Tensor tbr(dev_br_ref.span(), DType::BF16, {H, t});
         Tensor tnr(dev_norm_ref.span(), DType::BF16, {H, t});
@@ -1660,6 +1705,7 @@ int test_h6656_fused_post_residual_subspace() {
                               nullptr, exec);
         ops::post_rmsnorm_residual_add_rmsnorm(trr, tbr, t_pw, 1e-5F, true, t_nw, 1e-5F, true, trr,
                                                tnr, exec);
+#endif
         ops::post_rmsnorm_residual_add_rmsnorm_subspace(
             tr, tb, t_pw, 1e-5F, true, t_nw, 1e-5F, true, tr, tn, ops::SubspaceTarget::AttnOut,
             Layer, d_sl, d_bd, t, nullptr, exec);
@@ -1667,16 +1713,29 @@ int test_h6656_fused_post_residual_subspace() {
         const auto br_after = from_device<std::uint16_t>(dev_br.data(), elems);
         std::vector<std::uint16_t> br_exp(br_bits.begin(), br_bits.begin() + elems);
         failures += verify_exact("fused_post branch immutable", br_after, br_exp);
-        const auto rf = from_device<std::uint16_t>(dev_res.data(), elems);
-        const auto nf = from_device<std::uint16_t>(dev_norm.data(), elems);
-        const auto rrf = from_device_bf16(dev_res_ref.data(), elems);
-        const auto nrf = from_device_bf16(dev_norm_ref.data(), elems);
+        const auto rf   = from_device<std::uint16_t>(dev_res.data(), elems);
+        const auto nf   = from_device<std::uint16_t>(dev_norm.data(), elems);
         const auto rf_f = from_device_bf16(dev_res.data(), elems);
         const auto nf_f = from_device_bf16(dev_norm.data(), elems);
-        std::vector<double> rref_d(rrf.begin(), rrf.end()), nref_d(nrf.begin(), nrf.end());
         std::vector<double> rfg_d(rf_f.begin(), rf_f.end()), nfg_d(nf_f.begin(), nf_f.end());
+#if NINFER_BACKEND_CUDA
+        const auto rrf = from_device_bf16(dev_res_ref.data(), elems);
+        const auto nrf = from_device_bf16(dev_norm_ref.data(), elems);
+        std::vector<double> rref_d(rrf.begin(), rrf.end()), nref_d(nrf.begin(), nrf.end());
         failures += verify_pointwise("fused_post res equiv", rfg_d, rref_d, bf16_subspace_criterion());
         failures += verify_pointwise("fused_post norm equiv", nfg_d, nref_d, bf16_subspace_criterion());
+#else
+        std::vector<double> rref_d(elems), nref_d(elems), col_r(H), col_n(H);
+        for (int col = 0; col < t; ++col) {
+            const std::size_t off = std::size_t(col) * H;
+            fused_post_oracle(res_h.data() + off, br_h.data() + off, col / t,
+                              ops::SubspaceTarget::AttnOut, true, true, col_r, col_n);
+            std::copy(col_r.begin(), col_r.end(), rref_d.begin() + off);
+            std::copy(col_n.begin(), col_n.end(), nref_d.begin() + off);
+        }
+        failures += verify_pointwise("fused_post res fp64 oracle", rfg_d, rref_d, bf16_subspace_criterion());
+        failures += verify_pointwise("fused_post norm fp64 oracle", nfg_d, nref_d, bf16_subspace_criterion());
+#endif
         std::vector<std::uint16_t> c0r(rf.begin(), rf.begin() + H);
         std::vector<std::uint16_t> c0n(nf.begin(), nf.begin() + H);
         if (col0_res.empty()) {
@@ -1698,10 +1757,11 @@ int test_h6656_fused_post_residual_subspace() {
         const std::size_t elems = std::size_t(H) * M;
         dev_res.copy_from_host(res_bits.data(), elems * 2);
         dev_br.copy_from_host(br_bits.data(), elems * 2);
-        dev_res_ref.copy_from_host(res_bits.data(), elems * 2);
-        dev_br_ref.copy_from_host(br_bits.data(), elems * 2);
         Tensor tr(dev_res.span(), DType::BF16, {H, M}), tb(dev_br.span(), DType::BF16, {H, M}),
             tn(dev_norm.span(), DType::BF16, {H, M});
+#if NINFER_BACKEND_CUDA
+        dev_res_ref.copy_from_host(res_bits.data(), elems * 2);
+        dev_br_ref.copy_from_host(br_bits.data(), elems * 2);
         Tensor trr(dev_res_ref.span(), DType::BF16, {H, M}),
             tbr(dev_br_ref.span(), DType::BF16, {H, M}),
             tnr(dev_norm_ref.span(), DType::BF16, {H, M});
@@ -1709,12 +1769,14 @@ int test_h6656_fused_post_residual_subspace() {
                               d_tr, exec);
         ops::post_rmsnorm_residual_add_rmsnorm(trr, tbr, t_pw, 1e-5F, true, t_nw, 1e-5F, false, trr,
                                                tnr, exec);
+#endif
         ops::post_rmsnorm_residual_add_rmsnorm_subspace(
             tr, tb, t_pw, 1e-5F, true, t_nw, 1e-5F, false, tr, tn, ops::SubspaceTarget::SharedMlp,
             Layer, d_sl, d_bd, 0, d_tr, exec);
         cuda_synchronize();
         const auto rf = from_device_bf16(dev_res.data(), elems);
         const auto nf = from_device_bf16(dev_norm.data(), elems);
+#if NINFER_BACKEND_CUDA
         const auto rrf = from_device_bf16(dev_res_ref.data(), elems);
         const auto nrf = from_device_bf16(dev_norm_ref.data(), elems);
         failures += verify_pointwise("fused_post ragged res",
@@ -1725,6 +1787,22 @@ int test_h6656_fused_post_residual_subspace() {
                                      std::vector<double>(nf.begin(), nf.end()),
                                      std::vector<double>(nrf.begin(), nrf.end()),
                                      bf16_subspace_criterion());
+#else
+        std::vector<double> rref_d(elems), nref_d(elems), col_r(H), col_n(H);
+        for (int col = 0; col < M; ++col) {
+            const std::size_t off = std::size_t(col) * H;
+            fused_post_oracle(res_h.data() + off, br_h.data() + off, tok2row[col],
+                              ops::SubspaceTarget::SharedMlp, true, false, col_r, col_n);
+            std::copy(col_r.begin(), col_r.end(), rref_d.begin() + off);
+            std::copy(col_n.begin(), col_n.end(), nref_d.begin() + off);
+        }
+        failures += verify_pointwise("fused_post ragged res fp64 oracle",
+                                     std::vector<double>(rf.begin(), rf.end()), rref_d,
+                                     bf16_subspace_criterion());
+        failures += verify_pointwise("fused_post ragged norm fp64 oracle",
+                                     std::vector<double>(nf.begin(), nf.end()), nref_d,
+                                     bf16_subspace_criterion());
+#endif
     }
     failures += dev_q3.verify_guards("fp_q3") + dev_d.verify_guards("fp_d") +
                 dev_slots.verify_guards("fp_slots") + dev_pw.verify_guards("fp_pw") +
@@ -1740,6 +1818,7 @@ int main() {
     int failures = test_mixed_batch_dense_and_ragged();
     failures += test_h6656_subspace_paths();
     failures += test_h6656_fused_post_residual_subspace();
+#if NINFER_ENABLE_QWEN4_EXP
     failures += test_lora_residual_add_for_hidden(2048); // fast register-cached path
     failures += test_lora_residual_add_for_hidden(256);  // general H % 8 == 0 path
     failures += test_lora_attn_out_projection(4096, 2048); // QSA AttnOut fast path + MPOA
@@ -1748,6 +1827,7 @@ int main() {
     failures += test_lora_gdn_attn_out(32, 4, 64);         // GDN general path
     failures += test_lora_moe_down_combine(2048, 512, 256, 8); // Qwen4 MoE fast path (all formats)
     failures += test_lora_moe_down_combine(128, 64, 16, 4);    // MoE general path
+#endif
     if (failures != 0) {
         std::cerr << "ninfer_subspace_overlay_test FAILED (" << failures << " failures)\n";
         return 1;

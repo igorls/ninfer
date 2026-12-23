@@ -63,18 +63,26 @@ void forward_text(const Parameters& p, MemoryArena& arena, const StateViews& sta
     };
     const bool fuse_norms = capture.layers.empty() && !c.layers.empty();
     auto out              = hidden.view({dimension(c.hidden), columns});
-    if (fuse_norms)
-        ops::rmsnorm(b.residual, p.text.layers[0].input_norm, c.norm_epsilon, true, b.norm, cuda);
+    bool qkvg_ready       = false;
+    if (fuse_norms) {
+        const auto& l0 = p.text.layers[0];
+        ops::rmsnorm_linear(b.residual, l0.input_norm, c.norm_epsilon, true, b.norm, l0.qkvg.weight,
+                            b.qkvg, l0.qkvg.policy, arena, cuda);
+        qkvg_ready = true;
+    }
     std::size_t tap = 0;
     for (std::size_t i = 0; i < c.layers.size(); ++i) {
         nvtx::ScopedRange range(nvtx::Name::TextLayer, nvtx::Category::Runtime, i);
         const auto& w            = p.text.layers[i];
         const auto [local, slot] = c.layers[i];
-        if (!fuse_norms) {
-            ops::rmsnorm(b.residual, w.input_norm, c.norm_epsilon, true, b.norm, cuda);
-            record(HiddenStateTapPoint::AttnInput, extent(i), b.norm);
+        if (!qkvg_ready) {
+            if (!fuse_norms) {
+                ops::rmsnorm(b.residual, w.input_norm, c.norm_epsilon, true, b.norm, cuda);
+                record(HiddenStateTapPoint::AttnInput, extent(i), b.norm);
+            }
+            project(b.norm, w.qkvg, b.qkvg);
         }
-        project(b.norm, w.qkvg, b.qkvg);
+        qkvg_ready = false;
         const ops::GroupedAttentionNorm norm{c.norm_epsilon, c.query_scale, local ? c.theta : 0.f};
         if (local) {
             const auto pending = deferred ? deferred->layers.at(slot) : VerifyLayerRecords{};
@@ -86,6 +94,11 @@ void forward_text(const Parameters& p, MemoryArena& arena, const StateViews& sta
                                          b.attended, arena, cuda);
         }
         project(b.attended, w.output, b.projected);
+        const bool nvfp4_mlp =
+            columns > 128 && w.gate_up.weight.qtype == QType::NVFP4_MUL &&
+            w.down.weight.qtype == QType::NVFP4_MUL && w.gate_up.weight.n == 39936 &&
+            w.gate_up.weight.k == 6656 && w.down.weight.n == 6656 && w.down.weight.k == 19968 &&
+            ops::allows_a4(w.gate_up.policy) && ops::allows_a4(w.down.policy);
         if (fuse_norms) {
             if (use_subspace && i < ops::kMaxSubspaceLayers && subspace->plan.has_attn[i]) {
                 ops::post_rmsnorm_residual_add_rmsnorm_subspace(
@@ -93,11 +106,28 @@ void forward_text(const Parameters& p, MemoryArena& arena, const StateViews& sta
                     c.norm_epsilon, true, b.residual, b.norm, ops::SubspaceTarget::AttnOut,
                     static_cast<std::uint32_t>(i), subspace->slots, row_overlays, call.tokens,
                     token_to_row, cuda);
-            } else {
+                if (nvfp4_mlp) {
+                    ops::gate_up_swiglu_down_linear(b.norm, w.gate_up.weight, w.down.weight,
+                                                    b.projected, arena, cuda);
+                } else {
+                    project(b.norm, w.gate_up, b.gate_up);
+                    ops::packed_swiglu_linear(b.gate_up, b.activated, w.down.weight, b.projected,
+                                              w.down.policy, arena, cuda);
+                }
+            } else if (nvfp4_mlp) {
                 ops::post_rmsnorm_residual_add_rmsnorm(b.residual, b.projected, w.post_attn_norm,
                                                        c.post_epsilon, true, w.pre_ffn_norm,
                                                        c.norm_epsilon, true, b.residual, b.norm,
                                                        cuda);
+                ops::gate_up_swiglu_down_linear(b.norm, w.gate_up.weight, w.down.weight,
+                                                b.projected, arena, cuda);
+            } else {
+                ops::post_rmsnorm_residual_add_rmsnorm_linear(
+                    b.residual, b.projected, w.post_attn_norm, c.post_epsilon, true, w.pre_ffn_norm,
+                    c.norm_epsilon, true, b.residual, b.norm, w.gate_up.weight, b.gate_up,
+                    w.gate_up.policy, arena, cuda);
+                ops::packed_swiglu_linear(b.gate_up, b.activated, w.down.weight, b.projected,
+                                          w.down.policy, arena, cuda);
             }
         } else {
             if (use_subspace && i < ops::kMaxSubspaceLayers && subspace->plan.has_attn[i]) {
@@ -109,17 +139,14 @@ void forward_text(const Parameters& p, MemoryArena& arena, const StateViews& sta
             post_norm(w.post_attn_norm);
             ops::rmsnorm(b.residual, w.pre_ffn_norm, c.norm_epsilon, true, b.norm, cuda);
             record(HiddenStateTapPoint::MlpInput, extent(i), b.norm);
-        }
-        if (columns > 128 && w.gate_up.weight.qtype == QType::NVFP4_MUL &&
-            w.down.weight.qtype == QType::NVFP4_MUL && w.gate_up.weight.n == 39936 &&
-            w.gate_up.weight.k == 6656 && w.down.weight.n == 6656 && w.down.weight.k == 19968 &&
-            ops::allows_a4(w.gate_up.policy) && ops::allows_a4(w.down.policy)) {
-            ops::gate_up_swiglu_down_linear(b.norm, w.gate_up.weight, w.down.weight, b.projected,
-                                            arena, cuda);
-        } else {
-            project(b.norm, w.gate_up, b.gate_up);
-            ops::packed_swiglu_linear(b.gate_up, b.activated, w.down.weight, b.projected,
-                                      w.down.policy, arena, cuda);
+            if (nvfp4_mlp) {
+                ops::gate_up_swiglu_down_linear(b.norm, w.gate_up.weight, w.down.weight,
+                                                b.projected, arena, cuda);
+            } else {
+                project(b.norm, w.gate_up, b.gate_up);
+                ops::packed_swiglu_linear(b.gate_up, b.activated, w.down.weight, b.projected,
+                                          w.down.policy, arena, cuda);
+            }
         }
         if (fuse_norms) {
             const bool fused_sub =
@@ -132,10 +159,12 @@ void forward_text(const Parameters& p, MemoryArena& arena, const StateViews& sta
                         ops::SubspaceTarget::SharedMlp, static_cast<std::uint32_t>(i),
                         subspace->slots, row_overlays, call.tokens, token_to_row, cuda);
                 } else {
-                    ops::post_rmsnorm_residual_add_rmsnorm(
+                    const auto& next_w = p.text.layers[i + 1];
+                    ops::post_rmsnorm_residual_add_rmsnorm_linear(
                         b.residual, b.projected, w.post_ffn_norm, c.post_epsilon, true,
-                        p.text.layers[i + 1].input_norm, c.norm_epsilon, true, b.residual, b.norm,
-                        cuda);
+                        next_w.input_norm, c.norm_epsilon, true, b.residual, b.norm,
+                        next_w.qkvg.weight, b.qkvg, next_w.qkvg.policy, arena, cuda);
+                    qkvg_ready = true;
                 }
             } else {
                 if (fused_sub) {

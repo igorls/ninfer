@@ -113,8 +113,10 @@ void propose_dflash2(const Parameters& p, DFlash2Execution e, const BatchView& c
         finish(b.attended.view({4096, n}), l.output, l.attention_base);
         prepare(l.post_attention_norm, l.mlp_base, l.mlp_kernel);
         project(prepared, l.gate_up, b.packed, e.arena, cuda);
-        ops::packed_swiglu(b.packed, b.activated, cuda);
-        finish(b.activated, l.down, l.mlp_base);
+        auto projected = b.projected.view({6656, n});
+        ops::packed_swiglu_linear(b.packed, b.activated, l.down.weight, projected, l.down.policy,
+                                  e.arena, cuda);
+        ops::dynamic_grouped_conv_finish_add(b.projected, l.mlp_base, b.delta, b.residual, cuda);
     }
     auto s = workspace::draft_selector(e.arena, masks);
     ops::rmsnorm_pack_tail(b.residual, d.final_norm, c.rms_norm_eps, s.hidden, cuda);

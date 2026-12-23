@@ -43,7 +43,7 @@ Resources::Resources(ExecutionPlan input, DeviceContext& device)
 
     const auto clear = [&](const TensorRegion& r, int value) {
         const auto region = r.region.bind(fixed_.span());
-        CUDA_CHECK(cudaMemsetAsync(region.data, value, region.bytes, device.stream()));
+        fill_bytes_async(region, static_cast<std::uint8_t>(value), device.execution_view());
     };
     clear(plan.main.tables.page_offsets, 255);
     if (plan.frame.token_counts) clear(*plan.frame.token_counts, 0);

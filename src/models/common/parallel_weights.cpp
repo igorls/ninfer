@@ -171,6 +171,7 @@ std::vector<BoundWeight> bind_selected_weights(std::span<const BoundWeight> desc
     return out;
 }
 
+#if NINFER_ENABLE_QWEN3_5 || NINFER_ENABLE_QWEN4_EXP || NINFER_ENABLE_INKLING2
 std::vector<moe::ResidentExpertBank>
 bind_selected_experts(const SelectedWeights& selection,
                       std::span<const artifact::StorageId> requests,
@@ -198,5 +199,6 @@ bind_selected_experts(const SelectedWeights& selection,
     }
     return out;
 }
+#endif
 
 } // namespace ninfer::models

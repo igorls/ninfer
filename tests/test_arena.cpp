@@ -3,14 +3,18 @@
 #include "core/device.h"
 #include "core/transfer.h"
 
-#include <cuda_runtime.h>
+#if NINFER_BACKEND_CUDA
+#    include <cuda_runtime.h>
+#endif
 
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <new>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -20,9 +24,11 @@ int fail(const char* message) {
     return 1;
 }
 
+#if NINFER_BACKEND_CUDA
 bool cuda_unavailable(cudaError_t err) {
     return err == cudaErrorNoDevice || err == cudaErrorInsufficientDriver;
 }
+#endif
 
 template <typename Exception, typename Fn>
 int expect_throws(Fn&& fn, const char* label) {
@@ -48,6 +54,7 @@ int expect_ptr(void* actual, void* expected, const char* label) {
 } // namespace
 
 int main() {
+#if NINFER_BACKEND_CUDA
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
     if (cuda_unavailable(count_err)) {
@@ -65,6 +72,22 @@ int main() {
 
     int failures = 0;
     ninfer::DeviceContext device;
+#elif NINFER_BACKEND_SYCL
+    int failures = 0;
+    std::unique_ptr<ninfer::DeviceContext> device_owner;
+    try {
+        device_owner = std::make_unique<ninfer::DeviceContext>(0);
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).find("no SYCL GPU devices available") !=
+            std::string_view::npos) {
+            std::cout << "SKIP: no usable SYCL GPU device\n";
+            return 77;
+        }
+        std::cerr << "DeviceContext(0) failed: " << error.what() << '\n';
+        return 1;
+    }
+    ninfer::DeviceContext& device = *device_owner;
+#endif
 
     ninfer::DeviceBuffer empty;
     failures += expect_ptr(empty.data(), nullptr, "empty device buffer pointer");
@@ -173,6 +196,7 @@ int main() {
     failures += expect_size(moved.capacity(), 1024, "moved arena capacity");
     failures += expect_size(moved.peak_used(), 4, "moved arena peak");
 
+#if NINFER_BACKEND_CUDA
     void* external = nullptr;
     CUDA_CHECK(cudaMalloc(&external, 512));
     {
@@ -185,6 +209,18 @@ int main() {
     }
     CUDA_CHECK(cudaMemset(external, 0, 512));
     CUDA_CHECK(cudaFree(external));
+#else
+    ninfer::DeviceBuffer external(device.device(), 512);
+    {
+        ninfer::MemoryArena borrowed(external.span());
+        failures += expect_ptr(borrowed.storage().data, external.data(), "borrowed arena base");
+        failures += expect_size(borrowed.capacity(), 512, "borrowed arena capacity");
+        const ninfer::Tensor item = borrowed.alloc(ninfer::DType::U8, {17}, 64);
+        failures += expect_ptr(item.data, external.data(), "borrowed arena allocation");
+        failures += expect_size(borrowed.used(), 17, "borrowed arena used");
+    }
+    external.fill(0);
+#endif
 
     ninfer::PinnedHostBuffer pinned(128);
     if (pinned.data() == nullptr) {
@@ -215,11 +251,12 @@ int main() {
     failures += expect_throws<std::invalid_argument>(
         [&] {
             auto wrong   = transferred.span();
-            wrong.device = ninfer::Device::cuda(device.device().index() + 1);
+            wrong.device = ninfer::Device::gpu(device.device().index() + 1);
             ninfer::copy_bytes(result.span(), wrong, device.execution_view());
         },
         "transfer execution device mismatch");
 
+#if NINFER_BACKEND_CUDA
     ninfer::HostBuffer registered(4096, 4096);
     auto* source_bytes = static_cast<unsigned char*>(registered.data());
     for (std::size_t i = 0; i < registered.size(); ++i) {
@@ -230,6 +267,19 @@ int main() {
     auto moved_registration = std::move(registration);
     failures += expect_size(registration.view().host.bytes, 0, "moved registration is empty");
     registration = std::move(moved_registration);
+#else
+    // Ordinary host memory registration is disabled on arc_b70 (NINFER_EXPERT_OFFLOAD=0).
+    ninfer::HostBuffer ordinary_host(4096, 4096);
+    failures += expect_throws<std::logic_error>(
+        [&] { (void)ninfer::CudaHostRegistration(ordinary_host.span(), device.device()); },
+        "non-empty ordinary host registration on arc_b70");
+    ninfer::PinnedHostBuffer registered(4096);
+    auto* source_bytes = static_cast<unsigned char*>(registered.data());
+    for (std::size_t i = 0; i < registered.size(); ++i) {
+        source_bytes[i] = static_cast<unsigned char>((i * 13 + i / 31) % 251);
+    }
+    const auto view = registered.cuda_view(device.device());
+#endif
     ninfer::CudaHostCopyBatch batch(device.device(), 2);
     {
         ninfer::HostBuffer no_data;
@@ -271,7 +321,7 @@ int main() {
     failures += expect_throws<std::invalid_argument>(
         [&] {
             auto wrong        = view;
-            wrong.cuda_device = ninfer::Device::cuda(device.device().index() + 1);
+            wrong.cuda_device = ninfer::Device::gpu(device.device().index() + 1);
             batch.clear();
             batch.append(transferred.span(), wrong.subspan(0, 128));
         },

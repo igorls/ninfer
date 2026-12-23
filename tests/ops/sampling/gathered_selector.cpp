@@ -4,7 +4,7 @@
 #include "core/weight_view.h"
 #include "../../../tools/support/gathered_selector_fixture.h"
 
-#include <cuda_fp16.h>
+#include "ops/float_codec.h"
 #include <numeric>
 #include <bit>
 #include <array>
@@ -143,7 +143,7 @@ struct SelectorWeight {
     DeviceBuffer storage;
     Weight weight;
     std::int8_t codes[2 * kRowsPerEnd][256];
-    __half scales[2 * kRowsPerEnd][8];
+    std::uint16_t scales[2 * kRowsPerEnd][8];
     std::uint16_t bf16[2 * kRowsPerEnd][256];
 
     SelectorWeight(Device device, QType type, bool pred, bool offset_scales) {
@@ -162,7 +162,7 @@ struct SelectorWeight {
             const bool zero = id == (pred ? 0 : kWeightDomain - 1);
             if (q8) {
                 for (int g = 0; g < 8; ++g)
-                    scales[row][g] = __float2half_rn(
+                    scales[row][g] = float_codec::f32_to_f16_bits(
                         zero || (row + g) % 13 == 0
                             ? 0.F
                             : (179 + 29 * g + (row * 7 + int(pred) * 17) % 59) / 65536.F);
@@ -192,7 +192,7 @@ struct SelectorWeight {
             id >= kWeightDomain)
             throw std::logic_error("selector reference received a token outside its fixture");
         if (weight.qtype == QType::BF16) return F::value(bf16[row][r]);
-        return double(codes[row][r]) * double(__half2float(scales[row][r / 32]));
+        return double(codes[row][r]) * double(float_codec::f16_bits_to_f32(scales[row][r / 32]));
     }
 };
 
@@ -335,8 +335,10 @@ int run_weight_selector(QType type, ops::CandidateSelectorInput input, int steps
 
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
-    definition.capture(e.stream(), [&] { launch(true, validity); });
-    executable.instantiate(definition);
+    if (decode_graphs_supported()) {
+        definition.capture(e.stream(), [&] { launch(true, validity); });
+        executable.instantiate(definition);
+    }
     for (int replay = 0; replay < 2; ++replay) {
         auto masked_anchors = f.anchors;
         for (int b = 0; b < batch; ++b) {
@@ -350,7 +352,10 @@ int run_weight_selector(QType type, ops::CandidateSelectorInput input, int steps
         config_buffer.copy_from_host(f.sampling.data(), config_buffer.size());
         positions_buffer.copy_from_host(f.positions.data(), positions_buffer.size());
         poison_outputs();
-        executable.launch(e.stream());
+        if (executable.ready())
+            executable.launch(e.stream());
+        else
+            launch(true, validity);
         failures += verify(true, true);
         poison_outputs();
         launch(false, validity);
@@ -411,8 +416,10 @@ int masked_rows(ops::CandidateSelectorInput input, int steps, int batch) {
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     cuda_synchronize();
-    definition.capture(e.stream(), [&] { launch(true); });
-    executable.instantiate(definition);
+    if (decode_graphs_supported()) {
+        definition.capture(e.stream(), [&] { launch(true); });
+        executable.instantiate(definition);
+    }
     int failures = 0;
     for (int replay = 0; replay < 3; ++replay) {
         auto anchors = f.anchors, positions = f.positions, candidates = f.ids;
@@ -451,7 +458,10 @@ int masked_rows(ops::CandidateSelectorInput input, int steps, int batch) {
         q_buffer.fill(0xff);
         confidence_buffer.fill(0xff);
         cuda_synchronize();
-        executable.launch(e.stream());
+        if (executable.ready())
+            executable.launch(e.stream());
+        else
+            launch(true);
         cuda_synchronize(e.stream());
         const auto actual_drafts     = from_device<int>(drafts_buffer.data(), steps * batch);
         const auto q_bits            = from_device<std::uint32_t>(q_buffer.data(), f.ids.size());
@@ -512,7 +522,7 @@ int run(int steps, int batch, F::Pattern pattern, bool graph) {
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     cuda_synchronize();
-    if (graph) {
+    if (graph && decode_graphs_supported()) {
         definition.capture(e.stream(), launch);
         executable.instantiate(definition);
     }
@@ -527,7 +537,7 @@ int run(int steps, int batch, F::Pattern pattern, bool graph) {
             q_buffer.fill(0xff);
             scratch.fill(0xa5);
             cuda_synchronize();
-            if (graph)
+            if (executable.ready())
                 executable.launch(e.stream());
             else
                 launch();
@@ -549,7 +559,10 @@ int run(int steps, int batch, F::Pattern pattern, bool graph) {
                 std::rotate(swapped.begin(), swapped.begin() + swapped.size() / 2, swapped.end());
                 f.keys.copy_from_host(swapped.data(), swapped.size() * 8);
                 cuda_synchronize();
-                executable.launch(e.stream());
+                if (executable.ready())
+                    executable.launch(e.stream());
+                else
+                    launch();
                 cuda_synchronize(e.stream());
                 failures +=
                     verify_exact("rank invariant IDs",

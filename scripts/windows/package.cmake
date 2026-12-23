@@ -16,7 +16,36 @@ file(GET_RUNTIME_DEPENDENCIES
 if(unresolved)
   message(FATAL_ERROR "Missing runtime DLLs: ${unresolved}")
 endif()
-file(COPY ${NINFER_EXECUTABLES} ${dependencies} ${NINFER_MSVC_RUNTIME} DESTINATION "${DESTINATION}")
+set(extra_runtime_dlls "")
+set(has_sycl_runtime FALSE)
+foreach(dep IN LISTS dependencies)
+  get_filename_component(dep_name "${dep}" NAME)
+  if(dep_name MATCHES "^[Ss][Yy][Cc][Ll][0-9]*\\.dll$")
+    set(has_sycl_runtime TRUE)
+  endif()
+endforeach()
+if(has_sycl_runtime)
+  # Intel SYCL/UR loads adapter, UMF, and JIT DLLs dynamically via LoadLibrary,
+  # so dumpbin PE import discovery does not list them.
+  foreach(dll IN ITEMS
+      ur_loader.dll
+      ur_adapter_level_zero.dll
+      ur_adapter_level_zero_v2.dll
+      ur_adapter_opencl.dll
+      umf.dll
+      sycl-jit.dll
+      svml_dispmd.dll
+      xptifw.dll)
+    foreach(dir IN LISTS NINFER_RUNTIME_DIRS)
+      if(EXISTS "${dir}/${dll}")
+        list(APPEND extra_runtime_dlls "${dir}/${dll}")
+        break()
+      endif()
+    endforeach()
+  endforeach()
+  list(REMOVE_DUPLICATES extra_runtime_dlls)
+endif()
+file(COPY ${NINFER_EXECUTABLES} ${dependencies} ${extra_runtime_dlls} ${NINFER_MSVC_RUNTIME} DESTINATION "${DESTINATION}")
 file(MAKE_DIRECTORY "${DESTINATION}/licenses/hwloc")
 file(COPY "${NINFER_HWLOC_LICENSE}" DESTINATION "${DESTINATION}/licenses/hwloc")
 file(MAKE_DIRECTORY "${DESTINATION}/licenses/libjpeg-turbo")

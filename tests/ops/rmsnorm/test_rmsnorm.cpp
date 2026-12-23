@@ -109,7 +109,8 @@ int run_case(const char* label, const Shape& shape, bool unit_offset, std::uint3
             ops::rmsnorm(input_tensor, weight_tensor, eps, unit_offset, output_tensor,
                          device.execution_view());
     };
-    int failures = 0;
+    const bool use_graph = replay && decode_graphs_supported();
+    int failures         = 0;
     for (int phase = 0; phase < (replay ? 2 : 1); ++phase) {
         if (phase) {
             for (auto& value : input) value *= with_inverse ? -0.5F : -1.0F;
@@ -119,19 +120,19 @@ int run_case(const char* label, const Shape& shape, bool unit_offset, std::uint3
                 device_input.expected[i + offset] = f32_to_bf16(input[i]);
             for (std::size_t i = 0; i < weight.size(); ++i)
                 device_weight.expected[i + offset] = f32_to_bf16(weight[i]);
-            CUDA_CHECK(cudaMemcpy(device_input.storage.data(), device_input.expected.data(),
-                                  device_input.expected.size() * 2, cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(device_weight.storage.data(), device_weight.expected.data(),
-                                  device_weight.expected.size() * 2, cudaMemcpyHostToDevice));
+            device_input.storage.copy_from_host(device_input.expected.data(),
+                                                device_input.expected.size() * 2);
+            device_weight.storage.copy_from_host(device_weight.expected.data(),
+                                                 device_weight.expected.size() * 2);
         }
         output.fill(0xff);
         if (inverse) inverse->fill(0xff);
         cuda_synchronize();
-        if (replay && phase == 0) {
+        if (use_graph && phase == 0) {
             definition.capture(device.stream(), launch);
             graph.instantiate(definition);
         }
-        if (replay)
+        if (use_graph)
             graph.launch(device.stream());
         else
             launch();
@@ -266,6 +267,7 @@ int validate_inverse_contract() {
     inverse_storage.fill(0x5a);
     ops::rmsnorm(no_features, no_weight, kEps, true, no_features, untouched_inverse, execution);
     cuda_synchronize();
+#if NINFER_BACKEND_CUDA
     cudaGraph_t empty_graph = nullptr;
     CUDA_CHECK(cudaStreamBeginCapture(device.stream(), cudaStreamCaptureModeThreadLocal));
     ops::rmsnorm(empty, w, kEps, false, empty, empty_inverse, execution);
@@ -278,6 +280,11 @@ int validate_inverse_contract() {
         std::cerr << "rmsnorm empty inverse call submitted device work\n";
         ++failed;
     }
+#else
+    ops::rmsnorm(empty, w, kEps, false, empty, empty_inverse, execution);
+    ops::rmsnorm(no_features, no_weight, kEps, true, no_features, untouched_inverse, execution);
+    cuda_synchronize(device.stream());
+#endif
     failed += verify_exact("rmsnorm D=0 preserves inverse",
                            from_device<std::uint32_t>(inverse_storage.data(), 6),
                            std::vector<std::uint32_t>(6, 0x5a5a5a5aU));

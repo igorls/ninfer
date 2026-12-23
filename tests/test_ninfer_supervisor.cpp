@@ -96,6 +96,24 @@ int test_model_reserve_budget() {
                                    "--context-capacity", "8GiB"}) ==
                    std::vector<std::string>{"model.ninfer", "--context-capacity", "8GiB"},
                "reserve comparison preserves other child arguments");
+    // Non-CUDA engines (e.g. Intel SYCL/Level Zero) may omit cuda_graph_rebuild_estimate_bytes
+    // or report graph_rebuild_estimate_bytes instead.
+    nlohmann::json intel_report{{"plan",
+                                 {{"runtime_reservation_bytes", 6 * gib},
+                                  {"minimum_runtime_reservation_bytes", 4 * gib},
+                                  {"available_after_weights_bytes", 14 * gib},
+                                  {"context_capacity_automatic", false},
+                                  {"headroom_bytes", gib}}},
+                                {"resources", {{"allocations", {{"device_weights_bytes", 16 * gib}}}}},
+                                {"desktop_reserve", {{"configured_bytes", 4 * gib}}},
+                                {"device", {{"free_bytes", 10 * gib}}}};
+    const auto intel_no_graphs = model_reserve_budget(intel_report);
+    f += check(intel_no_graphs["ok"].get<bool>() && intel_no_graphs["max_gib"] == 7,
+               "reserve budget succeeds when cuda_graph_rebuild_estimate_bytes is omitted");
+    intel_report["plan"]["graph_rebuild_estimate_bytes"] = gib;
+    const auto intel_generic_graphs = model_reserve_budget(intel_report);
+    f += check(intel_generic_graphs["ok"].get<bool>() && intel_generic_graphs["max_gib"] == 6,
+               "reserve budget honors generic graph_rebuild_estimate_bytes");
     return f;
 }
 
@@ -311,7 +329,8 @@ int test_nvidia_csv() {
     using namespace ninfer::supervisor;
     int f        = 0;
     const auto a = parse_nvidia_smi_memory_csv("0, 24576, 32607\n1, 10, 20\n", 0);
-    f += check(a.ok && a.used_mib == 24576 && a.total_mib == 32607, "device 0 csv");
+    f += check(a.ok && a.used_mib == 24576 && a.total_mib == 32607 && a.source == "nvidia-smi",
+               "device 0 csv");
     const auto b = parse_nvidia_smi_memory_csv("0, 1, 2\n1, 99, 100\n", 1);
     f += check(b.ok && b.used_mib == 99 && b.total_mib == 100, "device 1 csv");
     const auto c = parse_nvidia_smi_memory_csv("0, 1, 2\n", 3);
@@ -3648,6 +3667,187 @@ int test_child_pipe_isolation(const char* executable) {
            check(closed, "a live sibling must not block EOF on a stopped engine's log pipe");
 }
 
+int test_gpu_adapter_selection() {
+    using namespace ninfer::supervisor;
+    constexpr std::uint64_t mib = 1024ULL * 1024ULL;
+    constexpr std::uint64_t gib = 1024ULL * mib;
+    int f                       = 0;
+
+    // 1. Intel Arc Pro B70 workstation (including duplicate virtual-display LUID and WARP software adapter).
+    const std::vector<GpuAdapterCandidate> b70_host{
+        {kGpuVendorIntel, 0xE223, 32558 * mib, false, "Intel(R) Arc(TM) Pro B70 Graphics"},
+        {kGpuVendorIntel, 0xE223, 32558 * mib, false, "Intel(R) Arc(TM) Pro B70 Graphics"},
+        {0x1414, 0x008C, 0, true, "Microsoft Basic Render Driver"},
+    };
+    f += check(select_gpu_adapter(b70_host, 0) == std::optional<std::size_t>{0},
+               "Arc Pro B70 host selects primary discrete Intel adapter at device 0");
+    f += check(select_gpu_adapter(b70_host, 1) == std::optional<std::size_t>{1},
+               "Arc Pro B70 host preserves DXGI order for equal-VRAM second adapter");
+    f += check(!select_gpu_adapter(b70_host, 2).has_value(),
+               "software adapter is never selected");
+    f += check(!select_gpu_adapter(b70_host, -1).has_value(),
+               "negative device index is rejected");
+
+    // 2. Intel iGPU + Intel Arc Pro B70: discrete B70 wins over iGPU even if iGPU is enumerated first.
+    const std::vector<GpuAdapterCandidate> intel_hybrid{
+        {kGpuVendorIntel, 0x4680, 128 * mib, false, "Intel(R) UHD Graphics 770"},
+        {kGpuVendorIntel, 0xE223, 32558 * mib, false, "Intel(R) Arc(TM) Pro B70 Graphics"},
+        {0x1414, 0x008C, 0, true, "Microsoft Basic Render Driver"},
+    };
+    f += check(select_gpu_adapter(intel_hybrid, 0) == std::optional<std::size_t>{1},
+               "discrete Intel Arc B70 is preferred over integrated Intel GPU");
+    f += check(!select_gpu_adapter(intel_hybrid, 1).has_value(),
+               "integrated Intel GPU is excluded when discrete Intel GPU exists");
+
+    // 3. Two discrete Intel GPUs of different VRAM: highest VRAM wins for device 0.
+    const std::vector<GpuAdapterCandidate> intel_mixed_discrete{
+        {kGpuVendorIntel, 0x56A5, 6 * gib, false, "Intel(R) Arc(TM) A380 Graphics"},
+        {kGpuVendorIntel, 0xE223, 32558 * mib, false, "Intel(R) Arc(TM) Pro B70 Graphics"},
+    };
+    f += check(select_gpu_adapter(intel_mixed_discrete, 0) == std::optional<std::size_t>{1} &&
+                   select_gpu_adapter(intel_mixed_discrete, 1) == std::optional<std::size_t>{0},
+               "higher-VRAM discrete Intel card is preferred ahead of smaller discrete card");
+
+    // 4. Intel integrated-only host falls back cleanly to the hardware iGPU.
+    const std::vector<GpuAdapterCandidate> intel_igpu_only{
+        {0x1414, 0x008C, 0, true, "Microsoft Basic Render Driver"},
+        {kGpuVendorIntel, 0x7D55, 128 * mib, false, "Intel(R) Arc(TM) Graphics"},
+    };
+    f += check(select_gpu_adapter(intel_igpu_only, 0) == std::optional<std::size_t>{1},
+               "Intel integrated-only host still selects hardware iGPU");
+
+    // 5. Existing NVIDIA semantics stay 100% intact, including Intel iGPU + NVIDIA and multi-NVIDIA.
+    const std::vector<GpuAdapterCandidate> nvidia_with_igpu{
+        {kGpuVendorIntel, 0x4680, 128 * mib, false, "Intel(R) UHD Graphics 770"},
+        {kGpuVendorNvidia, 0x2B85, 32 * gib, false, "NVIDIA GeForce RTX 5090"},
+        {kGpuVendorNvidia, 0x2BB1, 96 * gib, false, "NVIDIA RTX PRO 6000 Blackwell"},
+    };
+    f += check(select_gpu_adapter(nvidia_with_igpu, 0) == std::optional<std::size_t>{1},
+               "NVIDIA device 0 preserves DXGI enumeration order even with Intel iGPU present");
+    f += check(select_gpu_adapter(nvidia_with_igpu, 1) == std::optional<std::size_t>{2},
+               "NVIDIA device 1 preserves exact DXGI enumeration order");
+    f += check(!select_gpu_adapter(nvidia_with_igpu, 2).has_value(),
+               "NVIDIA out-of-range index never silently falls onto Intel iGPU");
+
+    // 6. Dual discrete vendor workstation with explicit vendor override.
+    const std::vector<GpuAdapterCandidate> dual_vendor{
+        {kGpuVendorNvidia, 0x2B85, 32 * gib, false, "NVIDIA GeForce RTX 5090"},
+        {kGpuVendorIntel, 0xE223, 32558 * mib, false, "Intel(R) Arc(TM) Pro B70 Graphics"},
+    };
+    f += check(select_gpu_adapter(dual_vendor, 0) == std::optional<std::size_t>{0},
+               "auto keeps NVIDIA default on dual-vendor NVIDIA+Intel machine");
+    f += check(select_gpu_adapter(dual_vendor, 0, kGpuVendorIntel) == std::optional<std::size_t>{1},
+               "explicit Intel vendor filter binds Arc Pro B70 on dual-vendor machine");
+    f += check(select_gpu_adapter(dual_vendor, 0, kGpuVendorNvidia) == std::optional<std::size_t>{0},
+               "explicit NVIDIA vendor filter binds NVIDIA on dual-vendor machine");
+    f += check(!select_gpu_adapter(b70_host, 0, kGpuVendorNvidia).has_value(),
+               "explicit NVIDIA filter returns none on Intel-only host");
+
+    return f;
+}
+
+int test_device_memory_backend_routing() {
+    using namespace ninfer::supervisor;
+    constexpr std::uint64_t gib = 1024ULL * 1024ULL * 1024ULL;
+    int f                       = 0;
+
+    // Backend selection and nvidia-smi guard.
+    f += check(choose_device_memory_backend(kGpuVendorIntel, true) == DeviceMemoryBackend::LevelZero,
+               "Intel DXGI adapter routes to Level Zero");
+    f += check(!should_try_nvidia_smi(kGpuVendorIntel, true),
+               "Intel DXGI adapter never invokes nvidia-smi");
+    f += check(choose_device_memory_backend(kGpuVendorNvidia, true) == DeviceMemoryBackend::Nvml,
+               "NVIDIA DXGI adapter routes to NVML");
+    f += check(should_try_nvidia_smi(kGpuVendorNvidia, true),
+               "NVIDIA DXGI adapter permits nvidia-smi fallback when NVML cannot load");
+    f += check(!should_try_nvidia_smi(0, false, 0),
+               "missing DXGI adapter in auto mode does not spam nvidia-smi");
+    f += check(!should_try_nvidia_smi(kGpuVendorNvidia, true, kGpuVendorIntel),
+               "explicit Intel override never invokes nvidia-smi");
+    f += check(choose_device_memory_backend(kGpuVendorNvidia, true, kGpuVendorIntel) ==
+                   DeviceMemoryBackend::LevelZero,
+               "explicit Intel override selects Level Zero");
+    f += check(should_try_nvidia_smi(0, false, kGpuVendorNvidia),
+               "explicit NVIDIA override permits nvidia-smi fallback");
+    f += check(choose_device_memory_backend(0x1002, true) == DeviceMemoryBackend::WddmPdh,
+               "other hardware DXGI vendor routes to WDDM PDH fallback");
+
+    // Display name preference: marketing DXGI name replaces generic Intel Level Zero name.
+    f += check(prefer_gpu_display_name("Intel(R) Graphics [0xe223]",
+                                       "Intel(R) Arc(TM) Pro B70 Graphics") ==
+                   "Intel(R) Arc(TM) Pro B70 Graphics",
+               "generic Intel Level Zero name yields to DXGI marketing name");
+    f += check(prefer_gpu_display_name("", "Intel(R) Arc(TM) Pro B70 Graphics") ==
+                   "Intel(R) Arc(TM) Pro B70 Graphics",
+               "empty telemetry name falls back to DXGI name");
+    f += check(prefer_gpu_display_name("NVIDIA GeForce RTX 5090", "NVIDIA GeForce RTX 5090") ==
+                   "NVIDIA GeForce RTX 5090",
+               "NVML device name is preserved");
+    f += check(prefer_gpu_display_name("Intel(R) Graphics [0xe223]", "") ==
+                   "Intel(R) Graphics [0xe223]",
+               "Linux without DXGI keeps Level Zero device name");
+
+    // Level Zero memory module aggregation.
+    std::uint64_t total = 0, free_b = 0;
+    f += check(aggregate_level_zero_memory(
+                   {{true, false, 32 * gib, 32558ULL << 20, 31138ULL << 20},
+                    {false, false, 64 * gib, 64 * gib, 40 * gib}},
+                   total, free_b) &&
+                   total == (32558ULL << 20) && free_b == (31138ULL << 20),
+               "system memory modules are ignored while device-local VRAM is summed");
+    // Multi-tile card reporting both root and subdevice modules must not double count.
+    f += check(aggregate_level_zero_memory(
+                   {{true, false, 32 * gib, 32 * gib, 20 * gib},
+                    {true, true, 16 * gib, 16 * gib, 10 * gib},
+                    {true, true, 16 * gib, 16 * gib, 10 * gib}},
+                   total, free_b) &&
+                   total == 32 * gib && free_b == 20 * gib,
+               "root + subdevice Level Zero modules are not double counted");
+    // Subdevice-only modules sum together cleanly, and size==0 falls back to physicalSize.
+    f += check(aggregate_level_zero_memory(
+                   {{true, true, 16 * gib, 0, 12 * gib},
+                    {true, true, 16 * gib, 16 * gib, 18 * gib}},
+                   total, free_b) &&
+                   total == 32 * gib && free_b == 28 * gib,
+               "subdevice-only modules sum and clamp free <= total");
+    f += check(!aggregate_level_zero_memory({{false, false, 64 * gib, 64 * gib, 32 * gib}},
+                                            total, free_b),
+               "system-only Level Zero modules report no device-local VRAM");
+
+    return f;
+}
+
+int test_gpu_vendor_config() {
+    using namespace ninfer::supervisor;
+    int f = 0;
+    f += check(parse_gpu_vendor_filter("") == std::optional<std::uint32_t>{0} &&
+                   parse_gpu_vendor_filter("AUTO") == std::optional<std::uint32_t>{0} &&
+                   parse_gpu_vendor_filter("Intel") == std::optional<std::uint32_t>{kGpuVendorIntel} &&
+                   parse_gpu_vendor_filter("nvidia") == std::optional<std::uint32_t>{kGpuVendorNvidia} &&
+                   !parse_gpu_vendor_filter("tpu").has_value(),
+               "gpu_vendor filter parsing handles auto, intel, nvidia, and rejects invalid");
+
+    const auto def_cfg = load_config_json(
+        R"({"engine":{"executable":"x"},"supervisor":{"host":"127.0.0.1"}})");
+    f += check(def_cfg.engine.gpu_vendor.empty() &&
+                   !config_to_json(def_cfg).at("engine").contains("gpu_vendor"),
+               "omitted gpu_vendor stays omitted on save");
+
+    const auto intel_cfg = load_config_json(
+        R"({"engine":{"executable":"x","gpu_vendor":"Intel"},"supervisor":{"host":"127.0.0.1"}})");
+    f += check(intel_cfg.engine.gpu_vendor == "intel" &&
+                   config_to_json(intel_cfg).at("engine").at("gpu_vendor") == "intel",
+               "explicit intel gpu_vendor normalizes and round-trips");
+
+    bool rejected = false;
+    try {
+        (void)load_config_json(
+            R"({"engine":{"executable":"x","gpu_vendor":"bogus"},"supervisor":{"host":"127.0.0.1"}})");
+    } catch (const std::invalid_argument&) { rejected = true; }
+    f += check(rejected, "invalid gpu_vendor in config JSON is rejected");
+    return f;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "--test-supervisor-child") {
         std::cerr << "server status=ready\n" << std::flush;
@@ -3669,6 +3869,9 @@ int main(int argc, char** argv) {
     failures += test_config_bind();
     failures += test_host_header();
     failures += test_nvidia_csv();
+    failures += test_gpu_adapter_selection();
+    failures += test_device_memory_backend_routing();
+    failures += test_gpu_vendor_config();
     failures += test_context_line();
     failures += test_monitor_only_config();
     failures += test_insights_honesty();

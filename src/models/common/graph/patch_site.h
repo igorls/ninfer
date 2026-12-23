@@ -43,7 +43,7 @@ public:
     using Capture = std::function<void(std::uint32_t, CudaExecutionView)>;
 
     SlotPatchSite(CudaExecutionView, const Capture&);
-    void append(cudaStream_t);
+    void append(GpuStreamHandle);
     void select(DecodeGraphExecutable&, std::uint32_t);
 
     [[nodiscard]] bool appended() const noexcept { return child_.node != nullptr; }

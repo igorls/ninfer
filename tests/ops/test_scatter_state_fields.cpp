@@ -55,13 +55,16 @@ int mixed_fields() {
                                 after.field(1, target_local)}};
     auto& device = cuda_environment().context;
     cuda_synchronize();
-    DecodeGraphDefinition definition;
-    definition.capture(device.stream(), [&] {
+    const auto launch = [&] {
         ops::gather_state_fields(reads, device.execution_view());
         ops::scatter_state_fields(writes, device.execution_view());
-    });
+    };
+    DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
-    graph.instantiate(definition);
+    if (decode_graphs_supported()) {
+        definition.capture(device.stream(), launch);
+        graph.instantiate(definition);
+    }
     int failures = 0;
     for (int phase = 0; phase < 2; ++phase) {
         const std::array rows{4 - phase, phase, -1, 2 + phase};
@@ -83,21 +86,19 @@ int mixed_fields() {
         std::vector<int> expected_local(16, static_cast<int>(0xcdcdcdcdU));
         std::copy_n(coordinates.begin() + (3 + phase) * 3, 3, expected_local.begin());
         std::fill_n(expected_local.begin() + 8, 3, 0);
-        CUDA_CHECK(
-            cudaMemcpy(selected.data(), locations.data(), selected.size(), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(targets.data(), destinations.data(), targets.size(),
-                              cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(local_selected.data(), local_locations.data(), local_selected.size(),
-                              cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(local_targets.data(), local_destinations.data(), local_targets.size(),
-                              cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(destination.data(), initial.data(), destination.size(),
-                              cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(destination_coordinates.data(), initial_coordinates.data(),
-                              destination_coordinates.size(), cudaMemcpyHostToDevice));
+        selected.copy_from_host(locations.data(), selected.size());
+        targets.copy_from_host(destinations.data(), targets.size());
+        local_selected.copy_from_host(local_locations.data(), local_selected.size());
+        local_targets.copy_from_host(local_destinations.data(), local_targets.size());
+        destination.copy_from_host(initial.data(), destination.size());
+        destination_coordinates.copy_from_host(initial_coordinates.data(),
+                                               destination_coordinates.size());
         after.upload();
         gathered_coordinates.fill(0xcd);
-        graph.launch(device.stream());
+        if (graph.ready())
+            graph.launch(device.stream());
+        else
+            launch();
         device.synchronize();
         after.copy_back();
         failures +=
@@ -137,15 +138,18 @@ int expanded_fields() {
     const std::array writes{
         ops::StateColumnScatter{hidden.view({d, 1, batch}), Tensor(dc.span(), DType::I32, {batch}),
                                 after.field(0, Tensor(dd.span(), DType::I64, {batch}))}};
-    auto& device = cuda_environment().context;
+    auto& device      = cuda_environment().context;
+    const auto launch = [&] {
+        ops::gather_state_fields(reads, device.execution_view());
+        ops::scatter_state_fields(writes, device.execution_view());
+    };
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
     cuda_synchronize();
-    definition.capture(device.stream(), [&] {
-        ops::gather_state_fields(reads, device.execution_view());
-        ops::scatter_state_fields(writes, device.execution_view());
-    });
-    graph.instantiate(definition);
+    if (decode_graphs_supported()) {
+        definition.capture(device.stream(), launch);
+        graph.instantiate(definition);
+    }
     int failures = 0;
     for (int phase = 0; phase < 2; ++phase) {
         std::vector<int> active(batch), columns(batch, -1);
@@ -170,7 +174,10 @@ int expanded_fields() {
         destination.copy_from_host(initial.data(), destination.size());
         after.upload();
         cuda_synchronize();
-        graph.launch(device.stream());
+        if (graph.ready())
+            graph.launch(device.stream());
+        else
+            launch();
         device.synchronize();
         after.copy_back();
         failures += verify_exact(

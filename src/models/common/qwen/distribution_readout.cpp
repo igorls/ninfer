@@ -1,8 +1,10 @@
 #include "models/common/qwen/distribution_readout.h"
+#include "core/transfer.h"
 #include "ninfer/ops/candidate_logprobs.h"
 #include "runtime/contract/token_logprobs.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 namespace ninfer::models::qwen {
@@ -29,7 +31,12 @@ DistributionReadoutLayout plan_distribution_readout(LayoutBuilder& builder,
         {static_cast<std::int32_t>(kMaximumPromptReadouts)}, 256, "prompt readout target ids");
     out.prompt_offset = out.round_floats * rows * sizeof(float);
     out.feature_offset = out.prompt_offset + kMaximumPromptReadouts * kPromptFloats * sizeof(float);
-    out.host_bytes = out.feature_offset + std::size_t(hidden) * sizeof(std::uint16_t);
+    const std::size_t feature_end =
+        out.feature_offset + std::size_t(hidden) * sizeof(std::uint16_t);
+    out.candidate_h2d_offset = (feature_end + alignof(TokenId) - 1U) & ~(alignof(TokenId) - 1U);
+    out.prompt_h2d_offset = out.candidate_h2d_offset +
+                            std::size_t(rows) * kMaximumLogprobCandidates * sizeof(TokenId);
+    out.host_bytes = out.prompt_h2d_offset + kMaximumPromptReadouts * sizeof(TokenId);
     return out;
 }
 
@@ -44,14 +51,20 @@ void DistributionReadout::install(std::int32_t row, const TokenLogprobOptions& o
     if (row < 0 || row >= layout_.rows || options.candidates.size() > kMaximumLogprobCandidates ||
         options.top > kMaximumTopLogprobs)
         throw std::invalid_argument("distribution readout options exceed frame capacity");
-    if (!options.candidates.empty())
-        CUDA_CHECK(cudaMemcpyAsync(candidates_.slice(1, row, 1).data, options.candidates.data(),
-            options.candidates.size() * sizeof(TokenId), cudaMemcpyHostToDevice, cuda.stream()));
+    if (!options.candidates.empty()) {
+        const std::size_t bytes = options.candidates.size() * sizeof(TokenId);
+        const std::size_t offset =
+            layout_.candidate_h2d_offset +
+            std::size_t(row) * kMaximumLogprobCandidates * sizeof(TokenId);
+        auto staging = host_.span().subspan(offset, bytes);
+        std::memcpy(staging.data, options.candidates.data(), bytes);
+        copy_bytes_async({candidates_.slice(1, row, 1).data, bytes, cuda.device()}, staging, cuda);
+    }
 }
 
 void DistributionReadout::enqueue(std::int32_t row, const Tensor& logits, const Tensor& sampled,
                                    const Tensor* allowed, std::int32_t domain,
-                                   const TokenLogprobOptions& options, void* destination,
+                                   const TokenLogprobOptions& options, std::size_t host_offset,
                                    CudaExecutionView cuda) {
     const auto cols = sampled.ne[0];
     if (row < 0 || row >= layout_.rows || cols < 1 || cols > layout_.columns)
@@ -77,8 +90,8 @@ void DistributionReadout::enqueue(std::int32_t row, const Tensor& logits, const 
     ops::candidate_logprobs(logits, domain, sampled, ids ? &*ids : nullptr, allowed, sampled_out,
         candidates_out ? &*candidates_out : nullptr, cuda, top_ids ? &*top_ids : nullptr,
         top_out ? &*top_out : nullptr);
-    CUDA_CHECK(cudaMemcpyAsync(destination, base, layout.floats() * sizeof(float),
-                                cudaMemcpyDeviceToHost, cuda.stream()));
+    const std::size_t bytes = layout.floats() * sizeof(float);
+    copy_bytes_async(host_.span().subspan(host_offset, bytes), {base, bytes, cuda.device()}, cuda);
 }
 
 void DistributionReadout::enqueue_round(std::int32_t row, const Tensor& logits,
@@ -87,17 +100,20 @@ void DistributionReadout::enqueue_round(std::int32_t row, const Tensor& logits,
                                          CudaExecutionView cuda) {
     if (row < 0 || row >= layout_.rows)
         throw std::invalid_argument("distribution readout row is invalid");
-    auto* destination = static_cast<float*>(host_.data()) + row * layout_.round_floats;
-    enqueue(row, logits, sampled, allowed, domain, options, destination, cuda);
+    const std::size_t host_offset = std::size_t(row) * layout_.round_floats * sizeof(float);
+    enqueue(row, logits, sampled, allowed, domain, options, host_offset, cuda);
 }
 
 void DistributionReadout::install_prompt(std::span<const TokenId> next_ids,
                                          CudaExecutionView cuda) {
     if (next_ids.size() > kMaximumPromptReadouts)
         throw std::invalid_argument("prompt readout exceeds frame capacity");
-    if (!next_ids.empty())
-        CUDA_CHECK(cudaMemcpyAsync(prompt_ids_.data, next_ids.data(), next_ids.size_bytes(),
-                                    cudaMemcpyHostToDevice, cuda.stream()));
+    if (!next_ids.empty()) {
+        const std::size_t bytes = next_ids.size_bytes();
+        auto staging            = host_.span().subspan(layout_.prompt_h2d_offset, bytes);
+        std::memcpy(staging.data, next_ids.data(), bytes);
+        copy_bytes_async({prompt_ids_.data, bytes, cuda.device()}, staging, cuda);
+    }
 }
 
 void DistributionReadout::enqueue_prompt(std::size_t index, const Tensor& logits,
@@ -106,17 +122,17 @@ void DistributionReadout::enqueue_prompt(std::size_t index, const Tensor& logits
     if (index >= kMaximumPromptReadouts || options.top)
         throw std::invalid_argument("prompt readout position or top count is invalid");
     auto id = prompt_ids_.slice(0, static_cast<std::int32_t>(index), 1);
-    auto* destination = static_cast<std::byte*>(host_.data()) + layout_.prompt_offset +
-                        index * kPromptFloats * sizeof(float);
-    enqueue(0, logits, id, nullptr, domain, options, destination, cuda);
+    const std::size_t host_offset =
+        layout_.prompt_offset + index * kPromptFloats * sizeof(float);
+    enqueue(0, logits, id, nullptr, domain, options, host_offset, cuda);
 }
 
 void DistributionReadout::enqueue_feature(const Tensor& hidden, CudaExecutionView cuda) {
     if (hidden.dtype != DType::BF16 || !hidden.is_contiguous() || hidden.numel() != layout_.hidden)
         throw std::invalid_argument("reasoning readout is not one normalized hidden row");
-    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(host_.data()) + layout_.feature_offset,
-        hidden.data, std::size_t(layout_.hidden) * sizeof(std::uint16_t),
-        cudaMemcpyDeviceToHost, cuda.stream()));
+    const std::size_t bytes = std::size_t(layout_.hidden) * sizeof(std::uint16_t);
+    copy_bytes_async(host_.span().subspan(layout_.feature_offset, bytes),
+                     {hidden.data, bytes, cuda.device()}, cuda);
 }
 
 std::vector<TokenLogprobs> DistributionReadout::collect_round(std::int32_t row,

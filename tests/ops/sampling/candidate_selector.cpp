@@ -564,18 +564,23 @@ struct Fixture {
                 ++failures;
             }
             if (batch_size == 1 || batch_size == 8) {
-                cudaStream_t stream = nullptr;
-                cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
-                           "selector graph stream");
+                CudaStream extra_stream(ninfer::test::cuda_environment().context);
+                const auto stream = extra_stream.stream();
                 const auto stream_execution =
                     ninfer::test::cuda_environment().context.execution_view(stream);
                 {
                     DecodeGraphDefinition definition;
                     DecodeGraphExecutable executable;
-                    definition.capture(stream, [&] { launch(stream_execution, true); });
-                    executable.instantiate(definition);
-                    executable.launch(stream);
-                    executable.launch(stream);
+                    const auto run_stream = [&] { launch(stream_execution, true); };
+                    if (decode_graphs_supported()) {
+                        definition.capture(stream, run_stream);
+                        executable.instantiate(definition);
+                        executable.launch(stream);
+                        executable.launch(stream);
+                    } else {
+                        run_stream();
+                        run_stream();
+                    }
                     cuda_synchronize(stream);
                     if (!ties && !dependent && batch_size == 8 &&
                         (steps == 1 || steps == 7 || steps == 15)) {
@@ -585,16 +590,22 @@ struct Fixture {
                             choose_configs(candidate_ids, lattice, next_positions);
                         const auto next_expected =
                             walk_oracle(candidate_ids, lattice, next_configs, next_positions);
-                        cuda_check(cudaMemcpyAsync(positions.data, next_positions.data(),
-                                                   next_positions.size() * sizeof(int),
-                                                   cudaMemcpyHostToDevice, stream),
-                                   "update graph positions");
-                        cuda_check(
-                            cudaMemcpyAsync(config_device.data(), next_configs.data(),
-                                            next_configs.size() * sizeof(ops::SamplingConfig),
-                                            cudaMemcpyHostToDevice, stream),
-                            "update graph configs");
-                        executable.launch(stream);
+                        copy_bytes({positions.data, next_positions.size() * sizeof(int),
+                                    positions.device},
+                                   {next_positions.data(), next_positions.size() * sizeof(int),
+                                    Device::cpu()},
+                                   stream_execution);
+                        copy_bytes({config_device.data(),
+                                    next_configs.size() * sizeof(ops::SamplingConfig),
+                                    config_device.device()},
+                                   {next_configs.data(),
+                                    next_configs.size() * sizeof(ops::SamplingConfig),
+                                    Device::cpu()},
+                                   stream_execution);
+                        if (executable.ready())
+                            executable.launch(stream);
+                        else
+                            run_stream();
                         cuda_synchronize(stream);
                         const auto next_drafts = from_device<int>(draft_device.data(), draft_count);
                         const auto next_q      = from_device<float>(q_device.data(), q_count);
@@ -608,19 +619,24 @@ struct Fixture {
                             verify_draws("selector graph updated q", batch_size, candidate_ids,
                                          next_configs, next_positions, next_drafts, next_q);
                         failures += verify_confidence(next_configs, next_drafts);
-                        cuda_check(cudaMemcpyAsync(positions.data, base_positions.data(),
-                                                   base_positions.size() * sizeof(int),
-                                                   cudaMemcpyHostToDevice, stream),
-                                   "restore graph positions");
-                        cuda_check(cudaMemcpyAsync(config_device.data(), configs.data(),
-                                                   configs.size() * sizeof(ops::SamplingConfig),
-                                                   cudaMemcpyHostToDevice, stream),
-                                   "restore graph configs");
-                        executable.launch(stream);
+                        copy_bytes({positions.data, base_positions.size() * sizeof(int),
+                                    positions.device},
+                                   {base_positions.data(), base_positions.size() * sizeof(int),
+                                    Device::cpu()},
+                                   stream_execution);
+                        copy_bytes({config_device.data(),
+                                    configs.size() * sizeof(ops::SamplingConfig),
+                                    config_device.device()},
+                                   {configs.data(), configs.size() * sizeof(ops::SamplingConfig),
+                                    Device::cpu()},
+                                   stream_execution);
+                        if (executable.ready())
+                            executable.launch(stream);
+                        else
+                            run_stream();
                         cuda_synchronize(stream);
                     }
                 }
-                cuda_check(cudaStreamDestroy(stream), "destroy selector stream");
                 failures += verify_exact((label + " graph drafts").c_str(),
                                          from_device<int>(draft_device.data(), draft_count),
                                          std::vector<int>(expected.drafts.begin(),

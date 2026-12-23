@@ -1,3 +1,4 @@
+#include "core/transfer.h"
 #include "models/common/qwen/distribution_readout.h"
 #include "runtime/contract/token_logprobs.h"
 
@@ -64,8 +65,9 @@ int main() {
                                  std::pair{hidden.data, static_cast<const void*>(feature.data())}}) {
             const auto bytes = pair.first == logits.data ? logits.bytes() :
                                pair.first == hidden.data ? hidden.bytes() : ids.bytes();
-            CUDA_CHECK(cudaMemcpyAsync(pair.first, pair.second, bytes,
-                cudaMemcpyHostToDevice, device.stream()));
+            copy_bytes(MemorySpan{pair.first, bytes, device.device()},
+                       ConstMemorySpan{pair.second, bytes, Device::cpu()},
+                       device.execution_view());
         }
         TokenLogprobOptions options{.enabled = true, .top = 3, .candidates = {1, 3, 5}};
         TokenLogprobOptions prompt_options{.enabled = true, .candidates = {1, 3, 5}};

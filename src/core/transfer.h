@@ -13,9 +13,12 @@ class CudaExecutionView;
 void copy_bytes(MemorySpan destination, ConstMemorySpan source);
 void copy_bytes(MemorySpan destination, ConstMemorySpan source, CudaExecutionView execution);
 
-// Host endpoints must be pinned; CUDA endpoints must belong to execution.device().
+// Host endpoints must be pinned; device endpoints must belong to execution.device().
 // The caller keeps both spans alive and orders all consumers through the stream or an event.
 void copy_bytes_async(MemorySpan destination, ConstMemorySpan source, CudaExecutionView execution);
+
+// Asynchronously fills a device span with a constant byte value on the execution stream.
+void fill_bytes_async(MemorySpan destination, std::uint8_t value, CudaExecutionView execution);
 
 // Copies unchanged rows between disjoint spans. Pitches include row gaps; both spans cover
 // every addressed row. Device and pinned-Host requirements follow copy_bytes_async.

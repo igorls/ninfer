@@ -21,8 +21,8 @@ ResolvedLoadPlan resolve_rank_load(const artifact::Reader& reader,
                                    Device device) {
     if (!definition || definition->artifact_id() != reader.artifact_id())
         throw artifact::ArtifactError("MuseGlimmer definition belongs to another artifact");
-    if (device.type() != DeviceType::CUDA)
-        throw artifact::ArtifactError("MuseGlimmer rank weights require a CUDA device");
+    if (!device.is_gpu())
+        throw artifact::ArtifactError("MuseGlimmer rank weights require a GPU device");
     auto selection =
         select_weights(reader, definition->parameters(), definition->weight_data(), {}, {}, device);
     auto storage = artifact::plan_materialization(reader, selection.requests);

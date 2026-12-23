@@ -8,7 +8,7 @@
 namespace ninfer::models {
 
 using GraphBody             = std::function<void()>;
-using StreamSectionRecorder = std::function<void(cudaStream_t, const GraphBody&)>;
+using StreamSectionRecorder = std::function<void(GpuStreamHandle, const GraphBody&)>;
 
 struct ReadoutCapture {
     std::vector<ContextBucketBinding> readouts;
@@ -24,7 +24,7 @@ struct ProposalCapture {
     GraphBody prefix;
     GraphBody lookup;
     std::vector<ProposalStepCapture> steps;
-    cudaStream_t handoff_stream = nullptr;
+    GpuStreamHandle handoff_stream = nullptr;
     GraphBody before_readback, readback, drafts_ready, verify_ids;
 };
 
@@ -123,7 +123,7 @@ struct TargetReplay {
     std::int32_t active_tokens = 0;
     ProposalReplay proposal;
     bool decision = false;
-    std::optional<cudaAccessPolicyWindow> access_policy_window;
+    std::optional<AccessPolicyWindow> access_policy_window;
 };
 
 enum class TargetProgress { Complete, WaitingLayer, AwaitingHook };

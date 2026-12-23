@@ -33,6 +33,7 @@ struct EngineSpec {
     int engine_port         = 8010;
     std::string request_log;
     int device      = 0;
+    std::string gpu_vendor; // optional: "", "auto", "nvidia", "intel"
     bool unmanaged  = false; // observe an engine this process did not spawn
     // Start the engine with the supervisor. false keeps sidecars running and
     // leaves the engine stopped until it is started explicitly.
@@ -573,6 +574,7 @@ inline SupervisorConfig make_sidecar_supervisor_config(const SupervisorConfig& p
     child_cfg.engine.engine_port  = spec.engine_port;
     child_cfg.engine.api_key_file = spec.api_key_file;
     child_cfg.engine.device       = parent.engine.device;
+    child_cfg.engine.gpu_vendor   = parent.engine.gpu_vendor;
     child_cfg.engine.unmanaged    = parent.monitor_only || !spec.enabled;
     child_cfg.monitor_only        = parent.monitor_only;
     child_cfg.logs_dir            = parent.logs_dir;
@@ -637,6 +639,7 @@ inline nlohmann::json config_to_json(const SupervisorConfig& cfg) {
         {"unmanaged", cfg.engine.unmanaged},
         {"auto_start", cfg.engine.auto_start},
     };
+    if (!cfg.engine.gpu_vendor.empty()) { engine["gpu_vendor"] = cfg.engine.gpu_vendor; }
     nlohmann::json supervisor = {
         {"host", cfg.host},
         {"port", cfg.port},
@@ -804,6 +807,12 @@ inline SupervisorConfig load_config_json(const std::string& json_text,
         cfg.engine.engine_port  = e.value("engine_port", 8010);
         cfg.engine.request_log  = e.value("request_log", "");
         cfg.engine.device       = e.value("device", 0);
+        const std::string raw_vendor = e.value("gpu_vendor", "");
+        if (!parse_gpu_vendor_filter(raw_vendor).has_value()) {
+            throw std::invalid_argument(
+                "engine.gpu_vendor must be one of '', 'auto', 'nvidia', or 'intel'");
+        }
+        cfg.engine.gpu_vendor   = normalize_gpu_vendor(raw_vendor);
         cfg.engine.unmanaged    = e.value("unmanaged", false);
         cfg.engine.auto_start   = e.value("auto_start", true);
         if (e.contains("args") && e.at("args").is_array()) {

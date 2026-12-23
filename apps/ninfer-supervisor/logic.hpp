@@ -112,6 +112,188 @@ inline bool supervisor_control_header_ok(std::string_view value) {
     return trim_sv(value) == kSupervisorControlHeaderValue;
 }
 
+inline constexpr std::uint32_t kGpuVendorNvidia = 0x10DEu;
+inline constexpr std::uint32_t kGpuVendorIntel  = 0x8086u;
+
+// Discrete GPUs report gigabytes of dedicated local video memory in DXGI; integrated
+// GPUs typically report 128 MiB. Using 512 MiB separates discrete accelerators from
+// integrated display controllers without misclassifying any supported discrete card.
+inline constexpr std::uint64_t kDiscreteVramFloorBytes = 512ULL << 20;
+
+inline std::string ascii_lower(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (const char c : s) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        out.push_back(u >= 'A' && u <= 'Z' ? static_cast<char>(u - 'A' + 'a') : c);
+    }
+    return out;
+}
+
+// Parses optional engine.gpu_vendor ("", "auto", "nvidia", "intel") into a PCI vendor
+// filter (0 for auto). Returns std::nullopt for unrecognised vendor names.
+inline std::optional<std::uint32_t> parse_gpu_vendor_filter(std::string_view vendor) {
+    const std::string folded = ascii_lower(trim_sv(vendor));
+    if (folded.empty() || folded == "auto") { return std::uint32_t{0}; }
+    if (folded == "nvidia") { return kGpuVendorNvidia; }
+    if (folded == "intel") { return kGpuVendorIntel; }
+    return std::nullopt;
+}
+
+inline std::string normalize_gpu_vendor(std::string_view vendor) {
+    const std::string folded = ascii_lower(trim_sv(vendor));
+    if (folded.empty() || folded == "auto") { return {}; }
+    return folded;
+}
+
+struct GpuAdapterCandidate {
+    std::uint32_t vendor_id                    = 0;
+    std::uint32_t device_id                    = 0;
+    std::uint64_t dedicated_video_memory_bytes = 0;
+    bool software                              = false;
+    std::string name;
+};
+
+// Picks the DXGI adapter index for `device_index`.
+//
+// - Software adapters (e.g. Microsoft Basic Render Driver) are always ignored.
+// - When `preferred_vendor` is auto (0): if any hardware NVIDIA adapter is present,
+//   existing NVIDIA DXGI enumeration order is preserved unchanged so multi-GPU and
+//   Intel-iGPU + NVIDIA workstations keep exact CUDA device-index semantics.
+//   Otherwise, hardware Intel adapters are selected, preferring discrete cards
+//   (>= 512 MiB dedicated VRAM) ordered by descending dedicated VRAM with DXGI
+//   enumeration order preserved on ties.
+// - When `preferred_vendor` is explicitly kGpuVendorNvidia or kGpuVendorIntel, only
+//   that vendor's non-software adapters are considered.
+inline std::optional<std::size_t> select_gpu_adapter(
+    const std::vector<GpuAdapterCandidate>& candidates, int device_index,
+    std::uint32_t preferred_vendor = 0) {
+    if (device_index < 0) { return std::nullopt; }
+    const std::size_t target = static_cast<std::size_t>(device_index);
+
+    auto pick_nvidia = [&]() -> std::optional<std::size_t> {
+        std::size_t seen = 0;
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            const auto& c = candidates[i];
+            if (c.software || c.vendor_id != kGpuVendorNvidia) { continue; }
+            if (seen++ == target) { return i; }
+        }
+        return std::nullopt;
+    };
+
+    auto pick_intel = [&]() -> std::optional<std::size_t> {
+        std::vector<std::size_t> discrete;
+        std::vector<std::size_t> all;
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            const auto& c = candidates[i];
+            if (c.software || c.vendor_id != kGpuVendorIntel) { continue; }
+            all.push_back(i);
+            if (c.dedicated_video_memory_bytes >= kDiscreteVramFloorBytes) {
+                discrete.push_back(i);
+            }
+        }
+        auto& pool = !discrete.empty() ? discrete : all;
+        std::stable_sort(pool.begin(), pool.end(), [&](std::size_t a, std::size_t b) {
+            return candidates[a].dedicated_video_memory_bytes >
+                   candidates[b].dedicated_video_memory_bytes;
+        });
+        if (target >= pool.size()) { return std::nullopt; }
+        return pool[target];
+    };
+
+    if (preferred_vendor == kGpuVendorNvidia) { return pick_nvidia(); }
+    if (preferred_vendor == kGpuVendorIntel) { return pick_intel(); }
+    if (preferred_vendor != 0) { return std::nullopt; }
+
+    const bool has_nvidia = std::any_of(candidates.begin(), candidates.end(),
+                                        [](const GpuAdapterCandidate& c) {
+                                            return !c.software && c.vendor_id == kGpuVendorNvidia;
+                                        });
+    if (has_nvidia) { return pick_nvidia(); }
+    return pick_intel();
+}
+
+struct LevelZeroMemoryModule {
+    bool device_local                 = false;
+    bool on_subdevice                 = false;
+    std::uint64_t physical_size_bytes = 0;
+    std::uint64_t size_bytes          = 0;
+    std::uint64_t free_bytes          = 0;
+};
+
+// Aggregates Level Zero Sysman memory module readings into device-local VRAM totals.
+// Ignores system-memory modules; if a multi-tile device exposes both root-level and
+// subdevice-level device-local modules, sums only root-level modules to avoid double counting.
+inline bool aggregate_level_zero_memory(const std::vector<LevelZeroMemoryModule>& modules,
+                                        std::uint64_t& total_bytes,
+                                        std::uint64_t& free_bytes) {
+    total_bytes    = 0;
+    free_bytes     = 0;
+    bool has_root  = false;
+    bool has_sub   = false;
+    for (const auto& m : modules) {
+        if (!m.device_local) { continue; }
+        if (m.on_subdevice) { has_sub = true; }
+        else { has_root = true; }
+    }
+    const bool root_only = has_root && has_sub;
+    for (const auto& m : modules) {
+        if (!m.device_local) { continue; }
+        if (root_only && m.on_subdevice) { continue; }
+        const std::uint64_t mod_total =
+            m.size_bytes > 0 ? m.size_bytes : m.physical_size_bytes;
+        if (mod_total == 0) { continue; }
+        total_bytes += mod_total;
+        free_bytes += std::min(m.free_bytes, mod_total);
+    }
+    return total_bytes > 0;
+}
+
+enum class DeviceMemoryBackend : std::uint8_t {
+    Nvml,
+    LevelZero,
+    WddmPdh,
+};
+
+// Selects the primary in-process GPU memory backend from the bound DXGI adapter and
+// optional vendor preference. On Intel GPUs this routes directly to Level Zero Sysman
+// (with WDDM PDH fallback) without touching NVML or spawning nvidia-smi.
+inline DeviceMemoryBackend choose_device_memory_backend(std::uint32_t dxgi_vendor_id, bool dxgi_ok,
+                                                        std::uint32_t preferred_vendor = 0) {
+    if (preferred_vendor == kGpuVendorIntel) { return DeviceMemoryBackend::LevelZero; }
+    if (preferred_vendor == kGpuVendorNvidia) { return DeviceMemoryBackend::Nvml; }
+    if (dxgi_ok) {
+        if (dxgi_vendor_id == kGpuVendorNvidia) { return DeviceMemoryBackend::Nvml; }
+        if (dxgi_vendor_id == kGpuVendorIntel) { return DeviceMemoryBackend::LevelZero; }
+        return DeviceMemoryBackend::WddmPdh;
+    }
+    return DeviceMemoryBackend::Nvml;
+}
+
+// nvidia-smi should only be spawned as a fallback when an NVIDIA adapter was actually
+// bound (or explicitly requested). Never spawn it on Intel-only or non-NVIDIA hosts,
+// where leftover nvidia-smi.exe binaries fail on every 1 Hz poll.
+inline bool should_try_nvidia_smi(std::uint32_t dxgi_vendor_id, bool dxgi_ok,
+                                  std::uint32_t preferred_vendor = 0) {
+    if (preferred_vendor == kGpuVendorNvidia) { return true; }
+    if (preferred_vendor != 0) { return false; }
+    return dxgi_ok && dxgi_vendor_id == kGpuVendorNvidia;
+}
+
+// Level Zero drivers on Windows often report a generic PCI fallback string like
+// "Intel(R) Graphics [0xe223]" while DXGI exposes the marketing adapter name
+// ("Intel(R) Arc(TM) Pro B70 Graphics"). Prefer the richer DXGI name in that case.
+inline std::string prefer_gpu_display_name(std::string_view telemetry_name,
+                                           std::string_view dxgi_name) {
+    const std::string_view t = trim_sv(telemetry_name);
+    const std::string_view d = trim_sv(dxgi_name);
+    const bool generic_intel = t.starts_with("Intel(R) Graphics [");
+    if ((t.empty() || t == "unknown" || t == "Unknown" || generic_intel) && !d.empty()) {
+        return std::string(d);
+    }
+    return std::string(t);
+}
+
 struct NvidiaMemory {
     bool ok                 = false;
     int index               = -1;
@@ -119,7 +301,10 @@ struct NvidiaMemory {
     std::uint64_t total_mib = 0;
     std::string error;
     std::string name;
+    std::string source;
 };
+
+using DeviceMemory = NvidiaMemory;
 
 // Parses `nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits`.
 // Values are mebibytes. Picks the row whose index equals `device`.
@@ -150,10 +335,11 @@ inline NvidiaMemory parse_nvidia_smi_memory_csv(std::string_view csv, int device
             tot  = std::stoull(std::string(tot_s));
         } catch (...) { continue; }
         if (idx != device) { continue; }
-        out.ok       = true;
-        out.index    = idx;
-        out.used_mib = used;
+        out.ok        = true;
+        out.index     = idx;
+        out.used_mib  = used;
         out.total_mib = tot;
+        out.source    = "nvidia-smi";
         return out;
     }
     out.error = saw_row ? "nvidia-smi csv has no row for the configured device"

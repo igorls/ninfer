@@ -103,9 +103,7 @@ struct TemplateInput {
     struct MediaSource {
         std::size_t message = 0;
         std::size_t part    = 0;
-        std::string pointer;
-        MediaKind kind    = MediaKind::Image;
-        std::uint32_t tag = 0;
+        MediaKind kind      = MediaKind::Image;
     };
 
     std::vector<MediaSource> media;
@@ -166,9 +164,7 @@ struct TemplateInput {
                         throw RequestError(RequestErrorKind::InvalidMedia,
                                            "MuseGlimmer supports images and videos");
                     }
-                    const auto id = tag(item + "/text");
-                    this->media.push_back({messages.size(), i, item, part.media.kind, id});
-                    sources.parts[i] = TextSource{id, {0, 1}};
+                    this->media.push_back({messages.size(), i, part.media.kind});
                     value["content"].push_back(
                         {{"type", part.media.kind == MediaKind::Image ? "image" : "video"}});
                     break;
@@ -286,9 +282,17 @@ void locate_boundaries(const RenderedChat& result, std::span<const ChatMessage> 
                 if (const auto region = models::frontend::unique_output_region(
                         out, src.tool_calls[marker.after_tool_call_count - 1]))
                     offset = region->end;
-            } else if (parts && parts <= src.parts.size() && src.parts[parts - 1]) {
-                const auto& part = *src.parts[parts - 1];
-                offset           = models::frontend::source_boundary(out, part.tag, part.bytes.end);
+            } else if (parts && parts <= src.parts.size()) {
+                if (src.parts[parts - 1]) {
+                    const auto& part = *src.parts[parts - 1];
+                    offset = models::frontend::source_boundary(out, part.tag, part.bytes.end);
+                } else {
+                    const auto media = std::find_if(
+                        result.media.begin(), result.media.end(), [&](const auto& item) {
+                            return item.message == count - 1 && item.part == parts - 1;
+                        });
+                    if (media != result.media.end()) offset = media->bytes.end;
+                }
             } else if (marker.reasoning_bytes && src.reasoning.tag) {
                 offset = models::frontend::source_boundary(out, src.reasoning.tag,
                                                            marker.reasoning_bytes);

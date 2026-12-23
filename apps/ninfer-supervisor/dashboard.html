@@ -2318,7 +2318,7 @@ window.NInferCapacity = (() => {
       headroom: plan.headroom_bytes,
       runtime: plan.runtime_reservation_bytes,
       afterWeights: plan.available_after_weights_bytes,
-      graphs: plan.cuda_graph_rebuild_estimate_bytes || 0,
+      graphs: (plan.cuda_graph_rebuild_estimate_bytes ?? plan.graph_rebuild_estimate_bytes) || 0,
       engineFree: admin.device.free_bytes,
       shape: null,
     };
@@ -4641,7 +4641,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
   }
 
   function memoryScale(s) {
-    const total = (s.device_memory || {}).total_bytes || 0;
+    const total = (s.device_memory || {}).total_bytes || (s.dxgi || {}).dedicated_video_memory_bytes || 0;
     let max = total;
     const used = (s.series || {}).nvidia_used_bytes || [];
     for (const u of used) if (u > max) max = u;
@@ -4713,7 +4713,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     const stepGiB = niceStep(max / GiB, plotH, 26);
     const nvNow = (s.device_memory || {}).used_bytes;
     const readY = Number.isFinite(nvNow) ? Math.max(PAD_TOP + 18, Math.min(PAD_TOP + plotH - 18, yOf(slew('mem.used', nvNow)))) : null;
-    const total = nv.total_bytes || 0, next = (s.desktop_reserve || {}).next_gib;
+    const total = nv.total_bytes || (s.dxgi || {}).dedicated_video_memory_bytes || 0, next = (s.desktop_reserve || {}).next_gib;
     const drafting = reserveDraft != null && Number.isFinite(reserveDraft);
     const draftGiB = drafting ? (reserveDraft === 0 ? 8 : reserveDraft) : next;
     const markY = total > 0 && draftGiB > 0 ? yOf(total - draftGiB * GiB) : null;
@@ -4781,7 +4781,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     for (let g = stepGiB; g * GiB <= max + 1; g += stepGiB) { const y = Math.round(yOf(g * GiB)) + .5; c.beginPath(); c.moveTo(0, y); c.lineTo(PW, y); c.stroke(); }
     c.setLineDash([]);
     drawTimeAxis(c, PW, H, win, xOf);
-    const reserveFloor = reserveFloorBytes(s), cardTotal = (s.device_memory || {}).total_bytes || 0;
+    const reserveFloor = reserveFloorBytes(s), cardTotal = (s.device_memory || {}).total_bytes || (s.dxgi || {}).dedicated_video_memory_bytes || 0;
     if (reserveFloor > 0 && cardTotal > 0) {
       const inside = s.admin_vram && s.admin_vram.desktop_reserve && s.admin_vram.desktop_reserve.holding === false;
       const yTop = yOf(cardTotal), yLim = yOf(cardTotal - reserveFloor), h = yLim - yTop;
@@ -4819,7 +4819,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
       c.strokeStyle = C.gray2; c.lineWidth = 1;
       pts.forEach(p => { if (p[3] - p[2] > 2) { c.beginPath(); c.moveTo(p[0], p[2]); c.lineTo(p[0], p[3]); c.stroke(); } });
     }
-    const floor = reserveFloorBytes(s), total = (s.device_memory || {}).total_bytes || 0;
+    const floor = reserveFloorBytes(s), total = (s.device_memory || {}).total_bytes || (s.dxgi || {}).dedicated_video_memory_bytes || 0;
     const breached = s.admin_vram && s.admin_vram.desktop_reserve && s.admin_vram.desktop_reserve.holding === false;
     if (floor > 0 && total > 0) {
       const y = Math.round(yOf(total - floor)) + .5;
@@ -5932,10 +5932,10 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     // Memory readings
     const nv = s.device_memory || {};
     const dxgi = s.dxgi || {};
-    const usedBytes = Number.isFinite(nv.used_bytes) && nv.total_bytes > 0 ? nv.used_bytes : null;
-    const totalBytes = nv.total_bytes > 0 ? nv.total_bytes : null;
+    const totalBytes = nv.total_bytes > 0 ? nv.total_bytes : (dxgi.dedicated_video_memory_bytes > 0 ? dxgi.dedicated_video_memory_bytes : null);
+    const usedBytes = Number.isFinite(nv.used_bytes) && totalBytes != null ? nv.used_bytes : null;
     const frac = totalBytes && usedBytes != null ? usedBytes / totalBytes : 0;
-    const freeBytes = totalBytes != null && usedBytes != null ? totalBytes - usedBytes : null;
+    const freeBytes = totalBytes != null && usedBytes != null ? Math.max(0, totalBytes - usedBytes) : null;
     const av = s.admin_vram || null;
     const breached = av && av.desktop_reserve && av.desktop_reserve.holding === false;
     countTo($('kpi-vram-main'), usedBytes == null ? NaN : usedBytes / GiB, v => v.toFixed(2));
@@ -5943,7 +5943,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     $('kpi-vram-free').textContent = gib(freeBytes);
     $('kpi-vram-free').className = breached ? 'red' : 'green';
     $('kpi-vram-total').textContent = gib(totalBytes);
-    $('dt-gpu-name').textContent = nv.name || dxgi.adapter_name || 'NVIDIA GPU';
+    $('dt-gpu-name').textContent = nv.name || dxgi.adapter_name || 'Graphics card';
     const hostMemory = s.host_memory;
     $('dt-host-memory').hidden = !hostMemory;
     if (hostMemory) {
@@ -5964,7 +5964,8 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
       reserveEl.textContent = r.runtime_floor_bytes ? `${gib(r.runtime_floor_bytes)} floor · ${gib(r.free_bytes)} free` : `not enforced · ${gib(r.free_bytes)} free`;
       reserveEl.className = r.holding !== false ? 'green' : 'red';
       const p = av.plan || {};
-      reservationEl.textContent = `${gib(p.runtime_reservation_bytes)} planned · ${mib(p.cuda_graph_rebuild_estimate_bytes)} graph rebuild estimate`;
+      const graphEst = (p.cuda_graph_rebuild_estimate_bytes ?? p.graph_rebuild_estimate_bytes) || 0;
+      reservationEl.textContent = `${gib(p.runtime_reservation_bytes)} planned · ${mib(graphEst)} graph rebuild estimate`;
     } else {
       reserveEl.textContent = s.admin_vram_note || '—';
       reserveEl.className = 'dim';
@@ -6719,7 +6720,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     const help = $('param-context_capacity-help');
     help.textContent = problem || help.dataset.base;
     help.classList.toggle('bad', !!problem);
-    const total = base ? base.total : ((lastState || {}).device_memory || {}).total_bytes || 128 * GiB;
+    const total = base ? base.total : ((lastState || {}).device_memory || {}).total_bytes || ((lastState || {}).dxgi || {}).dedicated_video_memory_bytes || 128 * GiB;
     const need = p && p.minimum != null ? p.minimum / GiB : 1;
     const fits = p ? Math.floor(p.room / GiB) : Math.floor(total / GiB);
     const value = draft.auto ? (p ? p.pool / GiB : null) : draft.capacity == null ? null : draft.capacity / GiB;
@@ -6943,7 +6944,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
       contextControl(context, params.max_context, spec('kv_dtype'), params.kv_dtype);
     }
     if (spec('max_concurrency')) lanesControl(spec('max_concurrency'), params.max_concurrency);
-    $('mem-more').replaceChildren(...rows('memory'), plainField('engine', 'device', 'GPU device index', eng.device, {type: 'int', help: 'Which CUDA device the engine runs on.', find: 'gpu card cuda'}));
+    $('mem-more').replaceChildren(...rows('memory'), plainField('engine', 'device', 'GPU device index', eng.device, {type: 'int', help: 'Which GPU device index the engine runs on.', find: 'gpu card cuda'}));
     $('requests-fields').replaceChildren(...rows('requests'));
     $('access-fields').replaceChildren(
       plainField('engine', 'engine_host', 'Engine host', eng.engine_host, {help: 'Address the engine listens on. The Supervisor checks its health there.', find: 'address ip listen bind'}),

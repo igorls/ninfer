@@ -248,8 +248,8 @@ int run() {
     ninfer::DeviceBuffer workspace_storage(ninfer::test::cuda_environment().context.device(),
                                            capacity);
     MemoryArena workspace(workspace_storage.span());
-    cudaStream_t stream = nullptr;
-    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
+    CudaStream stream_holder(ninfer::test::cuda_environment().context);
+    const auto stream           = stream_holder.stream();
     const auto stream_execution = ninfer::test::cuda_environment().context.execution_view(stream);
     Tensor norm(norm_device.span(), DType::BF16, {kHidden});
     Tensor base(base_device.span(), DType::BF16, {kHidden, kTaps, kSides});
@@ -264,14 +264,15 @@ int run() {
             Tensor residual(residual_device.span(), DType::BF16, {kHidden, width, batch});
             Tensor prepared(pd.span(), DType::BF16, {kHidden, width, batch});
             Tensor finish(fd.span(), DType::BF16, {kGroups, kTaps, width, batch});
-            const bool graph_case = (width == 3 && batch == 3) || (width == 7 && batch == 7) ||
-                                    (width == 14 && batch == 7) || (width == 16 && batch == 8);
+            const bool graph_case = decode_graphs_supported() &&
+                                    ((width == 3 && batch == 3) || (width == 7 && batch == 7) ||
+                                     (width == 14 && batch == 7) || (width == 16 && batch == 8));
             for (int replay = 0; replay < (graph_case ? 2 : 1); ++replay) {
                 pd.fill(0xff);
                 fd.fill(0xff);
                 // Fixture fills use the default stream; execution intentionally uses a nonblocking
                 // stream.
-                cuda_check(cudaStreamSynchronize(nullptr), "fixture fill synchronize");
+                cuda_synchronize();
                 workspace.reset_peak();
                 const auto launch = [&] {
                     ops::rmsnorm_dynamic_grouped_conv_prepare(residual, norm, kEps, base, weight,
@@ -285,9 +286,11 @@ int run() {
                     executable.instantiate(definition);
                     executable.launch(stream);
                     executable.launch(stream);
-                    cuda_check(cudaStreamSynchronize(stream), "graph synchronize");
-                } else
+                    cuda_synchronize(stream);
+                } else {
                     launch();
+                    cuda_synchronize(stream);
+                }
                 cuda_synchronize();
                 const std::string label = "dynamic conv prepare W=" + std::to_string(width) +
                                           " B=" + std::to_string(batch) +
@@ -311,7 +314,6 @@ int run() {
             }
         }
     }
-    cuda_check(cudaStreamDestroy(stream), "destroy stream");
     failures += verify_preserved("residual", residual_device, residual_host);
     failures += verify_preserved("norm", norm_device, norm_host);
     failures += verify_preserved("base", base_device, base_host);

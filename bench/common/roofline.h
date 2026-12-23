@@ -50,6 +50,23 @@ inline constexpr Roofline kRoofline{
     .mxfp8_f32_tflops = 249.52,
     .nvfp4_f32_tflops = 499.02,
 };
+#elif NINFER_TARGET_ARC_B70
+// Intel Arc Pro B70 (Xe2-HPG / BMG-G31, 32 GiB GDDR6, 256-bit @ 19 Gbps = 608 GB/s nominal).
+// Streaming-read (512 MiB cold uint4) and register-resident BF16->FP32 XMX (8x16x16 SG16)
+// calibration on Arc Pro B70 (Level Zero 1.15.39183+4, icx 2026.1.1), 2026-12-22:
+// 3-run median 602.80 GB/s (range 601.54-603.16) and 183.18 TF/s (range 183.16-183.18).
+// Unmeasured fields remain NaN until calibrated on hardware.
+inline constexpr Roofline kRoofline{
+    .target             = "arc_b70",
+    .memory_gbs         = 608.0,
+    .sustained_read_gbs = 602.80,
+    .fp32_f32_tflops    = std::numeric_limits<double>::quiet_NaN(),
+    .bf16_f32_tflops    = 183.18,
+    .fp8_f16_tflops     = std::numeric_limits<double>::quiet_NaN(),
+    .fp8_f32_tflops     = std::numeric_limits<double>::quiet_NaN(),
+    .mxfp8_f32_tflops   = std::numeric_limits<double>::quiet_NaN(),
+    .nvfp4_f32_tflops   = std::numeric_limits<double>::quiet_NaN(),
+};
 #endif
 
 // Console uses "-"; CSV callers pass "" so absent references stay empty fields.

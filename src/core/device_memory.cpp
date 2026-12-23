@@ -86,11 +86,12 @@ public:
             return false;
         }
 
-        snapshot.total_bytes = static_cast<std::size_t>(mem.total);
-        snapshot.free_bytes  = static_cast<std::size_t>(mem.free);
-        snapshot.used_bytes  = static_cast<std::size_t>(mem.used);
-        snapshot.is_nvml     = true;
-        snapshot.pci_bus_id  = pci_bus[0] != '\0' ? std::string(pci_bus) : "";
+        snapshot.total_bytes      = static_cast<std::size_t>(mem.total);
+        snapshot.free_bytes       = static_cast<std::size_t>(mem.free);
+        snapshot.used_bytes       = static_cast<std::size_t>(mem.used);
+        snapshot.is_nvml          = true;
+        snapshot.telemetry_source = "nvml";
+        snapshot.pci_bus_id       = pci_bus[0] != '\0' ? std::string(pci_bus) : "";
 
         char name_buf[96] = {0};
         if (fn_get_name_ && fn_get_name_(handle, name_buf, sizeof(name_buf)) == NVML_SUCCESS) {
@@ -246,11 +247,12 @@ DeviceMemorySnapshot query_device_memory(int device_index) {
         return snapshot;
     }
 
-    snapshot.total_bytes = total_bytes;
-    snapshot.free_bytes  = free_bytes;
-    snapshot.used_bytes  = total_bytes > free_bytes ? (total_bytes - free_bytes) : 0;
-    snapshot.is_nvml     = false;
-    snapshot.warning     = NvmlDriverLoader::instance().init_warning();
+    snapshot.total_bytes      = total_bytes;
+    snapshot.free_bytes       = free_bytes;
+    snapshot.used_bytes       = total_bytes > free_bytes ? (total_bytes - free_bytes) : 0;
+    snapshot.is_nvml          = false;
+    snapshot.telemetry_source = "cudaMemGetInfo";
+    snapshot.warning          = NvmlDriverLoader::instance().init_warning();
 
     cudaDeviceProp props{};
     if (cudaGetDeviceProperties(&props, device_index) == cudaSuccess) {

@@ -9,20 +9,30 @@ add_library(ninfer_model_loading STATIC
   common/parallel.cpp
   common/parallel_weights.cpp
   common/vision/resources.cpp
-  common/weights.cpp
-  common/moe/weights.cpp
-  qwen4_exp/ple/parameters.cpp
-  qwen4_exp/ple/disk/table.cpp
-  qwen4_exp/ple/host/table.cpp
-  gemma_embedding2/config.cpp
-  gemma_embedding2/definition.cpp
-  gemma_embedding2/load.cpp
-  gemma_embedding2/model.cpp)
+  common/weights.cpp)
+if(NINFER_ENABLE_QWEN3_5 OR NINFER_ENABLE_QWEN4_EXP OR NINFER_ENABLE_INKLING2)
+  target_sources(ninfer_model_loading PRIVATE common/moe/weights.cpp)
+endif()
+if(NINFER_ENABLE_QWEN4_EXP)
+  target_sources(ninfer_model_loading PRIVATE
+    qwen4_exp/ple/parameters.cpp
+    qwen4_exp/ple/disk/table.cpp
+    qwen4_exp/ple/host/table.cpp)
+endif()
+if(NINFER_ENABLE_GEMMA_EMBEDDING2)
+  target_sources(ninfer_model_loading PRIVATE
+    gemma_embedding2/config.cpp
+    gemma_embedding2/definition.cpp
+    gemma_embedding2/load.cpp
+    gemma_embedding2/model.cpp)
+endif()
 ninfer_internal_includes(ninfer_model_loading)
 target_link_libraries(ninfer_model_loading PUBLIC ninfer_artifact ninfer_text ninfer_ops ninfer_deployment)
 target_compile_definitions(ninfer_model_loading PUBLIC
   NINFER_ENABLE_INKLING2=$<BOOL:${NINFER_ENABLE_INKLING2}>
-  NINFER_ENABLE_QWEN3_5=$<BOOL:${NINFER_ENABLE_QWEN3_5}>)
+  NINFER_ENABLE_QWEN3_5=$<BOOL:${NINFER_ENABLE_QWEN3_5}>
+  NINFER_ENABLE_QWEN4_EXP=$<BOOL:${NINFER_ENABLE_QWEN4_EXP}>
+  NINFER_ENABLE_GEMMA_EMBEDDING2=$<BOOL:${NINFER_ENABLE_GEMMA_EMBEDDING2}>)
 if(NINFER_ENABLE_INKLING2)
   target_sources(ninfer_model_loading PRIVATE
     inkling2/frontend/resources.cpp
@@ -55,10 +65,13 @@ add_library(ninfer_model_control STATIC
   common/speculative/cost_model.cpp
   common/speculative/growth.cpp
   common/speculative/lookup.cpp
-  common/speculative/round_plan.cpp
-  gemma_embedding2/audio_preprocess.cpp
-  gemma_embedding2/frontend.cpp
-  gemma_embedding2/vision_preprocess.cpp)
+  common/speculative/round_plan.cpp)
+if(NINFER_ENABLE_GEMMA_EMBEDDING2)
+  target_sources(ninfer_model_control PRIVATE
+    gemma_embedding2/audio_preprocess.cpp
+    gemma_embedding2/frontend.cpp
+    gemma_embedding2/vision_preprocess.cpp)
+endif()
 if(NINFER_ENABLE_INKLING2)
   target_sources(ninfer_model_control PRIVATE
     inkling2/frontend/chat_template.cpp
@@ -98,14 +111,21 @@ add_library(ninfer_model_execution STATIC
   common/parallel_execution.cpp
   common/context/storage.cpp
   common/context/transfer.cpp
-  common/moe/execution.cpp
-  common/moe/schedule.cpp
-  qwen4_exp/ple/hash.cpp
-  qwen4_exp/ple/upload.cpp
-  qwen4_exp/ple/disk/row_reader.cpp
-  qwen4_exp/ple/disk/prepare.cpp
-  qwen4_exp/ple/host/row_decoder.cpp
-  gemma_embedding2/program.cpp)
+  common/moe/schedule.cpp)
+if(NINFER_ENABLE_QWEN3_5 OR NINFER_ENABLE_QWEN4_EXP)
+  target_sources(ninfer_model_execution PRIVATE common/moe/execution.cpp)
+endif()
+if(NINFER_ENABLE_QWEN4_EXP)
+  target_sources(ninfer_model_execution PRIVATE
+    qwen4_exp/ple/hash.cpp
+    qwen4_exp/ple/upload.cpp
+    qwen4_exp/ple/disk/row_reader.cpp
+    qwen4_exp/ple/disk/prepare.cpp
+    qwen4_exp/ple/host/row_decoder.cpp)
+endif()
+if(NINFER_ENABLE_GEMMA_EMBEDDING2)
+  target_sources(ninfer_model_execution PRIVATE gemma_embedding2/program.cpp)
+endif()
 ninfer_internal_includes(ninfer_model_execution)
 target_link_libraries(ninfer_model_execution
   PUBLIC ninfer_model_loading ninfer_model_control ninfer_ops ninfer_runtime_support)
@@ -121,9 +141,11 @@ if(NINFER_TARGET STREQUAL "rtx5090")
 endif()
 
 include(common/qwen/sources.cmake)
-include(qwen4_exp/loading_sources.cmake)
-include(qwen4_exp/execution_sources.cmake)
-include(qwen4_exp/session_sources.cmake)
+if(NINFER_ENABLE_QWEN4_EXP)
+  include(qwen4_exp/loading_sources.cmake)
+  include(qwen4_exp/execution_sources.cmake)
+  include(qwen4_exp/session_sources.cmake)
+endif()
 if(NINFER_ENABLE_QWEN3_5)
   include(qwen3_5/loading_sources.cmake)
   include(qwen3_5/execution_sources.cmake)

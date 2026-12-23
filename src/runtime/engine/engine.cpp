@@ -255,11 +255,15 @@ public:
     using ScoringCore    = runtime::CausalScoreCore<Qwen35>;
 #endif
     using MuseGlimmer = runtime::InferenceInstance<models::muse_glimmer::RuntimeTypes>;
+#if NINFER_ENABLE_QWEN4_EXP
     using Qwen4 = runtime::InferenceInstance<models::qwen4_exp::RuntimeTypes>;
+#endif
 #if NINFER_ENABLE_INKLING2
     using Inkling = runtime::InferenceInstance<models::inkling2::RuntimeTypes>;
 #endif
+#if NINFER_ENABLE_GEMMA_EMBEDDING2
     using GemmaEmbed2 = runtime::EmbeddingInstance<models::gemma_embedding2::RuntimeTypes>;
+#endif
     using Core = std::variant<std::monostate,
 #if NINFER_ENABLE_QWEN3_5
                               std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
@@ -268,11 +272,15 @@ public:
                               std::unique_ptr<runtime::EngineCore<Inkling>>,
                               std::unique_ptr<runtime::CausalScoreCore<Inkling>>,
 #endif
-                              std::unique_ptr<runtime::EngineCore<MuseGlimmer>>,
-                              std::unique_ptr<runtime::CausalScoreCore<MuseGlimmer>>,
+#if NINFER_ENABLE_QWEN4_EXP
                               std::unique_ptr<runtime::EngineCore<Qwen4>>,
                               std::unique_ptr<runtime::CausalScoreCore<Qwen4>>,
-                              std::unique_ptr<runtime::EmbeddingCore<GemmaEmbed2>>>;
+#endif
+#if NINFER_ENABLE_GEMMA_EMBEDDING2
+                              std::unique_ptr<runtime::EmbeddingCore<GemmaEmbed2>>,
+#endif
+                              std::unique_ptr<runtime::EngineCore<MuseGlimmer>>,
+                              std::unique_ptr<runtime::CausalScoreCore<MuseGlimmer>>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(std::move(engine_options))) {

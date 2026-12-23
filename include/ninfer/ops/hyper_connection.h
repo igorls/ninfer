@@ -6,8 +6,6 @@
 #include "core/tensor.h"
 #include "core/weight.h"
 
-#include <cuda_runtime.h>
-
 #include <cstddef>
 #include <cstdint>
 

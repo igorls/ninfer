@@ -1,7 +1,10 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/device.h"
 #include "core/tensor.h"
+#include "core/weight.h"
+#include "ninfer/ops/linear.h"
 #include "ninfer/ops/overlay.h"
 
 namespace ninfer::ops {
@@ -108,5 +111,39 @@ void post_rmsnorm_residual_add_rmsnorm_subspace(
     Tensor& residual_out, Tensor& normalized_out, SubspaceTarget target, std::uint32_t layer,
     const SubspaceOverlayDeviceSlot* device_slots, const RowOverlayBinding* row_bindings,
     std::int32_t tokens_per_row, const std::int32_t* token_to_row, CudaExecutionView execution);
+
+/**
+ * Fused RMSNorm followed by linear projection:
+ *   norm = RN_BF16(FP32(x) * rsqrt(mean_d(FP32(x)^2) + epsilon) * gain)
+ *   out  = Linear(norm, weight, policy)
+ *
+ * `norm_scratch` (`BF16 [K, T]`) is caller-owned scratch storage used on unfused fallback routes.
+ * On Arc Pro B70 Q4_G64_FP16 AllowA8 (D == 6656, T >= 5), fuses RMSNorm directly into Group-64
+ * INT8 activation quantization and dispatches prequantized linear without touching `norm_scratch`
+ * or allocating extra workspace beyond `linear_workspace_capacity_bytes()`.
+ */
+void rmsnorm_linear(const Tensor& x, const Tensor& norm_weight, float epsilon, bool unit_offset,
+                    Tensor& norm_scratch, const Weight& weight, Tensor& out, LinearPolicy policy,
+                    MemoryArena& workspace, CudaExecutionView execution);
+
+/**
+ * Fused post-norm (with BF16 intermediate rounding), residual add, chained next norm, and linear
+ * projection:
+ *   norm1        = RN_BF16(FP32(branch) * rsqrt(mean(branch^2) + post_epsilon) * post_gain)
+ *   residual_out = RN_BF16(FP32(residual) + FP32(norm1))
+ *   norm2        = RN_BF16(FP32(residual_out) * rsqrt(mean(residual_out^2) + next_epsilon) * next_gain)
+ *   out          = Linear(norm2, weight, policy)
+ *
+ * `residual_out` may exactly alias `residual`. `norm_scratch` (`BF16 [K, T]`) is caller-owned
+ * scratch storage used on unfused fallback routes. On Arc Pro B70 Q4_G64_FP16 AllowA8
+ * (D == 6656, T >= 5), fuses the second norm directly into Group-64 INT8 activation quantization
+ * and dispatches prequantized linear without touching `norm_scratch` or exceeding
+ * `linear_workspace_capacity_bytes()`.
+ */
+void post_rmsnorm_residual_add_rmsnorm_linear(
+    const Tensor& residual, const Tensor& branch, const Tensor& post_weight, float post_epsilon,
+    bool post_unit_offset, const Tensor& next_weight, float next_epsilon, bool next_unit_offset,
+    Tensor& residual_out, Tensor& norm_scratch, const Weight& weight, Tensor& out,
+    LinearPolicy policy, MemoryArena& workspace, CudaExecutionView execution);
 
 } // namespace ninfer::ops

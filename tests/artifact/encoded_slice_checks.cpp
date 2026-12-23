@@ -2,6 +2,7 @@
 #include "artifact/fixture.h"
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
+#include "core/transfer.h"
 
 #include <bit>
 #include <cstring>
@@ -101,8 +102,15 @@ void selection(QType format, QuantLayout layout, const char* name, const char* e
     }
     if (execution) {
         std::vector<std::byte> actual(d.bytes);
+#if NINFER_BACKEND_CUDA
         CUDA_CHECK(cudaMemcpy(actual.data(), backing.parent(id, execution->device()).data,
                               actual.size(), cudaMemcpyDeviceToHost));
+#else
+        copy_bytes(MemorySpan{actual.data(), actual.size(), Device::cpu()},
+                   ConstMemorySpan{backing.parent(id, execution->device()).data, actual.size(),
+                                   execution->device()},
+                   *execution);
+#endif
         require(std::memcmp(actual.data(), parent.data, d.bytes) == 0,
                 "selected GPU/CPU encoded bytes differ");
     }
@@ -206,8 +214,15 @@ void expert_shards(bool nvfp4, std::optional<CudaExecutionView> execution) {
             }
             if (execution) {
                 std::vector<std::byte> actual(d.bytes);
+#if NINFER_BACKEND_CUDA
                 CUDA_CHECK(cudaMemcpy(actual.data(), backing.parent(id, execution->device()).data,
                                       actual.size(), cudaMemcpyDeviceToHost));
+#else
+                copy_bytes(MemorySpan{actual.data(), actual.size(), Device::cpu()},
+                           ConstMemorySpan{backing.parent(id, execution->device()).data,
+                                           actual.size(), execution->device()},
+                           *execution);
+#endif
                 require(std::memcmp(actual.data(), parent.data, d.bytes) == 0,
                         "expert shard GPU upload differs");
             }
@@ -245,9 +260,14 @@ void assembly_and_padding(std::optional<CudaExecutionView> execution) {
     auto backing  = materialize(reader, std::move(plan), execution);
     std::array<std::uint16_t, 48> words{};
     const auto* source = backing.parent(id, device).data;
-    if (execution)
+    if (execution) {
+#if NINFER_BACKEND_CUDA
         CUDA_CHECK(cudaMemcpy(words.data(), source, sizeof(words), cudaMemcpyDeviceToHost));
-    else
+#else
+        copy_bytes(MemorySpan{words.data(), sizeof(words), Device::cpu()},
+                   ConstMemorySpan{source, sizeof(words), execution->device()}, *execution);
+#endif
+    } else
         std::memcpy(words.data(), source, sizeof(words));
     const std::array channels{2, 3, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23};
     for (unsigned tap = 0; tap < 4; ++tap)
